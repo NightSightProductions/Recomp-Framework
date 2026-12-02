@@ -246,7 +246,7 @@ of the x86-64 pipeline: guest memory is a 4 GiB reservation, Win32 APIs are nati
 the game ships (PhysX, Ogg Vorbis, Bink, OpenSSL…) are translated as modules alongside the executable.
 
 Games ported on this target so far: Blacklight: Retribution (BLR Classic, Unreal Engine 3) and Fallout: New Vegas
-(Gamebryo; [fnv_decomp_recomp](https://github.com/bmbowdish/fnv_decomp_recomp), where this repository is a submodule).
+(Gamebryo; [fnv-mac](https://github.com/bmbowdish/fnv-mac), where this repository is a submodule).
 
 A game project is a Makefile that sets a few variables and includes `win32/win32.mk`; its targets are `gen`
 (translate), `boot` (build the binary), `app` (build the `.app`) and `runtime` (compile check without the game).
