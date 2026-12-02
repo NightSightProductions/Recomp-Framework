@@ -43,12 +43,30 @@ shaders-src: $(SM3MSL)
 	@test -n "$(SHADER_SRC)" || { echo "set SHADER_SRC to a directory of dumped shaders (RT_DUMP_SHADERS=1)"; exit 1; }
 	@mkdir -p $(SHADER_OUT)/air
 	@find $(SHADER_OUT) -maxdepth 2 \( -name '[vp]s_*.metal' -o -name '[vp]s_*.air' \) -delete
-	$(SM3MSL) $(SHADER_OUT) "$(SHADER_SRC)"/*.bin
+	$(SM3MSL) $(if $(filter 1,$(SM3_PP_FULL)),--pp-full) $(SHADER_OUT) "$(SHADER_SRC)"/*.bin
+# SHADER_INVARIANCE = 1: compile shaders with -fpreserve-invariance (position computed bit-identically across pipelines,
+# for games that draw the same geometry in several passes and depth-test them equal). Off by default.
+SHADER_INVARIANCE ?= 0
+# SM3_PP_FULL = 1: partial precision (_pp) converted at full precision (match the game's RT_F_PP_FULL). Off by default.
+SM3_PP_FULL ?= 0
+METAL_FLAGS ?= $(if $(filter 1,$(SHADER_INVARIANCE)),-fpreserve-invariance)
 shaders-msl: shaders-src
 	python3 $(W32)/tools/msl_batches.py $(SHADER_OUT) $(SHADER_OUT)/msl
 shaders: shaders-src
-	@ls $(SHADER_OUT)/*.metal | xargs -P $$(sysctl -n hw.ncpu) -I{} sh -c 'xcrun -sdk macosx metal -c "{}" -o $(SHADER_OUT)/air/$$(basename "{}" .metal).air'
+	@ls $(SHADER_OUT)/*.metal | xargs -P $$(sysctl -n hw.ncpu) -I{} sh -c 'xcrun -sdk macosx metal $(METAL_FLAGS) -c "{}" -o $(SHADER_OUT)/air/$$(basename "{}" .metal).air'
 	xcrun -sdk macosx metallib $(SHADER_OUT)/air/*.air -o $(SHADER_OUT)/shaders.metallib
 	@echo "$$(ls $(SHADER_OUT)/air | wc -l | tr -d ' ') shaders -> $(SHADER_OUT)/shaders.metallib"
 
-.PHONY: sm3msl shaders shaders-src shaders-msl
+# shader-cache-lib: compile the shaders a game converted while running (<data dir>/shader_cache_v4/*.metal, from
+# mtlr_shader_add) into shader_cache_v4/shaders_*.metallib, which the runtime then uses instead of compiling Metal
+# source (needs Apple's Metal Toolchain: xcrun metal). Only new or changed shaders are recompiled. Linked in batches of
+# 250: metallib slows down badly with thousands of inputs (10000: hours). Claude Fable - 2026-11-28
+SHADER_CACHE ?= $(HOME)/Library/Application Support/$(APP_NAME)/shader_cache_v4
+shader-cache-lib:
+	@cd "$(SHADER_CACHE)" && mkdir -p air && ls | sed -n 's/\.metal$$//p' > air/list.txt && \
+	    xargs -P $$(sysctl -n hw.ncpu) -I{} sh -c 'test air/{}.air -nt {}.metal || xcrun -sdk macosx metal $(METAL_FLAGS) -c {}.metal -o air/{}.air' < air/list.txt && \
+	    rm -f shaders*.metallib air/part_* && split -l 250 air/list.txt air/part_ && \
+	    for p in air/part_*; do xcrun -sdk macosx metallib $$(sed 's|.*|air/&.air|' $$p) -o shaders_$${p#air/part_}.metallib || exit 1; done && \
+	    echo "$$(wc -l < air/list.txt | tr -d ' ') shaders -> $(SHADER_CACHE)/shaders_*.metallib"
+
+.PHONY: sm3msl shaders shaders-src shaders-msl shader-cache-lib
