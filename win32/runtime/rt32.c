@@ -788,7 +788,7 @@ uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
 #include <mach-o/dyld.h>
 #include <sys/ucontext.h>
 static void crash_guest_pc(void *uc) {
-    if (!uc || (getenv("RT_ATOS") && !strcmp(getenv("RT_ATOS"), "0"))) return;
+    if (!uc || !getenv("RT_ATOS") || !strcmp(getenv("RT_ATOS"), "0")) return;   // opt-in: popen in a signal handler
     uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
     char exe[1024]; uint32_t n = sizeof exe; if (_NSGetExecutablePath(exe, &n)) return;
     char cmd[1400], out[512] = "";
@@ -928,7 +928,7 @@ void rt_init(const char *image_path) {
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGFPE, &sa, NULL);
     // the working directory is the exe's folder, as when Windows starts a game: relative paths ("..\\..\\FoxGame",
     // "*.*") must resolve inside the game, never in whatever folder the binary was started from
-    if (rt_game_dir[0] && chdir(rt_game_dir)) rt_log("[rt] can't enter the game folder %s", rt_game_dir);
+    if ((rt_game.features & RT_F_CHDIR_GAME_DIR) && rt_game_dir[0] && chdir(rt_game_dir)) rt_log("[rt] can't enter the game folder %s", rt_game_dir);
     load_image(image_path);
     for (int i = 0; rt_modules[i]; i++) load_module(rt_modules[i]);   // before anything allocates guest memory
     build_dispatch();

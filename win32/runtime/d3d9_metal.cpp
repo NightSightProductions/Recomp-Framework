@@ -1889,6 +1889,7 @@ HRESULT Query::GetDevice(IDirect3DDevice9 **out) { if (!out) return D3DERR_INVAL
 // shaders: none prebuilt (every shader is converted when the game creates it and cached in <data dir>/shader_cache_v4);
 // the shader bytecode seen in earlier runs (<data dir>/shaders) is converted and compiled in the background at startup,
 // then the pipelines recorded by earlier runs are built (mtlr_prewarm), so a known scene draws without compiling
+extern "C" int rt_cocoa_client_coords;   // cocoa32.m
 extern "C" IDirect3D9 *d3d9_metal_create(UINT) {
     static bool loaded;
     if (!mtlr_active()) { rt_log("[d3dm] Metal is not active (mtlr_init must run before rt_init)"); return nullptr; }
@@ -1900,6 +1901,7 @@ extern "C" IDirect3D9 *d3d9_metal_create(UINT) {
         else mtlr_prewarm();
     }
     rt_log("[d3dm] Direct3D 9 on Metal");
+    rt_cocoa_client_coords = 1;   // cocoa32.m: mouse positions in client coordinates
     return new Direct3D();
 }
 extern "C" int d3d9_metal_wanted(void) {

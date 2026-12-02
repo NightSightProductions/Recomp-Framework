@@ -102,6 +102,7 @@ static int under(const char *path, const char *root) {
     size_t n = strlen(r); return !strncmp(path, r, n) && (path[n] == '/' || path[n] == 0);
 }
 int rt_may_modify(const char *host, const char *what) {
+    if (!(rt_game.features & RT_F_GUARD_FILE_MODIFY)) return 1;   // off: every delete/rename allowed (as before)
     char dir[PATH_MAX], p[PATH_MAX], game_root[1200];
     snprintf(dir, sizeof dir, "%s", host);
     char *slash = strrchr(dir, '/');
@@ -129,7 +130,7 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
         size_t gl = strlen(rt_game.win_dir), dl = strlen(rt_game.docs_dir);
         if (!strncasecmp(s, rt_game.win_dir, gl)) { snprintf(tmp, sizeof tmp, "%s%s", rt_game_dir, s + gl); s = NULL; }
         else if (!strncasecmp(s, rt_game.docs_dir, dl)) { snprintf(tmp, sizeof tmp, "%s%s", rt_data_dir, s + dl); s = NULL; }
-        else {
+        else if (rt_game.features & RT_F_PATH_ABOVE_WINDIR) {
             // a folder above the exe's (the install root when the exe lives in Binaries\Win32): each level up in
             // win_dir is one "/.." from rt_game_dir, so C:\...\Game\Content resolves next to the real Binaries
             char up[64] = ""; size_t wl = gl;
@@ -144,6 +145,7 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
             }
             if (s) s += 2;
         }
+        else s += 2;
     }
     if (s) { for (; *s && k + 1 < sizeof tmp; s++) tmp[k++] = *s; tmp[k] = 0; }
     for (char *p = tmp; *p; p++) if (*p == '\\') *p = '/';

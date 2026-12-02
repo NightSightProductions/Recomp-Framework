@@ -605,7 +605,7 @@ SHIM(kernel32_GetPrivateProfileStringA, 6) {
     if (!found) snprintf(v, sizeof v, "%s", def ? def : "");
     // as Windows does: a value in matching quotes comes back without them (key="value" -> value)
     size_t vl = strlen(v);
-    if (found && vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { memmove(v, v + 1, vl - 2); v[vl - 2] = 0; }
+    if ((rt_game.features & RT_F_INI_UNQUOTE) && found && vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { memmove(v, v + 1, vl - 2); v[vl - 2] = 0; }
     if (!n) return 0;
     size_t len = strlen(v); if (len > n - 1) len = n - 1;
     memcpy(G2H(out), v, len); wr8(out + (uint32_t)len, 0);
@@ -646,7 +646,8 @@ SHIM(kernel32_VirtualAlloc, 4) {
     // MEM_RESERVE at a given address fails when anything is there, the exe's own image included. Fallout: New Vegas's
     // MemoryPool::PlatformReserveHeap tries 0x1000000, 0x2000000, ... until one fails to be taken; accepting
     // 0x1000000 put its pools inside the 16 MiB image's .rdata
-    if (ARG(0) && (ARG(2) & 0x2000) && gvm_taken(ARG(0), ARG(1))) { LAST_ERROR = 487; return 0; }   // ERROR_INVALID_ADDRESS
+    // off: as before, gvm_alloc treats a reserve inside an existing reservation as a commit and returns it
+    if ((rt_game.features & RT_F_STRICT_RESERVE) && ARG(0) && (ARG(2) & 0x2000) && gvm_taken(ARG(0), ARG(1))) { LAST_ERROR = 487; return 0; }   // ERROR_INVALID_ADDRESS
     uint32_t a = gvm_alloc(ARG(0), ARG(1), (ARG(2) & 0x1000) != 0, ARG(3));
     if (!a) LAST_ERROR = 8;   // ERROR_NOT_ENOUGH_MEMORY
     return a;
@@ -701,17 +702,20 @@ static uint32_t cmdline_a;
 extern char rt_cmdline[1024];
 SHIM(kernel32_GetCommandLineA, 0) { if (!cmdline_a) cmdline_a = gstrdup(rt_cmdline); return cmdline_a; }
 static int dll_known(const char *n); static uint32_t dll_load(const char *n);   // below (batch 2)
+const RtModule *rt_module_find(const char *name);   // rt32.c
+// a recompiled DLL is always found; system DLLs get handles only with RT_F_SYSTEM_DLL_HANDLES (off: 0, error 126)
+static int module_handle_known(const char *n) { return rt_module_find(n) || ((rt_game.features & RT_F_SYSTEM_DLL_HANDLES) && dll_known(n)); }
 SHIM(kernel32_GetModuleHandleA, 1) {
     const char *n = STR(0);
     if (!n || !strcasecmp(n, rt_game.exe)) return gimage_base;
-    if (dll_known(n)) return dll_load(n);   // system DLLs are always "loaded"
+    if (module_handle_known(n)) return dll_load(n);   // system DLLs are always "loaded"
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_GetModuleHandleW, 1) {
     char n[260]; if (!ARG(0)) return gimage_base;
     w_to_utf8(WSTR(0), n, sizeof n);
     if (!strcasecmp(n, rt_game.exe)) return gimage_base;
-    if (dll_known(n)) return dll_load(n);
+    if (module_handle_known(n)) return dll_load(n);
     LAST_ERROR = 126; return 0;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
@@ -897,12 +901,15 @@ static int dll_known(const char *n) {
     if (rt_module_find(n)) return 1;
     static const char *ok[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
         "ws2_32", "wsock32", "dinput8", "xinput1_3", "xinput1_4", "xinput9_1_0", "d3d9", "d3dx9_43", "steam_api",
-        "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet",
-        "dxgi", "d3d11", "opengl32", "physxloader", 0};   // the last four: delay-loaded, functions that fail politely (misc.c)
+        "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet", 0};
+    // delay-loaded, functions that fail politely (misc.c): only with RT_F_SYSTEM_DLL_HANDLES (a game probing for
+    // d3d11 or OpenGL would otherwise take a path that cannot work)
+    static const char *opt[] = {"dxgi", "d3d11", "opengl32", "physxloader", 0};
     char b[64]; snprintf(b, sizeof b, "%s", n);
     char *s = strrchr(b, '\\'); if (s) memmove(b, s + 1, strlen(s + 1) + 1);
     size_t l = strlen(b); if (l > 4 && !strcasecmp(b + l - 4, ".dll")) b[l - 4] = 0;
     for (int i = 0; ok[i]; i++) if (!strcasecmp(b, ok[i])) return 1;
+    if (rt_game.features & RT_F_SYSTEM_DLL_HANDLES) for (int i = 0; opt[i]; i++) if (!strcasecmp(b, opt[i])) return 1;
     return 0;
 }
 static uint32_t dll_load(const char *n) {

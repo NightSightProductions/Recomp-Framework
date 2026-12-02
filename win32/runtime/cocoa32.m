@@ -68,6 +68,8 @@ static void hud_apply(CAMetalLayer *l);
 // Metal's performance HUD exists only in a process started with MTL_HUD_ENABLED=1 (Metal reads it when it loads, before
 // any code of ours runs): without it, the program starts itself again with it set, once, before anything else happens.
 // The HUD then stays hidden until Cmd+Shift+H (hud_apply). RT_NO_METAL_HUD=1 skips this. Claude Opus - 2026-11-28
+// Built in only with METAL_HUD=1 (win32.mk: -DRT_METAL_HUD=1).
+#if RT_METAL_HUD
 #include <mach-o/dyld.h>
 __attribute__((constructor)) static void hud_env(int argc, char **argv) {
     (void)argc;
@@ -78,6 +80,11 @@ __attribute__((constructor)) static void hud_env(int argc, char **argv) {
     execv(path, argv);   // returns only on failure: carry on without the HUD
     unsetenv("MTL_HUD_ENABLED");
 }
+#endif
+static int feat(uint32_t f) { return (rt_game.features & f) != 0; }   // rt_game.features (rt32.h RT_F_*)
+// mouse positions in GetClientRect coordinates rather than the drawable's pixels: set by d3d9_metal.cpp when it is the
+// backend (and implied by RT_F_METALFX_PRESENT, which makes the drawable larger than the game's frame)
+int rt_cocoa_client_coords;
 @interface RtView : NSView
 @property uint32_t hwnd;
 @end
@@ -92,12 +99,12 @@ int rt_cocoa_mouse_grabbed(void) { return cursor_count < 0 || cursor_null || cur
 - (BOOL)wantsUpdateLayer { return YES; }
 - (CALayer *)makeBackingLayer {
     CAMetalLayer *l = [CAMetalLayer layer];
-    hud_apply(l);
+    if (feat(RT_F_METAL_HUD)) hud_apply(l);
     l.device = rt_metal_device();
     l.pixelFormat = MTLPixelFormatBGRA8Unorm;
     // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
     // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
-    { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); l.colorspace = cs; CGColorSpaceRelease(cs); }
+    if (feat(RT_F_SRGB_LAYER)) { CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); l.colorspace = cs; CGColorSpaceRelease(cs); }
     l.framebufferOnly = NO;
     l.maximumDrawableCount = 3;
     l.contentsGravity = kCAGravityResizeAspect;   // fullscreen / resized: scale the game's frame, keep its aspect
@@ -160,9 +167,9 @@ static void hud_apply(CAMetalLayer *l) {
 }
 - (void)keyDown:(NSEvent *)e {
     note_key(e, e.isARepeat ? "down (repeat)" : "down");
-    if ([self hud_key:e]) return;
+    if (feat(RT_F_METAL_HUD) && [self hud_key:e]) return;
     [self key:e down:1];
-    if (e.modifierFlags & NSEventModifierFlagCommand) return;
+    if (!feat(RT_F_WM_CHAR) || (e.modifierFlags & NSEventModifierFlagCommand)) return;
     NSString *t = e.characters;
     for (NSUInteger i = 0; i < t.length; i++) {
         unichar ch = [t characterAtIndex:i];
@@ -189,7 +196,7 @@ static void hud_apply(CAMetalLayer *l) {
     // Positions outside that (the parked pointer in the middle of 1920x1080 sat on its corner) made it drop mouse
     // capture, throwing away clicks (silent shots) and freezing the menu pointer. Claude Opus - 2026-11-28
     CGSize cs = ((CAMetalLayer *)self.layer).drawableSize;
-    { int cw, ch; if (rt_wnd_client_size(self.hwnd, &cw, &ch)) cs = CGSizeMake(cw, ch); }
+    if (rt_cocoa_client_coords || feat(RT_F_METALFX_PRESENT)) { int cw, ch; if (rt_wnd_client_size(self.hwnd, &cw, &ch)) cs = CGSizeMake(cw, ch); }
     if (cursor_grabbed) {
         // the Mac pointer is parked in the middle of the window: the game's pointer (menus) follows the mouse's
         // movement instead, kept inside the window. Before, it stayed in the middle: a dead menu. Claude Opus - 2026-11-28
@@ -208,8 +215,8 @@ static void hud_apply(CAMetalLayer *l) {
 }
 - (void)mouseMoved:(NSEvent *)e {
     // deltas in the game's pixels (AppKit's are in points: x2 on a Retina screen)
-    CGFloat k = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1;
-    int dx = (int)lround(e.deltaX * k), dy = (int)lround(e.deltaY * k);
+    CGFloat k = feat(RT_F_MOUSE_PIXEL_DELTAS) && self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1;
+    int dx = k != 1 ? (int)lround(e.deltaX * k) : (int)e.deltaX, dy = k != 1 ? (int)lround(e.deltaY * k) : (int)e.deltaY;
     __atomic_add_fetch(&rt_mouse_dx, dx, __ATOMIC_RELAXED); __atomic_add_fetch(&rt_mouse_dy, dy, __ATOMIC_RELAXED);
     rt_dinput_mouse_move(dx, dy);
     [self mouse:e msg:0x0200];
@@ -222,6 +229,11 @@ static void hud_apply(CAMetalLayer *l) {
 // finger travel, and no inertia (its momentum events kept zooming Fallout: New Vegas's map after the fingers lifted,
 // and bounced back at the end). The direction is the system's (natural scrolling included).
 - (void)scrollWheel:(NSEvent *)e {
+    if (!feat(RT_F_WHEEL_NOTCHES)) {   // the old continuous scaling
+        int dz = (int)(e.scrollingDeltaY * 40);
+        __atomic_add_fetch(&rt_mouse_dz, dz, __ATOMIC_RELAXED); if (dz) rt_dinput_mouse_wheel(dz);
+        return;
+    }
     static double acc;
     if (e.momentumPhase != NSEventPhaseNone) return;
     if (e.phase == NSEventPhaseBegan) acc = 0;
@@ -235,7 +247,7 @@ static void hud_apply(CAMetalLayer *l) {
     int dz = notches * 120;
     __atomic_add_fetch(&rt_mouse_dz, dz, __ATOMIC_RELAXED); rt_dinput_mouse_wheel(dz);
 }
-- (void)mouseDown:(NSEvent *)e { if (!cursor_grabbed) cursor_apply(); rt_keys[1] = 1; rt_dinput_mouse_button(0, 1); [self mouse:e msg:0x0201]; }
+- (void)mouseDown:(NSEvent *)e { if (feat(RT_F_MOUSE_GRAB) && !cursor_grabbed) cursor_apply(); rt_keys[1] = 1; rt_dinput_mouse_button(0, 1); [self mouse:e msg:0x0201]; }
 - (void)mouseUp:(NSEvent *)e { rt_keys[1] = 0; rt_dinput_mouse_button(0, 0); [self mouse:e msg:0x0202]; }
 - (void)rightMouseDown:(NSEvent *)e { rt_keys[2] = 1; rt_dinput_mouse_button(1, 1); [self mouse:e msg:0x0204]; }
 - (void)rightMouseUp:(NSEvent *)e { rt_keys[2] = 0; rt_dinput_mouse_button(1, 0); [self mouse:e msg:0x0205]; }
@@ -247,7 +259,7 @@ static int cursor_hidden;   // (and cursor_count, cursor_null, cursor_fs above:)
 // of the window and click another app. Movement deltas still arrive. RT_NO_MOUSE_GRAB=1 turns this off.
 static NSMutableDictionary<NSNumber *, NSWindow *> *windows;   // (defined below)
 static void cursor_grab(int on) {
-    static int off = -1; if (off < 0) off = getenv("RT_NO_MOUSE_GRAB") != NULL;
+    static int off = -1; if (off < 0) off = getenv("RT_NO_MOUSE_GRAB") != NULL || !feat(RT_F_MOUSE_GRAB);
     if (off) return;
     NSWindow *w = NSApp.keyWindow;
     if (on && (!w || !windows || ![windows.allValues containsObject:w])) {   // not key (yet): a visible game window of the active app
@@ -294,12 +306,12 @@ static void layer_report(NSWindow *w, const char *when) {
     if (getenv("RT_TRACE_KEYS")) rt_log("[cocoa] game window lost focus (now in front: %s)", NSWorkspace.sharedWorkspace.frontmostApplication.localizedName.UTF8String ?: "?");
     if (cursor_hidden) { [NSCursor unhide]; cursor_hidden = 0; }   // the cursor comes back over other apps
     cursor_grab(0);
-    rt_user32_capture_lost();
+    if (feat(RT_F_MOUSE_GRAB)) rt_user32_capture_lost();
     // keys are released, but the game is not told it was deactivated unless RT_SEND_DEACTIVATE is set: a fullscreen
     // Direct3D 9 game (Unreal Engine 3) answers WM_ACTIVATE(inactive) by minimizing and suspending its render thread
     // until the device comes back, which never happens here (the Mac window keeps rendering in the background)
     memset(rt_keys, 0, sizeof rt_keys);
-    static int send = -1; if (send < 0) send = getenv("RT_SEND_DEACTIVATE") != NULL;
+    static int send = -1; if (send < 0) send = getenv("RT_SEND_DEACTIVATE") != NULL || !feat(RT_F_NO_DEACTIVATE);
     if (send) rt_post_message(self.hwnd, 0x0006, 0, 0);
 }
 @end
@@ -374,7 +386,8 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
         } else {
             [win makeKeyAndOrderFront:nil];
             [win makeFirstResponder:v];
-            bring_forward(win);
+            if (feat(RT_F_BRING_FORWARD)) bring_forward(win);
+            else [NSApp activateIgnoringOtherApps:YES];
         }
         windows[@(hwnd)] = win;
         layer = (CAMetalLayer *)v.layer;
@@ -450,7 +463,7 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
             return;
         }
         int is = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
-        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); [win toggleFullScreen:nil]; if (on && !rt_background()) bring_forward(win); }
+        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); [win toggleFullScreen:nil]; if (on && !rt_background() && feat(RT_F_BRING_FORWARD)) bring_forward(win); }
     });
     return 1;
 }
@@ -765,7 +778,7 @@ void rt_cocoa_run(void (*fn)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        {   // a game: no App Nap (macOS stretches the timers and sleeps of an app in the background or covered by other
+        if (feat(RT_F_NO_APP_NAP)) {   // a game: no App Nap (macOS stretches the timers and sleeps of an app in the background or covered by other
             // windows, and a frame limiter built on Sleep() then drops to a fraction of its rate). Claude Fable - 2026-11-28
             static id activity;
             activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical

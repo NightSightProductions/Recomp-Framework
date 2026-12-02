@@ -36,7 +36,8 @@ static Msg queue[256]; static int nq;
 static pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER;
 static void post_to(pthread_t to, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     Wnd *w = wget(hwnd);
-    if (w) to = w->owner;
+    if (!(rt_game.features & RT_F_THREAD_MSGQ)) to = NULL;   // off: one queue, any thread takes any message
+    else if (w) to = w->owner;
     pthread_mutex_lock(&q_mu);
     if (nq < 256) queue[nq++] = (Msg){hwnd, msg, wp, lp, to};
     pthread_mutex_unlock(&q_mu);
@@ -130,11 +131,12 @@ SHIM(user32_DestroyWindow, 1) {
 }
 SHIM(user32_ShowWindow, 2) {   // SW_HIDE (0) orders the Mac window out; any other command shows it
     Wnd *w = wget(ARG(0)); int was = w && w->visible;
-    if (w) { int v = ARG(1) != 0; if (v != w->visible) rt_cocoa_set_visible(ARG(0), v); w->visible = v; }
+    if (w) { int v = ARG(1) != 0; if (v != w->visible && (rt_game.features & RT_F_THREAD_MSGQ)) rt_cocoa_set_visible(ARG(0), v); w->visible = v; }
     return (uint32_t)was;
 }
 // a thread ended: Windows destroys the windows it created (a splash-screen thread's window goes away with it)
 void rt_user32_thread_exit(void) {
+    if (!(rt_game.features & RT_F_THREAD_MSGQ)) return;
     pthread_t me = pthread_self();
     for (int i = 0; i < 64; i++) if (wnds[i].used && pthread_equal(wnds[i].owner, me)) {
         uint32_t h = 0x10000u + 0x10u * (uint32_t)i;
@@ -352,7 +354,7 @@ SHIM(user32_SetCapture, 1) { uint32_t p = capture; capture = ARG(0); if (trace_i
 int rt_cocoa_mouse_grabbed(void);
 void rt_user32_capture_lost(void) { capture = 0; }   // the grab ended (focus went elsewhere): Windows drops capture then
 SHIM(user32_ReleaseCapture, 0) {
-    if (capture && rt_cocoa_mouse_grabbed()) return 1;
+    if (capture && (rt_game.features & RT_F_KEEP_CAPTURE) && rt_cocoa_mouse_grabbed()) return 1;
     if (trace_in() && capture) rt_log("[user32] ReleaseCapture");
     capture = 0; return 1;
 }

@@ -3,7 +3,7 @@
 // time (dxbc-spirv's sm3 frontend -> SPIR-V -> SPIRV-Cross -> MSL) into project-owned Metal shaders, and a C table
 // describes each one so the renderer can bind it.
 //
-// usage: sm3msl OUT_DIR SHADER.bin...
+// usage: sm3msl [--pp-full] OUT_DIR SHADER.bin...
 //   SHADER.bin  raw token stream (version token .. end token), named {vs,ps}_<fnv1a32 of the bytes>.bin
 //   writes OUT_DIR/<name>.metal (entry point <name>) and OUT_DIR/sm3_shaders.inc (an Sm3ShaderInfo initializer list)
 //
@@ -102,6 +102,8 @@ void inputs_from_msl(const std::string &msl, Info &info) {
     }
 }
 
+extern "C" int sm3msl_pp_full = 0;   // see sm3msl.h
+
 bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, std::string &err) {
     ir::Builder builder;
     util::ByteReader reader(tokens.data(), tokens.size() * 4);
@@ -112,10 +114,10 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
     if (!converter.convertShader(builder)) { err = "sm3 conversion failed"; return false; }
 
     ir::CompileOptions co = {};
-    // partial precision (_pp) runs at full precision: D3D9-era AMD and Nvidia cards ignored the hint (fp24/fp32), and
+    // sm3msl_pp_full (opt-in): partial precision (_pp) runs at full precision: D3D9-era AMD and Nvidia cards ignored the hint (fp24/fp32), and
     // shaders were written for that. As real 16-bit floats (max 65504) Fallout: New Vegas's point lights, which square
     // a world-space distance, cut off hard about 256 units out; colors band too
-    co.min16Options.enableFloat16 = false;
+    if (sm3msl_pp_full) co.min16Options.enableFloat16 = false;
     co.cseOptions.relocateDescriptorLoad = true;
     co.descriptorIndexing.optimizeDescriptorIndexing = true;
     ir::legalizeIr(builder, co);
@@ -243,7 +245,8 @@ extern "C" void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io) {
 
 #ifndef SM3MSL_LIB
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: sm3msl OUT_DIR SHADER.bin...\n"); return 2; }
+    if (argc > 1 && !strcmp(argv[1], "--pp-full")) { sm3msl_pp_full = 1; argv++; argc--; }
+    if (argc < 3) { fprintf(stderr, "usage: sm3msl [--pp-full] OUT_DIR SHADER.bin...\n"); return 2; }
     std::string out = argv[1];
     std::ostringstream table;
     int ok = 0, bad = 0;

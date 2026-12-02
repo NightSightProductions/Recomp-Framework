@@ -75,4 +75,12 @@ char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3ShaderInfo *in
 #ifdef __cplusplus
 extern "C"
 #endif
-void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io);   // a cached shader's vertex inputs, checked against its source
+void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io);
+// 1: partial precision (_pp) at full precision (no 16-bit floats); 0 (default): _pp as min16 floats, as before.
+// Runtime: set from rt_game.features & RT_F_PP_FULL; offline: sm3msl --pp-full (sm3msl.mk SM3_PP_FULL = 1)
+#ifdef __cplusplus
+extern "C"
+#else
+extern
+#endif
+int sm3msl_pp_full;   // a cached shader's vertex inputs, checked against its source
