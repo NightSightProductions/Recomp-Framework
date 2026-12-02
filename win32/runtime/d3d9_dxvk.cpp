@@ -29,7 +29,9 @@ extern "C" int rt_cocoa_drawable_size(void *layer, int *w, int *h);
 // pixels, shown as macOS points): otherwise the frame covers a quarter of a Retina or fullscreen window
 void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) {
     int a = 0, b = 0;
-    if (!rt_cocoa_drawable_size(rt_window_layer((uint32_t)(uintptr_t)hwnd), &a, &b)) rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b);
+    // (RT_F_DXVK_DRAWABLE_SIZE; without it, the window's client size as before)
+    if (!(rt_game.features & RT_F_DXVK_DRAWABLE_SIZE) || !rt_cocoa_drawable_size(rt_window_layer((uint32_t)(uintptr_t)hwnd), &a, &b))
+        rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b);
     *w = (uint32_t)a; *h = (uint32_t)b;
 }
 void *wsi_layer(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd); }

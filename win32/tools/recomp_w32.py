@@ -14,6 +14,14 @@ codegen are carried over, with the i386 differences:
 
 usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...]
        [--module NAME.dll --base HEX] [--via-iat DLL,DLL...] [--code-patch FILE] [--funcs FILE]
+       [--discover2] [--cxx-eh]
+  --discover2: more function-start heuristics (ret imm16 sanity check, multi-byte no-op padding, a single int3,
+  exported functions, runs of code pointers; switch-table starts and vtable neighbours weak), the jump-table
+  fallbacks (index 0 unused, negative indices) and calls to targets outside the image through call_ind. Off: the
+  original discovery, unchanged output for existing games. Modules (--module) and --code-patch builds imply the
+  outside-image calls.
+  --cxx-eh: MSVC C++ exception handling: FuncInfo funclets and catch handlers become (weak) function starts and
+  functions with catch blocks run under a setjmp frame (the runtime's _CxxThrowException needs RT_F_CXX_EH)
   --code-patch FILE: lines "ADDR HEXBYTES" overwrite the image's bytes before translating: code a DLL rewrites at
   run time (the runtime's RT_CODE_PATCHES records such changes)
   --funcs FILE: lines "ADDR SIZE": function starts known exactly (a decompilation's function list), added as strong
@@ -235,10 +243,10 @@ class FuncGen:
             bound = self.table_limit(prev, len(prev), mm.index)
             tbl = self.read_table(ta, bound or 4096, bound)
             fwd_empty = not tbl
-            if not tbl:   # index 0 never used (the code handles that case before the jump: e.g. MSVC memcpy's [eax*4+T],
+            if not tbl and DISCOVER2:   # index 0 never used (the code handles that case before the jump: e.g. MSVC memcpy's [eax*4+T],
                           # eax = dst & 3 with 0 excluded): the slot holds unrelated bytes, the entries follow it
                 tbl = self.read_table(ta + 4, (bound - 1) if bound else 4096, bound)
-            if not bound or not tbl:   # MSVC memmove's backward copies index with negative values: [ecx*4 + table_end], ecx -7..0
+            if DISCOVER2 and (not bound or not tbl):   # MSVC memmove's backward copies index with negative values: [ecx*4 + table_end], ecx -7..0
                 k = 1
                 while k <= 16:
                     try: t = self.pe.u32(ta - 4 * k)
@@ -359,7 +367,7 @@ class FuncGen:
     def tail(self, t, frm):
         if t in self.tr.funcs:
             return "F_%x(c); return;" % t
-        if self.outside(t): return "call_ind(c, 0x%xu); return;" % t
+        if OUTSIDE_IND and self.outside(t): return "call_ind(c, 0x%xu); return;" % t
         return "missing_func(c, 0x%xu, 0x%xu); return;" % (t, frm)
 
     def outside(self, t):
@@ -380,7 +388,7 @@ class FuncGen:
             t = op.imm & 0xFFFFFFFF
             if t == nxt: e("PUSH(c, 0x%xu);" % nxt); return   # call $+5 ; pop reg  (get EIP)
             if t in self.tr.funcs: e("PUSH(c, 0x%xu); F_%x(c);" % (nxt, t))
-            elif self.outside(t): e("PUSH(c, 0x%xu); call_ind(c, 0x%xu);" % (nxt, t))
+            elif OUTSIDE_IND and self.outside(t): e("PUSH(c, 0x%xu); call_ind(c, 0x%xu);" % (nxt, t))
             else: e("PUSH(c, 0x%xu); missing_func(c, 0x%xu, 0x%xu);" % (nxt, t, i.address))
             return
         slot = self.iat_slot(op)
@@ -946,9 +954,6 @@ class FuncGen:
             if op.type == X.X86_OP_MEM: return "(uint64_t)%s" % self.rd(op, 8)
             return "(uint64_t)%s" % self.rd(op)
         # MMX <-> SSE conversions: two int32 lanes <-> two floats (the source can be memory, so no MMX register)
-        if m == "cvtpi2ps" and len(ops) == 2 and self.isx(ops[0]):
-            X_ = self.xmm(ops[0])
-            e("{ uint64_t s_ = %s; XMM x_ = %s; x_.f[0] = (float)(int32_t)(uint32_t)s_; x_.f[1] = (float)(int32_t)(uint32_t)(s_ >> 32); %s = x_; }" % (rd64(ops[1]), X_, X_)); return True
         if m in ("cvtps2pi", "cvttps2pi") and len(ops) == 2 and self.ismm(ops[0]):
             src = "%s.f" % self.xmm(ops[1]) if self.isx(ops[1]) else None
             if src is None: e("{ uint64_t q_ = %s; float f_[2]; memcpy(f_, &q_, 8);" % rd64(ops[1]))
@@ -1228,11 +1233,15 @@ class FuncGen:
 
 # ---------------- whole-program translation ----------------
 VIA_IAT = set()   # lower-case DLL names recompiled as modules: calls into them go through the IAT slot
+DISCOVER2 = False   # --discover2 (see the usage text); off: discovery and jump tables as before
+CXX_EH = False      # --cxx-eh: C++ EH funclets as starts, setjmp wrappers for functions with catch blocks
+OUTSIDE_IND = False # calls/jumps to targets outside the image go through call_ind (--discover2, modules, --code-patch)
 
 
 class Translator:
-    def __init__(self, path, base=None, code_patch=None):
+    def __init__(self, path, base=None, code_patch=None, module=None):
         self.pe = PE32(path, base)
+        self.module = module
         if code_patch:   # bytes a DLL writes over the code at run time: translate the patched code
             d = bytearray(self.pe.data); n = 0
             for line in open(code_patch):
@@ -1270,7 +1279,7 @@ class Translator:
                 except (KeyError, StopIteration): continue
                 ins = next(lite.disasm_lite(blob, a - k, 1), None)
                 if ins and ins[1] == k and (ins[2].startswith("ret") or ins[2] == "jmp" or ins[2] == "int3"):
-                    if k == 3 and ins[2].startswith("ret") and not ret_imm(a): continue
+                    if DISCOVER2 and k == 3 and ins[2].startswith("ret") and not ret_imm(a): continue
                     return True
             return False
         def ret_imm(a):
@@ -1299,22 +1308,24 @@ class Translator:
             if a in codes: return True
             p = byte_at(a - 1)
             if a % 16 == 0 and p in (0xCC, 0xC3, 0x90) or (p == 0xCC and byte_at(a - 2) == 0xCC): return True
-            if a % 16 == 0 and ret_imm(a): return True   # aligned, right after ret imm16 (no padding needed)
-            if a % 16 == 0 and byte_at(a - 1) in (0x00, 0xFF, 0x90) and after_padding(a): return True   # multi-byte no-op padding
+            if a % 16 == 0 and (ret_imm(a) if DISCOVER2 else byte_at(a - 3) == 0xC2): return True   # aligned, right after ret imm16 (no padding needed)
+            if DISCOVER2 and a % 16 == 0 and byte_at(a - 1) in (0x00, 0xFF, 0x90) and after_padding(a): return True   # multi-byte no-op padding
             if a % 16 == 0 and pe.is_code(a - 4):   # aligned, right after the previous function's inline switch table
                 try:   # weak: the 4 bytes can as well be an instruction's immediate (cmp [x], offset function)
                     if pe.is_code(pe.u32(a - 4)):
-                        if weak_ok: weak.add(a)
+                        if weak_ok and DISCOVER2: weak.add(a)
                         return True
                 except (KeyError, StopIteration): pass
             # packed CRT code (no padding): right after a ret / ret imm16 / jmp rel32. Weaker evidence: such a start
             # gets a function but never ends another function's body (it might be mid-instruction there)
             # (also a single int3: MSVC pads one 0xCC after a call that never returns, e.g. before a CRT initializer)
-            if weak_ok and (p == 0xC3 or p == 0xCC or ret_imm(a) or byte_at(a - 5) == 0xE9 or ends_flow(a)):
+            if weak_ok and (p == 0xC3 or (DISCOVER2 and p == 0xCC) or (ret_imm(a) if DISCOVER2 else byte_at(a - 3) == 0xC2)
+                            or byte_at(a - 5) == 0xE9 or ends_flow(a)):
                 weak.add(a); return True
             return False
         starts = {pe.entry}
-        starts |= {va for _, va in pe.exports.values() if pe.is_code(va)}   # a DLL's exported functions
+        if DISCOVER2 or self.module:   # a DLL's exported functions
+            starts |= {va for _, va in pe.exports.values() if pe.is_code(va)}
         starts |= {va for va in KNOWN if pe.is_code(va)}   # --funcs: exact function starts (a decompilation's list)
         # code pointers in data
         aligned = []   # 16-byte aligned code pointers that failed the boundary test: (table index, value)
@@ -1339,7 +1350,7 @@ class Translator:
         # numeric tables hold such values by coincidence (Blacklight's 0x17acd2c: 0xfe2aa0 sits between a dec and its
         # jne), and a strong start there would cut the real function in two and lose its flags at the cut.
         for i, v in aligned:
-            if (i > 0 and words[i - 1] in starts) or (i + 1 < len(words) and words[i + 1] in starts): starts.add(v); weak.add(v)
+            if (i > 0 and words[i - 1] in starts) or (i + 1 < len(words) and words[i + 1] in starts): starts.add(v); DISCOVER2 and weak.add(v)
         # C++ exception handling (MSVC FuncInfo): each function with try blocks or destructors has a handler stub
         # "... mov eax, offset FuncInfo; jmp __CxxFrameHandler" in .text. The unwind funclets and catch handlers it
         # lists are functions the runtime calls (crt.c _CxxThrowException); a catch handler returns the address
@@ -1352,7 +1363,7 @@ class Translator:
         def eh_start(v):
             if v and pe.is_code(v) and v not in starts: starts.add(v); weak.add(v)
         n_fi = 0
-        for cva, blob in codes.items():
+        for cva, blob in (codes.items() if CXX_EH else ()):
             o = blob.find(b"\xB8")
             while o >= 0:
                 if o + 10 <= len(blob) and blob[o + 5] == 0xE9:
@@ -1378,13 +1389,14 @@ class Translator:
                             if ntry:   # the stub starts up to 32 bytes before the mov (cookie checks)
                                 for back in range(0, 33): self.eh_stubs.add(cva + o - back)
                 o = blob.find(b"\xB8", o + 1)
-        print("C++ EH: %d FuncInfo tables" % n_fi)
+        if CXX_EH: print("C++ EH: %d FuncInfo tables" % n_fi)
         # a run of consecutive code pointers that holds a known function is a table of functions (vtable, CRT
         # initializer table): the rest of the run are functions too, even unaligned ones packed after a previous
         # function's switch table. Weak starts: a wrong guess never ends another function's body. Applied again
         # after each closure pass, since the closure finds more of the run's members.
         def table_runs():
             added = []
+            if not DISCOVER2: return added
             k = 0
             while k < len(words):
                 if not (pe.text_lo <= words[k] < pe.text_hi): k += 1; continue
@@ -1511,7 +1523,7 @@ def write_if_changed(path, text):
 
 
 def main():
-    global TR
+    global TR, DISCOVER2, CXX_EH, OUTSIDE_IND
     args = sys.argv[1:]
     path, outdir = args[0], args[1]
     def opt(name):
@@ -1537,7 +1549,10 @@ def main():
     module = opt("--module")   # a DLL recompiled with the game: its own tables (rt_mod_<name>), no exe globals
     base = int(opt("--base"), 16) if opt("--base") else None
     if opt("--via-iat"): VIA_IAT.update(x.strip().lower() for x in opt("--via-iat").split(",") if x.strip())
-    TR = Translator(path, base, opt("--code-patch"))
+    DISCOVER2 = "--discover2" in args
+    CXX_EH = "--cxx-eh" in args
+    OUTSIDE_IND = DISCOVER2 or bool(module) or bool(opt("--code-patch"))
+    TR = Translator(path, base, opt("--code-patch"), module)
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)
     order = TR.funcs_list if not only else only

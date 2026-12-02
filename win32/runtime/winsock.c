@@ -70,7 +70,10 @@ static void sa_out(const struct sockaddr_storage *h, uint32_t g, uint32_t glenp)
 static int host_af(uint32_t af) { return af == 2 ? AF_INET : af == 23 ? AF_INET6 : af == 0 ? AF_UNSPEC : -1; }
 
 // ---- sockets ----
+// RT_F_NETWORK clear: no real network. Sockets fail to open (WSAENETDOWN) and names don't resolve (WSAHOST_NOT_FOUND)
+static int net_on(void) { return (rt_game.features & RT_F_NETWORK) != 0; }
 static uint32_t ws_socket(uint32_t af, uint32_t type, uint32_t proto) {
+    if (!net_on()) { LAST_ERROR = 10050; WS_TRACE("[net] socket: network off (RT_F_NETWORK)"); return SOCKET_ERROR; }   // INVALID_SOCKET
     int haf = host_af(af); if (haf < 0) { LAST_ERROR = 10047; return SOCKET_ERROR; }
     int fd = socket(haf, (int)type, (int)proto);
     if (fd < 0) return fail();
@@ -204,6 +207,7 @@ static uint32_t ws_fdisset(uint32_t s, uint32_t set) {
 // gethostbyname: one per-thread hostent block, as on Windows (valid until the thread's next call)
 static __thread uint32_t hostent_blk;
 static uint32_t ws_gethostbyname(const char *name) {
+    if (!net_on()) { LAST_ERROR = 11001; return 0; }
     struct addrinfo hints = {0}, *res = NULL; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
     if (!name || getaddrinfo(name, NULL, &hints, &res) || !res) { LAST_ERROR = 11001; WS_TRACE("[net] gethostbyname(%s) -> not found", name ? name : "?"); return 0; }
     if (!hostent_blk) hostent_blk = gcalloc(1, 1024);
@@ -276,6 +280,7 @@ SHIM(ws2_32_WSAIoctl, 9) {   // (s, code, in, inlen, out, outlen, *returned, ove
     LAST_ERROR = 10045; return SOCKET_ERROR;
 }
 SHIM(ws2_32_getnameinfo, 7) {   // (sa, salen, host, hostlen, serv, servlen, flags): NI_* values match
+    if (!net_on()) return 11001;
     struct sockaddr_storage h; socklen_t n = sa_in(ARG(0), (int)ARG(1), &h);
     if (!n) return 10047;
     char host[1025] = "", serv[32] = "";
@@ -306,6 +311,7 @@ void I_ws2_32_ord12(CPU *c) { I_wsock32_ord11(c); }
 // getaddrinfo / freeaddrinfo: the host's resolver, results as 32-bit ADDRINFOA lists (flags, family, socktype,
 // protocol, addrlen, canonname, addr, next) with sockaddr_in copied after each entry. Claude Opus - 2026-11-28
 SHIM(ws2_32_getaddrinfo, 4) {   // (node, service, hints, ADDRINFOA **result) -> 0 or a WSA error
+    if (!net_on()) { if (ARG(3)) wr32(ARG(3), 0); return 11001; }   // WSAHOST_NOT_FOUND
     struct addrinfo h, *res = NULL; memset(&h, 0, sizeof h);
     if (ARG(2)) { h.ai_flags = (int)(rd32(ARG(2)) & 0x3); h.ai_family = (int)rd32(ARG(2) + 4) == 23 ? AF_INET6 : (int)rd32(ARG(2) + 4) == 2 ? AF_INET : AF_UNSPEC;
                   h.ai_socktype = (int)rd32(ARG(2) + 8); h.ai_protocol = (int)rd32(ARG(2) + 12); }

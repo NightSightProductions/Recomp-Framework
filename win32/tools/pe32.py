@@ -48,7 +48,8 @@ class PE32:
         self.imports = []    # (dll, name, slot)
         self.read_imports()
         self.exports = {}    # ordinal -> (name or None, VA): code and data exports (forwarders skipped)
-        self.read_exports()
+        try: self.read_exports()
+        except (KeyError, StopIteration, struct.error): self.exports = {}   # an odd export directory: none
         self.tls = None
 
     @staticmethod

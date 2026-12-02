@@ -86,7 +86,44 @@ typedef struct {
     const char *image;       // the executable image to load, e.g. a DRM-free copy made at build time ("orig.exe"):
                              // found in the app's Resources, next to the binary, or one folder up (dev builds)
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
+    uint32_t features;       // RT_F_* opt-in runtime behaviours (0: the runtime behaves as it always has)
 } RtGame32;
+
+// rt_game.features: behaviours a game opts into. Each was added for a particular port (FNV, BLR) and changes what an
+// existing game would see, so none is on unless the game's game.c sets it before rt_init.
+#define RT_F_THREAD_MSGQ          (1u << 0)    // user32: a window's messages go to the thread that created it; WM_QUIT
+                                               // to the calling thread; a thread's windows close when it exits;
+                                               // ShowWindow orders the Mac window in and out
+#define RT_F_KEEP_CAPTURE         (1u << 1)    // user32: ReleaseCapture ignored while the mouse is grabbed (BLR)
+#define RT_F_MOUSE_GRAB           (1u << 2)    // cocoa/dinput: a hidden cursor is parked and detached (relative mouse);
+                                               // an exclusive DirectInput mouse hides and grabs it
+#define RT_F_MOUSE_PIXEL_DELTAS   (1u << 3)    // cocoa: mouse deltas in backing pixels (x backingScaleFactor)
+#define RT_F_WHEEL_NOTCHES        (1u << 4)    // cocoa: the wheel in 120-per-notch steps, trackpad momentum dropped
+#define RT_F_NO_DEACTIVATE        (1u << 5)    // cocoa: losing focus posts no WM_ACTIVATE(WA_INACTIVE)
+#define RT_F_BRING_FORWARD        (1u << 6)    // cocoa: the game's window is ordered front (and re-activated) on
+                                               // creation and on entering fullscreen
+#define RT_F_NO_APP_NAP           (1u << 7)    // cocoa: App Nap off while running (latency-critical activity)
+#define RT_F_METAL_HUD            (1u << 8)    // cocoa: Cmd+Shift+H toggles Apple's Metal HUD, Cmd+Shift+U MetalFX
+#define RT_F_SRGB_LAYER           (1u << 9)    // Metal layers tagged sRGB
+#define RT_F_METALFX_PRESENT      (1u << 10)   // mtl_render: the drawable at window pixels, MetalFX spatial upscale
+#define RT_F_METAL_2_FRAMES       (1u << 11)   // mtl_render: 2 frames in flight (default 3)
+#define RT_F_METAL_PIPELINE_ARCHIVE (1u << 12) // mtl_render: a binary pipeline archive for mtlr_prewarm
+#define RT_F_METAL_STATE_CACHE    (1u << 13)   // mtl_render: encoder state cache, trimmed constant uploads
+#define RT_F_DXVK_DRAWABLE_SIZE   (1u << 14)   // d3d9 (DXVK): the swapchain extent is the layer's drawable size
+#define RT_F_PP_FULL              (1u << 15)   // sm3msl at run time: partial-precision (_pp) math at full precision
+#define RT_F_COM_DSOUND_DSHOW     (1u << 16)   // CoCreateInstance gives DirectSound and a DirectShow filter graph
+#define RT_F_STEAM_AUTH_TICKET    (1u << 17)   // steam: GetAuthSessionTicket (a placeholder ticket offline)
+#define RT_F_NETWORK              (1u << 18)   // winsock/wininet open real sockets and HTTP requests
+#define RT_F_CXX_EH               (1u << 19)   // _CxxThrowException catches through the translator's --cxx-eh frames
+#define RT_F_WM_CHAR              (1u << 20)   // cocoa: keyDown posts WM_CHAR (as TranslateMessage would)
+#define RT_F_GUEST_MIMALLOC       (1u << 21)   // the guest heap on mimalloc (a 1.5 GiB arena; HeapSize is the usable size)
+#define RT_F_CHDIR_GAME_DIR       (1u << 22)   // rt_init: chdir to the game folder (relative paths resolve there)
+#define RT_F_GUARD_FILE_MODIFY    (1u << 23)   // deletes/renames only under the game's content, save and temp folders
+#define RT_F_PATH_ABOVE_WINDIR    (1u << 24)   // drive paths above win_dir map next to the game folder (exe in Binaries\Win32)
+#define RT_F_SYSTEM_DLL_HANDLES   (1u << 25)   // GetModuleHandle/LoadLibrary give handles for system DLLs the runtime
+                                               // implements (d3d11, dxgi, opengl32, physxloader included)
+#define RT_F_STRICT_RESERVE       (1u << 26)   // VirtualAlloc(MEM_RESERVE) over a taken range fails (487) as on Windows
+#define RT_F_INI_UNQUOTE          (1u << 27)   // GetPrivateProfileString strips matching quotes from values
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)

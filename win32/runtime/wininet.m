@@ -37,6 +37,7 @@ SHIM(wininet_HttpOpenRequestW, 8) {   // (connection, verb, object, version, ref
 }
 SHIM(wininet_HttpSendRequestW, 5) {   // (request, headers, headers length, optional data, optional length)
     Inet *r = iget(ARG(0)); if (!r) { LAST_ERROR = 6; return 0; }
+    if (!(rt_game.features & RT_F_NETWORK)) { LAST_ERROR = 12029; return 0; }   // network off: ERROR_INTERNET_CANNOT_CONNECT
     char hdr[2048] = ""; w8(ARG(1), hdr, sizeof hdr);
     char url[1400]; snprintf(url, sizeof url, "%s://%s:%u%s%s", r->secure ? "https" : "http", r->host, r->port ? r->port : (r->secure ? 443 : 80), r->path[0] == '/' ? "" : "/", r->path);
     NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithUTF8String:url]]];

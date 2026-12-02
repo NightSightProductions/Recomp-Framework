@@ -1,6 +1,6 @@
 --- a/src/kosmickrisp/bridge/mtl_compiler.m
 +++ b/src/kosmickrisp/bridge/mtl_compiler.m
-@@ -34,6 +34,22 @@
+@@ -34,6 +34,23 @@
  }
  
  /* Library */
@@ -8,7 +8,8 @@
 + * options: Vulkan pipelines that share a shader (DXVK makes one per render
 + * state) would otherwise send the same source through the Metal compiler
 + * again, stalling the draw that needed the pipeline. Libraries are immutable
-+ * and thread-safe, so one is handed to every caller (retained per caller). */
++ * and thread-safe, so one is handed to every caller (retained per caller).
++ * Opt-in: only with KK_LIBRARY_CACHE=1 in the environment. */
 +#include <os/lock.h>
 +static NSMutableDictionary<NSString *, id<MTLLibrary>> *lib_cache;
 +static os_unfair_lock lib_cache_lock = OS_UNFAIR_LOCK_INIT;
@@ -23,10 +24,14 @@
  mtl_library *
  mtl_new_library(mtl_compiler *compiler, const char *src,
                  enum mtl_language_version msl_version,
-@@ -41,6 +57,41 @@
+@@ -41,6 +57,45 @@
                  enum mtl_math_floating_point_functions math_fp_fns)
  {
     @autoreleasepool {
++      /* opt-in (KK_LIBRARY_CACHE=1): off, every call compiles as before */
++      if (!getenv("KK_LIBRARY_CACHE"))
++         return mtl_new_library_uncached(compiler, src, msl_version, math_mode, math_fp_fns);
++
 +      NSString *key = [NSString stringWithFormat:@"%d/%d/%d/%p/%s", (int)msl_version, (int)math_mode,
 +                                                 (int)math_fp_fns, compiler, src];
 +      os_unfair_lock_lock(&lib_cache_lock);

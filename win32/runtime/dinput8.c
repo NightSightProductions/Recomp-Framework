@@ -121,12 +121,12 @@ void rt_cocoa_set_cursor_exclusive(int on);
 static uint32_t dev_SetCooperativeLevel(CPU *c, ComObj *s, const ComMethod *m) { ((DiDev *)s)->coop = M(2); return DI_OK; }
 static uint32_t dev_Acquire(CPU *c, ComObj *s, const ComMethod *m) {
     DiDev *d = (DiDev *)s; int was = d->acquired; d->acquired = 1;
-    if (d->kind == 2 && (d->coop & 1)) rt_cocoa_set_cursor_exclusive(1);
+    if (d->kind == 2 && (d->coop & 1) && (rt_game.features & RT_F_MOUSE_GRAB)) rt_cocoa_set_cursor_exclusive(1);
     return was ? DI_NOEFFECT : DI_OK;
 }
 static uint32_t dev_Unacquire(CPU *c, ComObj *s, const ComMethod *m) {
     DiDev *d = (DiDev *)s; d->acquired = 0;
-    if (d->kind == 2) rt_cocoa_set_cursor_exclusive(0);
+    if (d->kind == 2 && (rt_game.features & RT_F_MOUSE_GRAB)) rt_cocoa_set_cursor_exclusive(0);
     return DI_OK;
 }
 static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {

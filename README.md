@@ -245,10 +245,8 @@ A translator and runtime for i386 PE executables (Direct3D 9 era games, e.g. Unr
 of the x86-64 pipeline: guest memory is a 4 GiB reservation, Win32 APIs are native shims (`win32/runtime/`), and DLLs
 the game ships (PhysX, Ogg Vorbis, Bink, OpenSSL…) are translated as modules alongside the executable.
 
-This branch (`fnv-win32`) is the one the Fallout: New Vegas port builds against
-([fnv_decomp_recomp](https://github.com/bmbowdish/fnv_decomp_recomp), `recomp/fnv`, where this repository is a
-submodule). Games ported on this target so far: Blacklight: Retribution (BLR Classic, Unreal Engine 3) and Fallout:
-New Vegas (Gamebryo).
+Games ported on this target so far: Blacklight: Retribution (BLR Classic, Unreal Engine 3) and Fallout: New Vegas
+(Gamebryo; [fnv_decomp_recomp](https://github.com/bmbowdish/fnv_decomp_recomp), where this repository is a submodule).
 
 A game project is a Makefile that sets a few variables and includes `win32/win32.mk`; its targets are `gen`
 (translate), `boot` (build the binary), `app` (build the `.app`) and `runtime` (compile check without the game).
@@ -265,6 +263,29 @@ A game project is a Makefile that sets a few variables and includes `win32/win32
 | `HOOKS` | `address code` lines: C run before the instruction at that address (game fixes hooked into translated code) |
 | `CODE_PATCH` | `address hex-bytes` lines written over the image before translating (code a DLL rewrites at run time) |
 
+### Opt-in behaviours
+
+Behaviour added for a particular port is off by default, so a game that sets none of it builds and runs as before.
+Build and translator switches (Makefile, default 0):
+
+| Variable | |
+|---|---|
+| `DISCOVER2=1` | The translator's newer function-start heuristics, jump-table fallbacks and calls outside the image (`recomp_w32.py --discover2`) |
+| `CXX_EH=1` | MSVC C++ exceptions: catch handlers as functions, setjmp frames for functions with catch blocks (`--cxx-eh`; with `RT_F_CXX_EH`) |
+| `SM3_PP_FULL=1` | Offline shaders: partial precision at full precision (`sm3msl --pp-full`; with `RT_F_PP_FULL`) |
+| `SHADER_INVARIANCE=1` | Metal shaders compiled with `-fpreserve-invariance` |
+| `DEV_INFO_PLIST=1` | The development binary embeds an Info.plist (bundle ID: a persistent Metal shader cache) |
+| `METAL_HUD=1` | The app relaunches with `MTL_HUD_ENABLED=1` so Metal's HUD can be shown (with `RT_F_METAL_HUD`) |
+
+Run-time behaviours are bits of `rt_game.features`, set in the game's `main()` before `rt_init` (`RT_F_*`, listed with
+what each does in `win32/runtime/rt32.h`): per-thread message queues, mouse grab and pixel deltas, wheel notches, focus
+handling, sRGB layers, MetalFX present upscaling, frames in flight, the pipeline archive and encoder state cache,
+DirectSound/DirectShow through COM, networking, the mimalloc guest heap, file-delete guards, path mapping, system DLL
+handles and others. The DXVK path's KosmicKrisp library cache (patches/mesa/0006) is on with `KK_LIBRARY_CACHE=1`.
+
+Shaders built by an older `sm3msl` must be rebuilt (`make shaders`): the vertex attribute scale buffer is now
+`float4[16]`, and the runtime's shader cache moved to `shader_cache_v4`.
+
 | Area | |
 |---|---|
 | Direct3D 9 | `d3d9_metal.cpp` + `mtl_render.m`: a Direct3D 9 device on Metal (`D3D9_BACKEND=metal`, or `RT_D3D9=metal` in a DXVK build), with SM3 shaders converted by `sm3msl` (dxbc-spirv + SPIRV-Cross) and cached as Metal libraries and a pipeline archive; or DXVK on KosmicKrisp (`d3d9_dxvk.cpp`). `d3d9_bridge.cpp` turns the 32-bit guest's COM calls into either backend's |
@@ -272,7 +293,7 @@ A game project is a Makefile that sets a few variables and includes `win32/win32
 | Direct3DX 9 | `d3dx9.c`: the D3DX 9 functions games import (math and helpers) |
 | Audio | `dsound.c`: DirectSound 8 buffers mixed on CoreAudio; `xaudio2_9.c`; `mmio.c` (wave files) |
 | Video, music | `dshow.m`: DirectShow graphs played through AVFoundation (music); Bink through the game's own `binkw32.dll`, translated as a module |
-| Memory | `gheap.c`: the guest heap on mimalloc (`RT_HEAP_MB`, default 1536) |
+| Memory | `gheap.c`: the guest heap on mimalloc with `RT_F_GUEST_MIMALLOC` (`RT_HEAP_MB`, default 1536) |
 | Controllers | `runtime/gamepad.m`: GameController as XInput, shared with the 64-bit runtime |
 | Scripted input | `dinput8.c`: `rt_dinput_key_control` (hold, tap or disable a key), `rt_dinput_key_state` and `rt_dinput_key_down` (a key's state as the game, the user or a script set it), for a game's own script layer |
 | Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
@@ -284,8 +305,8 @@ Settings of the Metal renderer:
 | `RT_D3D9=metal` | Use the Metal renderer (a build with DXVK; a `D3D9_BACKEND=metal` build always does) |
 | `RT_D3DM_OCCLUSION=0` | Answer every occlusion query "visible" (real queries are on by default) |
 | `RT_D3DM_OCC_WAIT_US=µs` | How long a frame may wait for occlusion results (default 1000) |
-| `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 2) |
-| `RT_METALFX=0` | No MetalFX upscaling (on by default when the game renders below the window's pixel size; Cmd+Shift+U toggles it) |
+| `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 3; 2 with `RT_F_METAL_2_FRAMES`) |
+| `RT_METALFX=0` | No MetalFX upscaling (on with `RT_F_METALFX_PRESENT` when the game renders below the window's pixel size; Cmd+Shift+U toggles it) |
 | `RT_D3DM_NOVSYNC=1` | Present without waiting for the display |
 | `RT_RENDER_SCALE=0..1` | Render the scene below the window's pixel size and upscale it with MetalFX (temporal by default; `RT_TAA=0` for spatial) |
 | `RT_FORCE_AF=n` | Anisotropic filtering forced to n |

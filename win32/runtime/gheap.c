@@ -15,6 +15,7 @@ static __thread mi_heap_t *th;
 uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot);
 
 static void init(void) {
+    if (!(rt_game.features & RT_F_GUEST_MIMALLOC)) { on = 0; return; }   // off: the size-class heap only (as before)
     const char *e = getenv("RT_HEAP");
     if (e && *e == '0') { on = 0; rt_log("[heap] mimalloc off (RT_HEAP=0)"); return; }
     uint32_t mb = getenv("RT_HEAP_MB") ? (uint32_t)atoi(getenv("RT_HEAP_MB")) : 1536;

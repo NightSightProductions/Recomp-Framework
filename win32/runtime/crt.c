@@ -775,6 +775,11 @@ static void eh_unwind(CPU *c, uint32_t fi, uint32_t reg, int32_t target) {
     wr32(reg + 8, (uint32_t)st);
 }
 CSHIM(crt__CxxThrowException) {   // (object, ThrowInfo *{attributes, unwind fn, forward compat, CatchableTypeArray *})
+    if (!(rt_game.features & RT_F_CXX_EH)) {   // off: as the translator's weak stub for an unimplemented import
+        static const char *imp; if (!imp) { imp = "MSVCR!_CxxThrowException";   // the "dll!name" the stub would pass
+            for (int i = 0; i < ngimports; i++) { const char *b = strchr(gimports[i].name, '!'); if (b && !strcmp(b + 1, "_CxxThrowException")) { imp = gimports[i].name; break; } } }
+        unimpl_import(c, imp); return c->eax;
+    }
     uint32_t obj = ARG(0), ti = ARG(1), from = rd32(c->esp);
     const char *type = "?";
     uint32_t cta = ti ? rd32(ti + 12) : 0, ntypes = cta ? rd32(cta) : 0;

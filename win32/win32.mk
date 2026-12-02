@@ -37,7 +37,12 @@ FUNCS ?=
 # HOOKS: "address C code" lines run before the instruction at that address (game fixes hooked into translated code;
 # same format as recomp_w32.py --probes)
 HOOKS ?=
-TRANSLATE_OPTS = $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
+# DISCOVER2 = 1: the translator's newer function-start heuristics and jump-table fallbacks (recomp_w32.py --discover2);
+# CXX_EH = 1: MSVC C++ exception handling through setjmp frames (--cxx-eh; the game also sets RT_F_CXX_EH). Both off by
+# default: a game that sets neither gets the translator output it always had.
+DISCOVER2 ?= 0
+CXX_EH    ?= 0
+TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
@@ -152,11 +157,20 @@ FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore 
 # keys per-app state by it, notably Metal's on-disk shader cache (<user cache dir>/<bundle id>/com.apple.metal). Without
 # one, a bare binary gets no persistent Metal cache and every run recompiles every shader (hitches all over again).
 # MetalHudEnabled makes Apple's Metal performance HUD available (hidden until shown: Cmd+Shift+H, cocoa32.m).
+# Opt-in: DEV_INFO_PLIST = 1 (off, the development binary is linked as before, with no Info.plist).
+DEV_INFO_PLIST ?= 0
+# METAL_HUD = 1: the app relaunches itself with MTL_HUD_ENABLED=1 so Apple's Metal HUD can be shown (Cmd+Shift+H with
+# RT_F_METAL_HUD), and the development Info.plist carries MetalHudEnabled. Off by default.
+METAL_HUD ?= 0
+ifeq ($(METAL_HUD),1)
+CFLAGS += -DRT_METAL_HUD=1
+endif
+DEV_PLIST = $(if $(filter 1,$(DEV_INFO_PLIST)),$(BUILD)/dev-Info.plist)
 $(BUILD)/dev-Info.plist: $(MAKEFILE_LIST)
 	@mkdir -p $(BUILD)
-	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string><key>MetalHudEnabled</key><true/></dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
-$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(BUILD)/dev-Info.plist
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) -lc++ -Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(BUILD)/dev-Info.plist -o $@
+	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string>$(if $(filter 1,$(METAL_HUD)),<key>MetalHudEnabled</key><true/>)</dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
+$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(DEV_PLIST)
+	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) -lc++ $(if $(DEV_PLIST),-Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(DEV_PLIST)) -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

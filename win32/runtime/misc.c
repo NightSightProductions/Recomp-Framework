@@ -45,10 +45,11 @@ SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG
     // CLSID_DirectSound {47d4d946-62e8-11cf-93bc-444553540000} / CLSID_DirectSound8 {3901cc3f-84b5-4fa4-ba35-aa8172b8a09b}
     static const uint8_t ds[16]  = {0x46, 0xD9, 0xD4, 0x47, 0xE8, 0x62, 0xCF, 0x11, 0x93, 0xBC, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00};
     static const uint8_t ds8[16] = {0x3F, 0xCC, 0x01, 0x39, 0xB5, 0x84, 0xA4, 0x4F, 0xBA, 0x35, 0xAA, 0x81, 0x72, 0xB8, 0xA0, 0x9B};
-    if (g && ARG(4) && (!memcmp(g, ds, 16) || !memcmp(g, ds8, 16))) { wr32(ARG(4), rt_dsound_create()); return 0; }
+    int com_av = (rt_game.features & RT_F_COM_DSOUND_DSHOW) != 0;   // off: not registered, as before
+    if (com_av && g && ARG(4) && (!memcmp(g, ds, 16) || !memcmp(g, ds8, 16))) { wr32(ARG(4), rt_dsound_create()); return 0; }
     // CLSID_FilterGraph {e436ebb3-524f-11ce-9f53-0020af0ba770}: DirectShow (dshow.m), e.g. Fallout: New Vegas's music
     static const uint8_t fg[16] = {0xB3, 0xEB, 0x36, 0xE4, 0x4F, 0x52, 0xCE, 0x11, 0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70};
-    if (g && ARG(4) && !memcmp(g, fg, 16)) {
+    if (com_av && g && ARG(4) && !memcmp(g, fg, 16)) {
         uint32_t rt_dshow_create_graph(void);
         uint32_t gb = rt_dshow_create_graph();
         // hand back the interface asked for (riid = ARG(3)) through the graph's own QueryInterface

@@ -307,6 +307,7 @@ static void run_callbacks(CPU *c) {
 // GetAuthSessionTicketResponse_t (163: {HAuthTicket, EResult}) follows on the next RunCallbacks
 static uint64_t u_GetAuthSessionTicket(CPU *c, Call *call) {
     uint32_t buf = A(0), max = A(1), lenp = A(2), len = 0, h = 0;
+    if (!(rt_game.features & RT_F_STEAM_AUTH_TICKET)) return 0;   // off: k_HAuthTicketInvalid, as before
     if (S.online && S.GetAuthSessionTicket && buf && max) h = S.GetAuthSessionTicket(S.user, G2H(buf), (int)max, &len, NULL);
     if (!h) {   // offline: a fake ticket, accepted by servers that do not check it with Steam
         h = 0x1234; len = max < 16 ? max : 16;
@@ -387,15 +388,16 @@ static void slot_call(CPU *c, uintptr_t ctx) {
 // find the table for a version string; a newer version of a known interface falls back to the newest we have
 static const SteamIface *find_iface(const char *ver) {
     for (int i = 0; i < NSTEAM_IFACES; i++) if (!strcasecmp(steam_ifaces[i].version, ver)) return &steam_ifaces[i];
-    // family match: same name without the trailing number ("SteamFriends018" -> "SteamFriends017")
+    // family match: same name without the trailing number ("SteamFriends018" -> "SteamFriends017"); exact_only rows
+    // (older SDK versions added for one game) never match this way, so they don't change what other games get
     size_t n = strlen(ver); while (n && ver[n - 1] >= '0' && ver[n - 1] <= '9') n--;
     const SteamIface *best = NULL;
     for (int i = 0; i < NSTEAM_IFACES; i++)
-        if (!strncasecmp(steam_ifaces[i].version, ver, n) && strlen(steam_ifaces[i].version) > n) best = &steam_ifaces[i];
+        if (!steam_ifaces[i].exact_only && !strncasecmp(steam_ifaces[i].version, ver, n) && strlen(steam_ifaces[i].version) > n) best = &steam_ifaces[i];
     if (best) rt_log("[steam] no table for %s: using %s's (check the slots the game calls)", ver, best->version);
     // ISteamClient's json entry has no version string
     if (!best && !strncasecmp(ver, "SteamClient", 11))
-        for (int i = 0; i < NSTEAM_IFACES; i++) if (!strcmp(steam_ifaces[i].iface, "ISteamClient")) best = &steam_ifaces[i];
+        for (int i = 0; i < NSTEAM_IFACES; i++) if (!steam_ifaces[i].exact_only && !strcmp(steam_ifaces[i].iface, "ISteamClient")) best = &steam_ifaces[i];
     return best;
 }
 
