@@ -267,6 +267,7 @@ SHIM(wsock32_ord57, 2)  {   // gethostname
     if (strlen(h) + 1 > ARG(1)) { LAST_ERROR = 10014; return SOCKET_ERROR; }
     memcpy(G2H(ARG(0)), h, strlen(h) + 1); return 0;
 }
+SHIM(wsock32_ord101, 4) { return 0; }                           // WSAAsyncSelect(s, hwnd, msg, events): no window messages; the socket stays as it is
 SHIM(wsock32_ord111, 0) { return LAST_ERROR; }                 // WSAGetLastError
 SHIM(wsock32_ord112, 1) { LAST_ERROR = ARG(0); return 0; }      // WSASetLastError
 SHIM(wsock32_ord115, 2) { if (ARG(1)) { memset(G2H(ARG(1)), 0, 400); wr16(ARG(1), 0x0202); wr16(ARG(1) + 2, 0x0202); } return 0; }   // WSAStartup

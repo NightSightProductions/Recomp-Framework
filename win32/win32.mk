@@ -42,7 +42,9 @@ HOOKS ?=
 # default: a game that sets neither gets the translator output it always had.
 DISCOVER2 ?= 0
 CXX_EH    ?= 0
-TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
+# the switches the game's DLLs are translated with too (fnv-win32 translated them with its newer discovery)
+MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh)
+TRANSLATE_OPTS = $(MOD_TRANSLATE_OPTS) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
 #   MODULES    = Name.dll@0xBASE ...   in load order, dependencies first; each BASE far enough from the others for
@@ -63,7 +65,7 @@ gen:
 ifneq ($(MODULES),)
 	@mkdir -p $(MOD_GEN)
 	@set -e; for m in $(MODULES); do n=$${m%@*}; b=$${m#*@}; c=$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g'); \
-	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(VIA_IAT); done
+	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $(VIA_IAT); done
 	@{ echo '#include "tables32.h"'; for n in $(MOD_NAMES); do echo "extern const RtModule rt_mod_$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g');"; done; \
 	   printf 'const RtModule *const rt_modules[] = {'; for n in $(MOD_NAMES); do printf '&rt_mod_%s, ' "$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')"; done; echo '0};'; } > $(MOD_GEN)/modules.c.new
 	@cmp -s $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c && rm -f $(MOD_GEN)/modules.c.new || mv $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c
