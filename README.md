@@ -313,7 +313,7 @@ Settings of the Metal renderer:
 | `RT_BACKGROUND=1` | Keep the game running while its window is not in front (automated test runs) |
 | `RT_NO_MOUSE_GRAB=1` | Do not capture the mouse |
 | `RT_MSL_DUMP` | Dump the converted Metal shaders |
-| `RT_METAL_HUD=1` | Start with Metal's performance HUD shown (Cmd+Shift+H toggles it; `RT_NO_METAL_HUD=1` disables it) |
+| `RT_METAL_HUD=1` | Start with Metal's performance HUD shown (Cmd+Shift+H toggles it; `RT_NO_METAL_HUD=1` disables it). On macOS 27 the HUD exists only with this set, and Cmd+Shift+H does not hide it |
 | `RT_METAL_NO_AUTOCACHE`, `RT_METAL_NO_ARCHIVE`, `RT_METAL_NO_STATE_CACHE`, `RT_METAL_FULL_CONSTS` | Turn off the shader cache build, the pipeline archive, the encoder state cache, per-shader constant uploads |
 | `RT_SHOT_DIR=dir` | Debug requests: a file `bb.req` / `rts.req` / `frame.req` there dumps the back buffer, all render targets, or logs the next frame's draws |
 | `RT_CODE_PATCHES=file` | Records the bytes a DLL changes in the game's code (through VirtualProtect), for the translator's `--code-patch` / `CODE_PATCH` |

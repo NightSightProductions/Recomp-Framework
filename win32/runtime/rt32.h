@@ -124,6 +124,8 @@ typedef struct {
                                                // implements (d3d11, dxgi, opengl32, physxloader included)
 #define RT_F_STRICT_RESERVE       (1u << 26)   // VirtualAlloc(MEM_RESERVE) over a taken range fails (487) as on Windows
 #define RT_F_INI_UNQUOTE          (1u << 27)   // GetPrivateProfileString strips matching quotes from values
+#define RT_F_THREAD_QOS           (1u << 28)   // the game's main thread at QoS USER_INTERACTIVE, SetThreadPriority as a
+                                               // QoS class, the processor count the host's (chips with few top cores)
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)

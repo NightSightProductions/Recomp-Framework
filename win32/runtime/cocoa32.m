@@ -74,6 +74,9 @@ static void hud_apply(CAMetalLayer *l);
 __attribute__((constructor)) static void hud_env(int argc, char **argv) {
     (void)argc;
     if (getenv("MTL_HUD_ENABLED") || getenv("RT_NO_METAL_HUD")) return;
+    // macOS 27: a HUD started this way stays on screen whatever developerHUDProperties says (Cmd+Shift+H cannot hide
+    // it), so there it is started only when asked for (RT_METAL_HUD=1)
+    if (@available(macOS 27.0, *)) { if (!getenv("RT_METAL_HUD")) return; }
     char path[4096]; uint32_t n = sizeof path;
     if (_NSGetExecutablePath(path, &n) != 0) return;
     setenv("MTL_HUD_ENABLED", "1", 1);
@@ -216,7 +219,9 @@ static void hud_apply(CAMetalLayer *l) {
 - (void)mouseMoved:(NSEvent *)e {
     // deltas in the game's pixels (AppKit's are in points: x2 on a Retina screen)
     CGFloat k = feat(RT_F_MOUSE_PIXEL_DELTAS) && self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 1;
-    int dx = k != 1 ? (int)lround(e.deltaX * k) : (int)e.deltaX, dy = k != 1 ? (int)lround(e.deltaY * k) : (int)e.deltaY;
+    // RT_F_MOUSE_PIXEL_DELTAS rounds at any scale (on a 1x screen too: truncating drops slow, fractional moves)
+    int px = feat(RT_F_MOUSE_PIXEL_DELTAS);
+    int dx = px ? (int)lround(e.deltaX * k) : (int)e.deltaX, dy = px ? (int)lround(e.deltaY * k) : (int)e.deltaY;
     __atomic_add_fetch(&rt_mouse_dx, dx, __ATOMIC_RELAXED); __atomic_add_fetch(&rt_mouse_dy, dy, __ATOMIC_RELAXED);
     rt_dinput_mouse_move(dx, dy);
     [self mouse:e msg:0x0200];
@@ -802,6 +807,9 @@ void rt_cocoa_run(void (*fn)(void)) {
         game_main = fn;
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
         pthread_attr_setstacksize(&a, 256u << 20);   // translated frames are large; the guest recurses deeply at load
+        // RT_F_THREAD_QOS: a plain pthread is QOS_CLASS_DEFAULT whatever made it, below the Metal pipeline compiles
+        // (USER_INTERACTIVE) and free to be moved off the top cores. The game's main thread sets the frame rate
+        if (rt_game.features & RT_F_THREAD_QOS) pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
         pthread_create(&t, &a, game_thread, NULL);
         [NSApp run];
     }

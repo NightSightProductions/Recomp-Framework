@@ -118,8 +118,9 @@ static uint16_t count_consts(const char *msl, int vs) {
     return (uint16_t)(max + 1 > full ? full : max + 1);
 }
 static int feat(uint32_t f) { return (rt_game.features & f) != 0; }   // rt_game.features (rt32.h RT_F_*)
-// the run-time shader cache folder: shaders converted with partial precision at full precision (RT_F_PP_FULL) apart
-static void shader_cache_dir(char *dir, size_t n) { snprintf(dir, n, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "_fp32" : ""); }
+// the run-time shader cache folder, apart for each precision so a game that changes RT_F_PP_FULL never reads the other
+// kind. Full precision keeps the name it always had (FNV's caches, which were converted that way), 16-bit gets its own.
+static void shader_cache_dir(char *dir, size_t n) { snprintf(dir, n, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "" : "_pp16"); }
 static uint32_t shader_nconst(const Sm3ShaderInfo *s, int stage) {
     // trimmed uploads only with RT_F_METAL_STATE_CACHE; RT_METAL_FULL_CONSTS (measuring) turns them off
     static int full = -1; if (full < 0) full = getenv("RT_METAL_FULL_CONSTS") != NULL || !feat(RT_F_METAL_STATE_CACHE);
@@ -818,6 +819,15 @@ const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene
 static void scr_read(MtlTex t);
 float mtlr_mv_sign = 1;   // debugging: the motion vectors' sign as MetalFX reads them (d3d9_metal.cpp taa.cfg mvsign)
 float mvj_x, mvj_y;   // the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
+// Scalers for configurations the scene left, kept for when it comes back. A game can alternate between two (FNV draws
+// some frames to an 8-bit target and the rest to 16-bit float, e.g. under a damage effect), and a new temporal scaler
+// takes ~115 ms to build on macOS 26 (it sets up a neural network): rebuilt at every switch, that was a stall each time.
+typedef struct {
+    int used; uint32_t iw, ih, ow, oh; MTLPixelFormat fmt, dfmt; int temporal;
+    id<MTLFXSpatialScaler> sfx; id<MTLFXTemporalScaler> tfx; id<MTLTexture> motion, react; MtlTex out;
+} SceneFxKept;
+#define SFX_KEEP 3
+static SceneFxKept sfx_kept[SFX_KEEP]; static int sfx_kept_next;
 MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16], float jx, float jy, int reset) {
     static int on = -1; if (on < 0) { const char *e = getenv("RT_SCENE_FX"); on = !(e && *e == '0'); }
     Tex *a = tget(src), *z = tget(depth), *zf = tget(fp_depth);
@@ -827,9 +837,30 @@ MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, Mt
     uint32_t iw = (uint32_t)in.width, ih = (uint32_t)in.height;
     if (iw != sfx_iw || ih != sfx_ih || ow != sfx_ow || oh != sfx_oh || in.pixelFormat != sfx_fmt || temporal != sfx_temporal ||
         (temporal && dt.pixelFormat != sfx_dfmt)) {
-        if (sfx_out) { mtlr_tex_destroy(sfx_out); sfx_out = 0; }
-        sfx = nil; tfx = nil; tfx_motion = nil; reset = 1;
-        sfx_iw = iw; sfx_ih = ih; sfx_ow = ow; sfx_oh = oh; sfx_fmt = in.pixelFormat; sfx_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid; sfx_temporal = temporal;
+        MTLPixelFormat want_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid;
+        int hit = -1;
+        for (int i = 0; i < SFX_KEEP; i++) {
+            SceneFxKept *k = &sfx_kept[i];
+            if (k->used && k->iw == iw && k->ih == ih && k->ow == ow && k->oh == oh && k->fmt == in.pixelFormat &&
+                k->temporal == temporal && (!temporal || k->dfmt == want_dfmt)) { hit = i; break; }
+        }
+        SceneFxKept leaving = {sfx_temporal >= 0 && (sfx || tfx) && sfx_out, sfx_iw, sfx_ih, sfx_ow, sfx_oh, sfx_fmt, sfx_dfmt,
+                               sfx_temporal, sfx, tfx, tfx_motion, tfx_react, sfx_out};
+        int slot = hit;
+        if (slot < 0) {   // a free slot, or the oldest kept one goes
+            for (int i = 0; i < SFX_KEEP && slot < 0; i++) if (!sfx_kept[i].used) slot = i;
+            if (slot < 0) { slot = sfx_kept_next; sfx_kept_next = (sfx_kept_next + 1) % SFX_KEEP; }
+            if (sfx_kept[slot].used && sfx_kept[slot].out) mtlr_tex_destroy(sfx_kept[slot].out);
+        }
+        SceneFxKept back = hit >= 0 ? sfx_kept[hit] : (SceneFxKept){0};
+        sfx_kept[slot] = leaving;
+        if (!leaving.used) { if (sfx_out) mtlr_tex_destroy(sfx_out); sfx_kept[slot] = (SceneFxKept){0}; }
+        sfx_out = 0; sfx = nil; tfx = nil; tfx_motion = nil; tfx_react = nil; reset = 1;
+        sfx_iw = iw; sfx_ih = ih; sfx_ow = ow; sfx_oh = oh; sfx_fmt = in.pixelFormat; sfx_dfmt = want_dfmt; sfx_temporal = temporal;
+        if (hit >= 0) {   // a kept scaler: its history starts again (reset)
+            sfx = back.sfx; tfx = back.tfx; tfx_motion = back.motion; tfx_react = back.react; sfx_out = back.out;
+            goto scaler_ready;
+        }
         MTLTextureUsage out_usage = 0;
         if (temporal) {
             MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
@@ -888,6 +919,7 @@ MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, Mt
         }
         rt_log("[mtl] scene upscaling %ux%u -> %ux%u: %s", iw, ih, ow, oh, tfx ? "MetalFX temporal" : sfx ? "MetalFX spatial" : "not available (bilinear)");
     }
+scaler_ready:
     if ((!sfx && !tfx) || !sfx_out) return 0;
     pend_flush(src); pend_flush(sfx_out); scr_read(src);
     if (tfx) { pend_flush(depth); scr_read(depth); if (zf) { pend_flush(fp_depth); scr_read(fp_depth); } }
