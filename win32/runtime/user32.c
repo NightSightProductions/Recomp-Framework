@@ -344,6 +344,8 @@ SHIM(user32_GetActiveWindow, 0) { return first_wnd(); }
 SHIM(user32_SetActiveWindow, 1) { return first_wnd(); }
 SHIM(user32_SetForegroundWindow, 1) { return 1; }
 SHIM(user32_GetTopWindow, 1) { return 0; }
+// GetWindow(hwnd, cmd): no window has an owner, child or sibling (Fallout 3 asks before showing its window)
+SHIM(user32_GetWindow, 2) { return 0; }
 static uint32_t capture;
 SHIM(user32_GetCapture, 0) { return capture; }
 SHIM(user32_SetCapture, 1) { uint32_t p = capture; capture = ARG(0); if (trace_in() && p != capture) rt_log("[user32] SetCapture %x", capture); return p; }
