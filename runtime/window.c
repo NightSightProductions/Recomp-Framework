@@ -919,14 +919,16 @@ static int cur_trace(void) { static int t = -1; if (t < 0) t = getenv("RT_CURSOR
 #define CTRACE(...) do { if (cur_trace()) rt_log("[cursor] " __VA_ARGS__); } while (0)
 void I_user32_dll_ShowCursor(CPU *c) {
     CTRACE("ShowCursor(%d) from %llx\n", (int)A0, (unsigned long long)rd64(c->rsp));
+    int vis = 0;
     pthread_mutex_lock(&vc_mu);
     int before = cursor_count;
     cursor_count += A0 ? 1 : -1;
-    if (before >= 0 && cursor_count < 0) cocoa_cursor_visible(0);
-    if (before < 0 && cursor_count >= 0) cocoa_cursor_visible(1);
+    if (before >= 0 && cursor_count < 0) vis = -1;
+    if (before < 0 && cursor_count >= 0) vis = 1;
     vc_update();
     int n = cursor_count;
     pthread_mutex_unlock(&vc_mu);
+    if (vis) cocoa_cursor_visible(vis > 0);
     RET((uint32_t)n);
 }
 void I_user32_dll_GetCursorPos(CPU *c) {
