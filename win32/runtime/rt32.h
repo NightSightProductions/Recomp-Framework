@@ -126,7 +126,9 @@ typedef struct {
 #define RT_F_INI_UNQUOTE          (1u << 27)   // GetPrivateProfileString strips matching quotes from values
 #define RT_F_THREAD_QOS           (1u << 28)   // the game's main thread at QoS USER_INTERACTIVE, SetThreadPriority as a
                                                // QoS class, the processor count the host's (chips with few top cores)
-#define RT_F_CENTER_WINDOW        (1u << 29)
+#define RT_F_CENTER_WINDOW        (1u << 29)   // cocoa: the windowed game window is centered on its screen (exactly, and
+                                               // again when the game resizes it, until the player moves it); dragging
+                                               // the title bar doesn't grab the mouse
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
