@@ -433,11 +433,17 @@ int rt_cocoa_drawable_size(void *layer, int *w, int *h) {
     return 1;
 }
 
+static void center_on_screen(NSWindow *win) {
+    NSRect area = (win.screen ?: NSScreen.mainScreen).visibleFrame, f = win.frame;
+    [win setFrameOrigin:NSMakePoint(round(NSMidX(area) - f.size.width / 2), round(NSMidY(area) - f.size.height / 2))];
+}
+
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *win = windows[@(hwnd)];
         if (!win) return;
         [win setContentSize:NSMakeSize(w, h)];
+        if (feat(RT_F_CENTER_WINDOW) && !window_is_fullscreen(win)) center_on_screen(win);
         ((CAMetalLayer *)win.contentView.layer).drawableSize = CGSizeMake(w, h);
     });
 }
