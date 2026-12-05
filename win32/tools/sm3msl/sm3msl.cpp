@@ -3,7 +3,7 @@
 // time (dxbc-spirv's sm3 frontend -> SPIR-V -> SPIRV-Cross -> MSL) into project-owned Metal shaders, and a C table
 // describes each one so the renderer can bind it.
 //
-// usage: sm3msl OUT_DIR SHADER.bin...
+// usage: sm3msl [--pp-full] OUT_DIR SHADER.bin...
 //   SHADER.bin  raw token stream (version token .. end token), named {vs,ps}_<fnv1a32 of the bytes>.bin
 //   writes OUT_DIR/<name>.metal (entry point <name>) and OUT_DIR/sm3_shaders.inc (an Sm3ShaderInfo initializer list)
 //
@@ -76,6 +76,34 @@ void scan_tokens(const std::vector<uint32_t> &t, Info &info) {
     }
 }
 
+// The vertex inputs as the converted shader declares them ("float4 v0_position0 [[attribute(0)]];"). Shader model 1
+// instructions carry no length in their opcode token, so scan_tokens can lose its place in such a shader and miss its
+// declarations; the renderer then leaves the attribute out of the vertex descriptor and the pipeline is refused
+// ("Vertex attribute v0_position0(0) is missing from the vertex descriptor"). For shader model 1 the list is taken
+// from here; for later models anything the scan missed is added.
+void inputs_from_msl(const std::string &msl, Info &info) {
+    static const char *const names[14] = {"position", "blendweight", "blendindices", "normal", "psize", "texcoord", "tangent",
+                                          "binormal", "tessfactor", "positiont", "color", "fog", "depth", "sample"};
+    std::regex field(R"(\n\s*\w+ v(\d+)_([a-z]+)(\d*) \[\[attribute\((\d+)\)\]\];)");
+    std::vector<Decl> found;
+    for (std::sregex_iterator it(msl.begin(), msl.end(), field), end; it != end; ++it) {
+        std::string sem = (*it)[2].str(), idx = (*it)[3].str();
+        int usage = -1;
+        for (int u = 0; u < 14; u++) if (sem == names[u]) usage = u;
+        if (usage < 0) continue;
+        found.push_back({(uint32_t)std::stoul((*it)[4].str()), (uint32_t)usage, idx.empty() ? 0u : (uint32_t)std::stoul(idx)});
+    }
+    if (found.empty()) return;
+    if (info.major < 2) { info.inputs = found; return; }
+    for (const Decl &d : found) {
+        bool have = false;
+        for (const Decl &h : info.inputs) if (h.reg == d.reg) have = true;
+        if (!have) info.inputs.push_back(d);
+    }
+}
+
+extern "C" int sm3msl_pp_full = 0;   // see sm3msl.h
+
 bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, std::string &err) {
     ir::Builder builder;
     util::ByteReader reader(tokens.data(), tokens.size() * 4);
@@ -86,6 +114,10 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
     if (!converter.convertShader(builder)) { err = "sm3 conversion failed"; return false; }
 
     ir::CompileOptions co = {};
+    // sm3msl_pp_full (opt-in): partial precision (_pp) runs at full precision: D3D9-era AMD and Nvidia cards ignored the hint (fp24/fp32), and
+    // shaders were written for that. As real 16-bit floats (max 65504) Fallout: New Vegas's point lights, which square
+    // a world-space distance, cut off hard about 256 units out; colors band too
+    if (sm3msl_pp_full) co.min16Options.enableFloat16 = false;
     co.cseOptions.relocateDescriptorLoad = true;
     co.descriptorIndexing.optimizeDescriptorIndexing = true;
     ir::legalizeIr(builder, co);
@@ -136,7 +168,8 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
 
 // D3D9 converts integer vertex formats (UBYTE4, SHORT2/4) to float shader inputs without normalizing; Metal
 // can't. The runtime binds them as the normalized formats and every float input is scaled back by
-// rn_attr_scale[attribute] (buffer(SM3_ATTR_SCALE_BUFFER), 1 for other formats).
+// rn_attr_scale[attribute] (buffer(SM3_ATTR_SCALE_BUFFER), 1 for other formats): a float4, so the components a
+// two-component format doesn't have (z = 0, w = 1 filled in) stay as they are. Claude Fable - 2026-11-28
 std::string scale_inputs(const std::string &msl, const std::string &name) {
     size_t st = msl.find("struct " + name + "_in\n{");
     if (st == std::string::npos) return msl;
@@ -150,7 +183,7 @@ std::string scale_inputs(const std::string &msl, const std::string &name) {
     size_t ep = out.find("vertex " + name + "_out " + name + "(");
     if (ep == std::string::npos) return msl;
     size_t close = out.find(")\n{", ep);
-    out.insert(close, ", constant float* rn_attr_scale [[buffer(" + std::to_string(SM3_ATTR_SCALE_BUFFER) + ")]]");
+    out.insert(close, ", constant float4* rn_attr_scale [[buffer(" + std::to_string(SM3_ATTR_SCALE_BUFFER) + ")]]");
     size_t brace = out.find("{\n", ep) + 2;
     out.insert(brace, lines);
     return out;
@@ -184,6 +217,7 @@ extern "C" char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3Sha
     info.name = nm;
     std::string msl, e;
     if (!convert(t, info, msl, e)) { if (err) snprintf(err, errlen, "%s", e.c_str()); return nullptr; }
+    if (info.stage == SM3_STAGE_VERTEX) inputs_from_msl(msl, info);
     if (info.stage == SM3_STAGE_VERTEX) msl = scale_inputs(msl, info.name);
     else msl = alpha_test_variant(msl);
     memset(out, 0, sizeof *out);
@@ -197,9 +231,22 @@ extern "C" char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3Sha
     return strdup(msl.c_str());
 }
 
+// A shader's information read back from the renderer's on-disk cache: its vertex inputs are checked against the
+// converted source again, so information stored before inputs_from_msl existed is put right without a new conversion.
+extern "C" void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io) {
+    if (!msl || !io || io->stage != SM3_STAGE_VERTEX) return;
+    Info info;
+    info.major = io->major;
+    for (int k = 0; k < io->ninputs; k++) info.inputs.push_back({io->inputs[k].reg, io->inputs[k].usage, io->inputs[k].index});
+    inputs_from_msl(msl, info);
+    io->ninputs = (uint8_t)std::min<size_t>(info.inputs.size(), SM3_MAX_IO);
+    for (int k = 0; k < io->ninputs; k++) io->inputs[k] = {(uint8_t)info.inputs[k].reg, (uint8_t)info.inputs[k].usage, (uint8_t)info.inputs[k].index};
+}
+
 #ifndef SM3MSL_LIB
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: sm3msl OUT_DIR SHADER.bin...\n"); return 2; }
+    if (argc > 1 && !strcmp(argv[1], "--pp-full")) { sm3msl_pp_full = 1; argv++; argc--; }
+    if (argc < 3) { fprintf(stderr, "usage: sm3msl [--pp-full] OUT_DIR SHADER.bin...\n"); return 2; }
     std::string out = argv[1];
     std::ostringstream table;
     int ok = 0, bad = 0;
@@ -218,6 +265,7 @@ int main(int argc, char **argv) {
         info.name = nm;
         std::string msl, err;
         if (!convert(tokens, info, msl, err)) { fprintf(stderr, "%s: %s\n", argv[a], err.c_str()); bad++; continue; }
+        if (info.stage == SM3_STAGE_VERTEX) inputs_from_msl(msl, info);
         if (info.stage == SM3_STAGE_VERTEX) msl = scale_inputs(msl, info.name);
         else msl = alpha_test_variant(msl);
         std::ofstream(out + "/" + info.name + ".metal") << msl;

@@ -31,11 +31,64 @@ void rt_dinput_key(uint8_t dik, int down) {
     if (nt != kq_head) { kq[kq_tail] = (KeyEv){dik, (uint8_t)(down ? 0x80 : 0), 0, kseq++}; kq_tail = nt; }
     pthread_mutex_unlock(&kmu);
 }
+int rt_dinput_key_down(int dik) { return dik >= 0 && dik < 256 && (dik_state[dik] & 0x80); }   // for game code (FNV-Mac-Extension)
+// Script control of input (FNV-Mac-Extension's TapKey/HoldKey/DisableKey): keys 0-255 are DIK scan codes, 256-263 mouse buttons.
+// Held keys read as down, a tap reads as down for the next two state reads (and queues a press and a release), a
+// disabled key reads as up and its events are dropped.
+static uint8_t key_hold[264], key_tap[264], key_off[264];
+void rt_dinput_key_control(int key, int what, int on) {   // what: 0 hold, 1 tap, 2 disable
+    if (key < 0 || key >= 264) return;
+    pthread_mutex_lock(&kmu);
+    if (what == 0) key_hold[key] = on ? 0x80 : 0;
+    else if (what == 1) {
+        key_tap[key] = 2;
+        if (key < 256) for (int d = 1; d >= 0; d--) { int nt = (kq_tail + 1) & 255; if (nt != kq_head) { kq[kq_tail] = (KeyEv){(uint8_t)key, (uint8_t)(d ? 0x80 : 0), 0, kseq++}; kq_tail = nt; } }
+    } else key_off[key] = on != 0;
+    pthread_mutex_unlock(&kmu);
+}
+int rt_dinput_key_disabled(int key) { return key >= 0 && key < 264 && key_off[key]; }
+// a key's state as scripts ask for it (NVSE's IsKeyPressed flags): 1 what the game sees (the user's keys and the
+// script's held and tapped ones, less the disabled), 2 the user's own, 4 the script's held and tapped ones; 8 and 16
+// count a disabled key as it would be if it weren't (user, script disabled: one switch here)
+int rt_dinput_key_state(int key, int flags) {
+    if (key < 0 || key >= 264) return 0;
+    static const int mb[] = {1, 2, 4, 3, 5, 6, 7, 8};
+    int user = key < 256 ? (dik_state[key] & 0x80) != 0 : rt_keys[mb[key - 256]] != 0;
+    int ins = key_hold[key] || key_tap[key];
+    int off = key_off[key] && !(flags & 0x18);
+    if (!flags) flags = 1;
+    return ((flags & 1) && (user || ins) && !off) || ((flags & 2) && user) || ((flags & 4) && ins);
+}
+
+// ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
+// Unreal Engine 3 reads the mouse only this way ----
+static KeyEv mq[1024]; static int mq_head, mq_tail;
+// RT_TRACE_KEYS=1 also logs mouse buttons (arriving and read by the game); a full queue is always logged
+static int trace_buttons(void) { static int v = -1; if (v < 0) v = getenv("RT_TRACE_KEYS") != NULL; return v; }
+static void mouse_ev(uint32_t ofs, uint32_t data) {
+    pthread_mutex_lock(&kmu);
+    // motion on the same axis as the newest queued event adds to it (a game that reads the mouse through
+    // GetDeviceState drains this queue rarely or never: Fallout: New Vegas); when full, the oldest event goes, so
+    // what is queued is always the latest
+    int last = (mq_tail - 1) & 1023;
+    if (ofs < 12 && mq_head != mq_tail && mq[last].dik == ofs) { mq[last].time += data; mq[last].seq = kseq++; }
+    else {
+        int nt = (mq_tail + 1) & 1023;
+        if (nt == mq_head) mq_head = (mq_head + 1) & 1023;
+        mq[mq_tail] = (KeyEv){(uint8_t)ofs, 0, data, kseq++}; mq_tail = nt;
+    }
+    pthread_mutex_unlock(&kmu);
+    if (ofs >= 12 && trace_buttons()) rt_log("[dinput] mouse button %u %s", ofs - 12, data ? "down" : "up");
+}
+void rt_dinput_mouse_move(int dx, int dy) { if (dx) mouse_ev(0, (uint32_t)dx); if (dy) mouse_ev(4, (uint32_t)dy); }
+void rt_dinput_mouse_wheel(int dz) { if (dz) mouse_ev(8, (uint32_t)dz); }
+void rt_dinput_mouse_button(int b, int down) { if (b >= 0 && b < 8) mouse_ev(12u + (uint32_t)b, down ? 0x80 : 0); }
 
 typedef struct {
     ComObj base;
     int kind;            // 1 keyboard, 2 mouse
     int acquired;
+    uint32_t coop;       // SetCooperativeLevel flags (DISCL_EXCLUSIVE 1)
     uint32_t data_size;  // from SetDataFormat
     uint32_t buffer;     // DIPROP_BUFFERSIZE
 } DiDev;
@@ -63,15 +116,31 @@ static uint32_t dev_SetProperty(CPU *c, ComObj *s, const ComMethod *m) {
     if (M(1) == 1 && M(2)) d->buffer = rd32(M(2) + 16);
     return DI_OK;
 }
-static uint32_t dev_Acquire(CPU *c, ComObj *s, const ComMethod *m) { DiDev *d = (DiDev *)s; int was = d->acquired; d->acquired = 1; return was ? DI_NOEFFECT : DI_OK; }
-static uint32_t dev_Unacquire(CPU *c, ComObj *s, const ComMethod *m) { ((DiDev *)s)->acquired = 0; return DI_OK; }
+// an exclusive mouse hides the system cursor while acquired, as on Windows
+void rt_cocoa_set_cursor_exclusive(int on);
+static uint32_t dev_SetCooperativeLevel(CPU *c, ComObj *s, const ComMethod *m) { ((DiDev *)s)->coop = M(2); return DI_OK; }
+static uint32_t dev_Acquire(CPU *c, ComObj *s, const ComMethod *m) {
+    DiDev *d = (DiDev *)s; int was = d->acquired; d->acquired = 1;
+    if (d->kind == 2 && (d->coop & 1) && (rt_game.features & RT_F_MOUSE_GRAB)) rt_cocoa_set_cursor_exclusive(1);
+    return was ? DI_NOEFFECT : DI_OK;
+}
+static uint32_t dev_Unacquire(CPU *c, ComObj *s, const ComMethod *m) {
+    DiDev *d = (DiDev *)s; d->acquired = 0;
+    if (d->kind == 2 && (rt_game.features & RT_F_MOUSE_GRAB)) rt_cocoa_set_cursor_exclusive(0);
+    return DI_OK;
+}
 static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
     DiDev *d = (DiDev *)s; uint32_t n = M(1), p = M(2);
     if (!p) return DIERR_INVALIDPARAM;
     memset(G2H(p), 0, n);
     if (d->kind == 1) {
         pthread_mutex_lock(&kmu);
-        memcpy(G2H(p), dik_state, n < 256 ? n : 256);
+        uint8_t *o = G2H(p);
+        for (uint32_t k = 0; k < n && k < 256; k++) {
+            uint8_t v = dik_state[k] | key_hold[k] | (key_tap[k] ? 0x80 : 0);
+            if (key_tap[k]) key_tap[k]--;
+            o[k] = key_off[k] ? 0 : v;
+        }
         pthread_mutex_unlock(&kmu);
     } else {
         // DIMOUSESTATE / DIMOUSESTATE2: relative axes since the last read, then buttons
@@ -79,9 +148,9 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
         int dy = __atomic_exchange_n(&rt_mouse_dy, 0, __ATOMIC_RELAXED);
         int dz = __atomic_exchange_n(&rt_mouse_dz, 0, __ATOMIC_RELAXED);
         if (n >= 12) { wr32(p, (uint32_t)dx); wr32(p + 4, (uint32_t)dy); wr32(p + 8, (uint32_t)dz); }
-        if (n >= 13) wr8(p + 12, rt_keys[1] ? 0x80 : 0);
-        if (n >= 14) wr8(p + 13, rt_keys[2] ? 0x80 : 0);
-        if (n >= 15) wr8(p + 14, rt_keys[4] ? 0x80 : 0);
+        if (n >= 13) wr8(p + 12, (rt_keys[1] || key_hold[256]) && !key_off[256] ? 0x80 : 0);
+        if (n >= 14) wr8(p + 13, (rt_keys[2] || key_hold[257]) && !key_off[257] ? 0x80 : 0);
+        if (n >= 15) wr8(p + 14, (rt_keys[4] || key_hold[258]) && !key_off[258] ? 0x80 : 0);
     }
     return DI_OK;
 }
@@ -91,10 +160,30 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *s, const ComMethod *m) {
     uint32_t sz = M(1), out = M(2), io = M(3), flags = M(4);
     if (!io) return DIERR_INVALIDPARAM;
     uint32_t want = rd32(io), got = 0;
+    if (d->kind == 2) {   // mouse: {offset, data, timestamp, sequence[, app data]}
+        pthread_mutex_lock(&kmu);
+        int h = mq_head;
+        while (h != mq_tail && got < want) {
+            if (out) {
+                uint32_t e = out + got * sz;
+                wr32(e, mq[h].dik); wr32(e + 4, mq[h].time); wr32(e + 8, 0); wr32(e + 12, mq[h].seq);
+                if (mq[h].dik >= 12 && trace_buttons() && !(flags & 1)) rt_log("[dinput] game read button %u %s", mq[h].dik - 12, mq[h].time ? "down" : "up");
+                if (sz >= 20) wr32(e + 16, 0);
+            }
+            got++; h = (h + 1) & 1023;
+        }
+        if (!out && !(flags & 1) && trace_buttons())   // a flush: what it throws away
+            for (int i = mq_head; i != h; i = (i + 1) & 1023) if (mq[i].dik >= 12) rt_log("[dinput] game flushed button %u %s unread (from 0x%x)", mq[i].dik - 12, mq[i].time ? "down" : "up", rd32(c->esp));
+        if (!(flags & 1)) mq_head = h;
+        pthread_mutex_unlock(&kmu);
+        wr32(io, got);
+        return DI_OK;
+    }
     if (d->kind != 1) { wr32(io, 0); return DI_OK; }
     pthread_mutex_lock(&kmu);
     int h = kq_head;
     while (h != kq_tail && got < want) {
+        if (key_off[kq[h].dik]) { h = (h + 1) & 255; continue; }   // a disabled key: never seen
         if (out) {
             uint32_t e = out + got * sz;
             wr32(e, kq[h].dik); wr32(e + 4, kq[h].down); wr32(e + 8, kq[h].time); wr32(e + 12, kq[h].seq);
@@ -132,7 +221,7 @@ static const ComMethod didev_m[] = {
     DEV("GetCapabilities", 2, dev_GetCapabilities), DEV("EnumObjects", 4, dev_EnumObjects), DEV("GetProperty", 3, dev_GetProperty),
     DEV("SetProperty", 3, dev_SetProperty), DEV("Acquire", 1, dev_Acquire), DEV("Unacquire", 1, dev_Unacquire),
     DEV("GetDeviceState", 3, dev_GetDeviceState), DEV("GetDeviceData", 5, dev_GetDeviceData), DEV("SetDataFormat", 2, dev_SetDataFormat),
-    DEV("SetEventNotification", 2, dev_ok), DEV("SetCooperativeLevel", 3, dev_ok), DEVX("GetObjectInfo", 4, DIERR_UNSUPPORTED),
+    DEV("SetEventNotification", 2, dev_ok), DEV("SetCooperativeLevel", 3, dev_SetCooperativeLevel), DEVX("GetObjectInfo", 4, DIERR_UNSUPPORTED),
     DEV("GetDeviceInfo", 2, dev_GetDeviceInfo), DEV("RunControlPanel", 3, dev_ok), DEV("Initialize", 4, dev_ok),
     DEVX("CreateEffect", 5, DIERR_UNSUPPORTED), DEV("EnumEffects", 4, dev_ok), DEVX("GetEffectInfo", 3, DIERR_UNSUPPORTED),
     DEVX("GetForceFeedbackState", 2, DIERR_UNSUPPORTED), DEVX("SendForceFeedbackCommand", 2, DIERR_UNSUPPORTED),
@@ -150,6 +239,7 @@ static uint32_t di_CreateDevice(CPU *c, ComObj *s, const ComMethod *m) {
     if (!kind || !M(2)) { if (M(2)) wr32(M(2), 0); return DIERR_DEVICENOTREG; }
     DiDev *d = calloc(1, sizeof *d);
     d->kind = kind;
+    rt_log("[dinput8] %s device created", kind == 1 ? "keyboard" : "mouse");
     wr32(M(2), com_wrap(&d->base, &didev_cls));
     return DI_OK;
 }
