@@ -304,7 +304,13 @@ static void layer_report(NSWindow *w, const char *when) {
 - (void)windowDidExitFullScreen:(NSNotification *)n { layer_report(n.object, "left fullscreen"); rt_log("[cocoa] left fullscreen; last key event: %s", last_key); }
 - (void)windowWillExitFullScreen:(NSNotification *)n { rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key); }
 - (void)windowDidBecomeKey:(NSNotification *)n {
-    cursor_apply();
+    // RT_F_CENTER_WINDOW: made key by a click on the title bar (the player is about to drag the window): no grab yet.
+    // Grabbing parked the pointer in the middle of the window and detached it while AppKit was dragging, so the window
+    // jumped and slid off the screen. The first click in the game's view grabs it (mouseDown). Claude Opus - 2026-12-04
+    NSWindow *w = n.object; NSEvent *e = NSApp.currentEvent;
+    int title_click = feat(RT_F_CENTER_WINDOW) && e && e.window == w && e.type == NSEventTypeLeftMouseDown &&
+                      !NSPointInRect(e.locationInWindow, [w.contentView convertRect:w.contentView.bounds toView:nil]);
+    if (!title_click) cursor_apply();
     rt_post_message(self.hwnd, 0x0006, 1, 0);   // WM_ACTIVATE
 }
 - (void)windowDidResignKey:(NSNotification *)n {
@@ -330,6 +336,7 @@ static void layer_report(NSWindow *w, const char *when) {
 @property BOOL rtCovers;                      // borderless fullscreen is on
 @property NSRect rtSavedFrame;
 @property NSWindowStyleMask rtSavedMask;
+@property BOOL rtUserPlaced;                  // the player has dragged the window (RT_F_CENTER_WINDOW stops centering)
 @end
 @implementation RtWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -355,6 +362,43 @@ static int borderless_fullscreen(void) { static int v = -1; if (v < 0) v = geten
 static int window_is_fullscreen(NSWindow *w) {
     return w && ((w.styleMask & NSWindowStyleMaskFullScreen) || ([w isKindOfClass:RtWindow.class] && ((RtWindow *)w).rtCovers));
 }
+
+
+// RT_F_CENTER_WINDOW: the window in the middle of its screen's usable area (below the menu bar, beside the Dock).
+// NSWindow's own -center puts it a third of the way down, not in the middle. Claude Opus - 2026-12-04
+static NSRect usable_area(NSWindow *w) { return (w.screen ?: NSScreen.mainScreen).visibleFrame; }
+// on screen s (nil: the window's own). A resize can leave the window hanging off its screen, and AppKit then counts it
+// on another one: the caller passes the screen it was on before.
+static void center_window(NSWindow *w, NSScreen *s) {
+    NSRect a = s ? s.visibleFrame : usable_area(w), f = w.frame;
+    f.origin.x = round(NSMidX(a) - f.size.width / 2);
+    f.origin.y = round(NSMidY(a) - f.size.height / 2);
+    if (NSMaxY(f) > NSMaxY(a)) f.origin.y = NSMaxY(a) - f.size.height;   // taller than the area: the title bar stays reachable
+    if (f.origin.x < NSMinX(a)) f.origin.x = NSMinX(a);
+    [w setFrameOrigin:f.origin];
+}
+// the title bar on the screen (where the player can grab it), the window's top left kept otherwise
+static void keep_title_bar_reachable(NSWindow *w) {
+    NSRect a = usable_area(w), f = w.frame;
+    NSPoint tl = NSMakePoint(f.origin.x, NSMaxY(f));
+    if (tl.y > NSMaxY(a)) tl.y = NSMaxY(a);
+    if (tl.y - 40 < NSMinY(a)) tl.y = NSMinY(a) + 40;
+    if (tl.x + f.size.width < NSMinX(a) + 80) tl.x = NSMinX(a) + 80 - f.size.width;
+    if (tl.x > NSMaxX(a) - 80) tl.x = NSMaxX(a) - 80;
+    [w setFrameTopLeftPoint:tl];
+}
+@interface RtWindowDelegate (Placement)
+@end
+@implementation RtWindowDelegate (Placement)
+// a drag of the title bar (not a move the runtime made): the player has placed the window, and it stays there
+- (void)windowWillMove:(NSNotification *)n {
+    NSWindow *w = n.object; NSEventType t = NSApp.currentEvent.type;
+    if (!feat(RT_F_CENTER_WINDOW) || ![w isKindOfClass:RtWindow.class] || window_is_fullscreen(w)) return;
+    if (t != NSEventTypeLeftMouseDown && t != NSEventTypeLeftMouseDragged) return;
+    ((RtWindow *)w).rtUserPlaced = YES;
+    if (cursor_grabbed) cursor_grab(0);   // the pointer moves with the drag (mouseDown in the view grabs it again)
+}
+@end
 
 static NSMutableDictionary<NSNumber *, NSWindow *> *windows;
 
@@ -383,7 +427,7 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
         win.delegate = d;
         objc_setAssociatedObject(win, "rtdelegate", d, OBJC_ASSOCIATION_RETAIN);
         win.acceptsMouseMovedEvents = YES;
-        [win center];
+        if (feat(RT_F_CENTER_WINDOW)) center_window(win, nil); else [win center];
         if (rt_background()) {   // RT_BACKGROUND=1: shown, but neither focused nor brought forward (scripted runs)
             [win orderFrontRegardless];
             [win makeFirstResponder:v];
@@ -433,17 +477,21 @@ int rt_cocoa_drawable_size(void *layer, int *w, int *h) {
     return 1;
 }
 
-static void center_on_screen(NSWindow *win) {
-    NSRect area = (win.screen ?: NSScreen.mainScreen).visibleFrame, f = win.frame;
-    [win setFrameOrigin:NSMakePoint(round(NSMidX(area) - f.size.width / 2), round(NSMidY(area) - f.size.height / 2))];
-}
-
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *win = windows[@(hwnd)];
         if (!win) return;
+        // RT_F_CENTER_WINDOW: the game sizes its window after making it (FNV: to iSize W/H). A larger window grew past
+        // the edge of its screen (and AppKit could count it on another screen), its title bar out of reach:
+        // centered again instead, or (once the player has moved it) its top left kept. Claude Opus - 2026-12-04
+        int place = feat(RT_F_CENTER_WINDOW) && [win isKindOfClass:RtWindow.class] && !window_is_fullscreen(win);
+        NSPoint tl = NSMakePoint(win.frame.origin.x, NSMaxY(win.frame));
+        NSScreen *screen = win.screen;   // before the resize (it can move the window to another screen's count)
         [win setContentSize:NSMakeSize(w, h)];
-        if (feat(RT_F_CENTER_WINDOW) && !window_is_fullscreen(win)) center_on_screen(win);
+        if (place) {
+            if (!((RtWindow *)win).rtUserPlaced) center_window(win, screen);
+            else { [win setFrameTopLeftPoint:tl]; keep_title_bar_reachable(win); }
+        }
         ((CAMetalLayer *)win.contentView.layer).drawableSize = CGSizeMake(w, h);
     });
 }
