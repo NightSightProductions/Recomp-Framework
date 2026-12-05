@@ -1,8 +1,10 @@
 # Recomp-Framework
 
-A static recompilation framework for running games natively on Apple Silicon Macs. It has two targets:
+A static recompilation framework for running games natively on Apple Silicon Macs. It has three targets:
 
 - **Windows x86-64**: the 64-bit Windows release of a game (PE executables and DLLs), with Vulkan or OpenGL graphics.
+- **32-bit Windows** (`win32/`): 32-bit Windows games (PE32 i386), with Direct3D 9 graphics through DXVK or a native
+  Metal renderer.
 - **32-bit Intel Mac** (`mac32/`): Mac games built for 32-bit Intel Macs (2006–2019), which stopped running when
   macOS dropped 32-bit support in Catalina (i386 Mach-O, OpenGL).
 
@@ -11,8 +13,31 @@ implements the platform the game was written for on top of current macOS. The re
 Wine at run time. The user's own copy of the game supplies the data.
 
 Recomp-Framework is NightSightProductions' own tool. It began with JPTG Recomp, the port of a 32-bit Intel Mac game,
-which became the `mac32` target, and grew a Windows x86-64 target while porting DOOM (2016). It is MIT licensed: we believe in open
-source.
+which became the `mac32` target, and grew a Windows x86-64 target while porting DOOM (2016), then a 32-bit Windows
+target. It is MIT licensed: we believe in open source.
+
+## Ported
+
+| Game | Target |
+|---|---|
+| JPTG Recomp | `mac32` |
+| DOOM (2016) | Windows x86-64 |
+
+## Quick start (Windows x86-64)
+
+```
+git clone https://github.com/NightSightProductions/Recomp-Framework.git
+python3 -m pip install capstone==5.0.6 lief==0.16.6
+cp -R Recomp-Framework/template MyGame && cd MyGame
+# set FW in the Makefile to the framework's path, fill in game.c, then:
+ln -s "/path/to/the/game/MyGame.exe" orig.exe
+make kosmickrisp   # once: builds the bundled Vulkan driver
+make gen && make app
+```
+
+The git submodules (DXVK, FFmpeg, dxbc-spirv, SPIRV-Cross) are only needed by the `win32` target, and its make rules
+fetch them on first use. To get them all up front, clone with `--recurse-submodules` or run
+`git submodule update --init --recursive`. See [Porting a game](#porting-a-game) for the full steps and requirements.
 
 ## Pipeline (Windows x86-64)
 
@@ -42,10 +67,13 @@ game.c + runtime/ ──────────────────clang─
 | `tools/nsr.py` | **NightSight Recomp (NSR)**: one Steam Play compatibility tool for every recomp (needs [NotProton](https://github.com/NotProtonNot/NotProton)). Each game's own Steam entry starts its app, with the Steam overlay and NotProton plugins; see [Steam Play](#steam-play-nightsight-recomp-nsr) |
 | `runtime/` | The native runtime: execution core and the Windows platform layer |
 | `runtime/game.h` | The per-game settings interface |
-| `tests/` | Differential instruction fuzzer (`insn_fuzz.py`, MMX: `mmx_fuzz.py`), offline Vulkan shader harness |
+| `tests/` | Differential instruction fuzzer (`insn_fuzz.py`, MMX: `mmx_fuzz.py`), SSE4.2 string-compare test (`pcmpstr_test.c`), wait-function stress test (`wait_stress.c`), offline Vulkan shader harness (`vs_probe.c`) |
 | `patches/mesa/` | Patches applied to the KosmicKrisp Vulkan driver |
-| `template/` | Skeleton of a game project |
-| `recomp.mk` | Build rules included by game projects |
+| `patches/dxvk/` | The patch that builds DXVK natively for macOS (`win32` target) |
+| `template/` | Skeleton of a game project (Windows x86-64) |
+| `recomp.mk`, `kosmickrisp.mk` | Build rules included by game projects; building the KosmicKrisp driver |
+| `third_party/` | Vulkan headers, plus git submodules for the `win32` target: DXVK, FFmpeg, dxbc-spirv, SPIRV-Cross |
+| `win32/` | The 32-bit Windows target: its translator, runtime, tests and build rules (see below) |
 | `mac32/` | The 32-bit Intel Mac target: its translator, runtime, template and build rules (see below) |
 
 ## Translator
@@ -57,8 +85,10 @@ game.c + runtime/ ──────────────────clang─
 - **Instructions.** Instructions are decoded with Capstone and translated individually into C operating on the
   guest CPU state. Within a function, guest registers are cached in C locals; flags are written per instruction and the
   compiler removes the ones nothing reads. Packed SSE operations map to clang vector extensions, which compile to NEON. Supported: the general-purpose
-  ISA, MMX, SSE through SSE4.1 (with SSSE3 and POPCNT), and a subset of x87. Not supported: SSE4.2 string instructions
-  and AVX. The runtime's CPUID reports exactly what the translator supports, so games choose matching code paths.
+  ISA, MMX, SSE through SSE4.2 (with SSSE3 and POPCNT), and a subset of x87. The SSE4.2 string compares
+  (`pcmpistri`, `pcmpestri`, `pcmpistrm`, `pcmpestrm`) go through one helper that covers every control byte, and `crc32`
+  becomes arm64's CRC32C instructions. Not supported: AVX. The runtime's CPUID reports exactly what the translator
+  supports, so games choose matching code paths.
 - **Function discovery.** Function starts are collected from:
   - the exception directory (`.pdata`), the entry point and exports;
   - direct call and tail-jump targets;
@@ -66,8 +96,8 @@ game.c + runtime/ ──────────────────clang─
   - code pointers in the relocation table;
   - leaf functions, scanned iteratively until no new starts appear.
 - **Control flow.** Branches within a function become labels and `goto`s. Jump tables are recovered from their
-  bounds checks, including two-level tables. Calls map onto native C calls; the guest return address is still pushed
-  on the guest stack.
+  bounds checks, including two-level tables; an entry that points outside the function becomes a tail call. Calls map
+  onto native C calls; the guest return address is still pushed on the guest stack.
 - **Indirect branches.** These resolve at run time through a guest-address → function table: a direct-mapped fast
   path, then a sorted fallback. Unresolved targets are reported with a backtrace.
 
@@ -103,21 +133,31 @@ game.c + runtime/ ──────────────────clang─
 |---|---|
 | Files, memory, heaps, threads, synchronization, time (kernel32) | POSIX and Darwin |
 | Windows, messages, input, display modes (user32) | Cocoa |
+| I/O completion ports and overlapped I/O (kernel32) | Host threads and the runtime's wait objects |
+| C and C++ runtime, when the game links it dynamically (UCRT through the `api-ms-win-crt-*` API sets, `vcruntime140`, `msvcp140`) | libc and native code; C++ exceptions unwind with the image's `.pdata` |
 | XInput | GameController, with rumble through CoreHaptics |
 | DirectInput 8 (keyboard, mouse) | AppKit events |
-| Sockets (Winsock) | BSD sockets |
+| Raw Input (`WM_INPUT`) | AppKit events, or the mouse's own counts through IOHID (`raw_mouse_hid`) |
+| Sockets (Winsock 2), including overlapped datagrams | BSD sockets |
+| TLS and DTLS (Schannel through SSPI) | SecureTransport for TLS streams, OpenSSL for DTLS |
+| Certificates (crypt32) | OpenSSL |
 | WinHTTP | NSURLSession |
 | bcrypt | CommonCrypto |
-| Audio (WASAPI, XAudio2) | CoreAudio |
+| Performance counters (pdh) | Per-core CPU ticks |
+| Audio (WASAPI, XAudio2 with its reverb effect) | CoreAudio |
 | Vulkan | KosmicKrisp, Mesa's Vulkan driver for Metal, with Windows-only extensions translated (`VK_KHR_win32_surface` → Metal surface) |
 | OpenGL (WGL) | macOS's OpenGL 4.1 core profile (`opengl.m`); the window's framebuffer is emulated over IOSurfaces and presented through Metal, query names are shared across contexts, legacy texture formats become swizzled R/RG |
-| Steam API | The real `libsteam_api.dylib` (callbacks, matchmaking, P2P, stats and achievements), plus save sync to Steam Cloud |
+| Steam API | The real `libsteam_api.dylib` (callbacks, matchmaking, P2P, stats and achievements, and opt-in `ISteamRemoteStorage`), plus save sync to Steam Cloud |
 
 On the graphics side, `spvfix.c` rewrites SPIR-V patterns that desktop drivers tolerate but Metal does not. The
-bundled driver has two patches (`patches/mesa`):
+bundled driver has five patches (`patches/mesa`):
 - **0001:** vertex shaders keep IEEE float semantics.
 - **0002:** when Steam's overlay is loaded, frames are presented through a Metal 3 command buffer, which is where
   the overlay hooks in. KosmicKrisp otherwise presents the Metal 4 way, which the overlay never sees.
+- **0003:** the driver reports `fillModeNonSolid`, which DXVK requires. Line and point polygon modes still draw
+  filled; only debug wireframe views use them.
+- **0004:** an on-disk shader cache, keyed by the driver build, so shaders compiled in one run load in the next.
+- **0005:** a device-internal pipeline cache, backed by the on-disk cache, for apps that pass no `VkPipelineCache`.
 
 Translated game DLLs (video codecs, scripting engines…) are registered as modules and loaded through `LoadLibrary`.
 
@@ -138,20 +178,31 @@ Translated game DLLs (video codecs, scripting engines…) are registered as modu
    | `cloud_save_dir`, `cloud_prefix` | Optional Steam Cloud sync of a save folder |
    | `image` | Optional executable image in the app's `Resources`, loaded instead of the game folder's exe (e.g. a DRM-free copy made at build time; `make_app.py --resource`) |
    | `gl_extensions` | OpenGL games: extra names for `GL_EXTENSIONS` the engine checks for |
+   | `computer_name`, `pick_folder_msg` | What `GetComputerName` reports; the message of the folder picker shown when the game isn't found |
+   | `windows_env` | Opt-in: `GetEnvironmentVariable` reports a Windows environment (`LOCALAPPDATA`, `APPDATA`, `TEMP`… in the virtual `C:`) |
+   | `win32_cursors` | Opt-in: `SetCursor` changes the on-screen cursor, and mouse moves send `WM_SETCURSOR` (UE4) |
+   | `raw_mouse_hid` | Opt-in: Raw Input mouse motion is the mouse's own counts (DPI, no acceleration), as on Windows |
+   | `virtual_cursor` | Opt-in: while the game hides the cursor, it is virtual, for games that re-center it every frame (id Tech 7) |
+   | `steam_remote_storage` | Opt-in: `ISteamRemoteStorage` goes to the Steam client, so saves kept in Steam Cloud through the API are shared with the Windows release |
    | `steam_offline_logged_off`, `offline_no_http` | Opt-in, for when the Steam layer runs offline: `BLoggedOn` reports false (as Steam in offline mode does), and WinHTTP reports itself unavailable, so the game makes no web requests |
+
+   The opt-in fields default to 0, which keeps the behaviour existing ports were built and tested against.
 
 3. Link the game's executable as `orig.exe`, then run `make kosmickrisp` (once), `make gen` and `make app`.
 4. Run `make fuzz`. It checks the translator against the original instructions, run under Rosetta as the
-   reference, for most instruction forms the executable uses. It skips `rep` string instructions, AVX and x87.
+   reference, for most instruction forms the executable uses, including `rep` string instructions. It skips AVX, x87 and `loop`.
 5. Add DLLs that contain code with `MODULE_RULES` (see `recomp.mk`).
 6. Implement missing Windows functions as the game needs them. Calls to unimplemented imports are logged.
 7. Optionally register the app with NSR, so it starts from the game's own Steam entry (see below).
 
 Requirements:
-- An Apple Silicon Mac with macOS 26 or newer.
+- An Apple Silicon Mac with macOS 26 or newer. Built apps run on macOS 26 or newer (Windows x86-64), 14 (`win32`)
+  or 11 (`mac32`): each target's `MACOS_MIN`.
 - Xcode Command Line Tools.
 - Python 3 with `capstone==5.0.6` and `lief==0.16.6`.
 - To build the Vulkan driver: Homebrew `llvm`, `libclc` and `spirv-llvm-translator`, plus the Vulkan SDK.
+- For the `win32` target's DXVK and shader converter: `meson`, `ninja` and `cmake`. `make shaders` also needs Apple's
+  Metal Toolchain (Xcode); `make shaders-msl` doesn't.
 
 ## Steam Play: NightSight Recomp (NSR)
 
@@ -186,6 +237,76 @@ python3 tools/nsr.py list
   (ID `nsr`) over: its games, and Steam's per-game tool choices when Steam is closed.
 - Each launch is logged to `~/Library/Logs/nsr_proton.log`. Games live in `compatibilitytools.d/nsr_proton/games.conf`, one line
   each.
+
+## 32-bit Windows games (`win32/`)
+
+A separate translator and runtime for 32-bit Windows executables (PE32 i386), built for Direct3D 9-era games. The
+translator is the 32-bit counterpart of `recomp64.py`: it keeps its instruction semantics, register caching and packed
+SSE code generation, and adds what 32-bit MSVC code needs.
+
+| Path | Contents |
+|---|---|
+| `win32/tools/recomp_w32.py` | The translator: PE32 → C (`recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...] [--no-abi-trim] [--jobs N]`) |
+| `win32/tools/pe32.py` | PE32 reader: sections, imports (IAT slots), exports, TLS |
+| `win32/tools/sm3msl/` | `sm3msl`: converts D3D9 Shader Model 1–3 bytecode to Metal (dxbc-spirv → SPIR-V → SPIRV-Cross → MSL) |
+| `win32/tools/msl_batches.py` | Packs converted shaders into a few Metal sources that the runtime compiles (no Xcode needed) |
+| `win32/tools/gen_steam32.py` | Generates `steam32_slots.h` from the Steamworks SDK's `steam_api.json` |
+| `win32/tools/callsites.py` | Maps a COM call-site histogram (`RT_COM_CALLSITES=1`) to the game's functions |
+| `win32/runtime/` | The 32-bit runtime, the Cocoa host, the D3D9 bridge and the native Metal renderer |
+| `win32/tests/` | Instruction fuzzers (`w32_fuzz.py`, x87: `w32_x87_fuzz.py`), a DXVK smoke test, an offline D3D9 shader check |
+| `win32/win32.mk` | Build rules for a game project, with `dxvk.mk`, `ffmpeg.mk` and `sm3msl.mk` |
+
+- **Execution.** Guest memory is a 4 GiB window, with guest address `a` at host `GUEST_BASE + a`: arm64 macOS reserves
+  the low 4 GiB of every process, so the image can't sit at its own address. `fs:` addresses the thread's TEB, with
+  the SEH chain at `fs:[0]`. x87 compares set the status word for the `fnstsw ax` / `sahf` idioms of MSVC code.
+- **Function discovery.** 32-bit executables usually have no `.pdata` and no relocations, so functions are found from
+  the entry point, direct call targets, and code pointers in the data sections (vtables, callbacks), including
+  functions that only a vtable points to.
+- **Imports.** Every IAT slot gets a guest-callable shim, so indirect calls through a slot reach the same native code
+  as direct calls. `stdcall` shims pop their own arguments.
+- **Graphics.** Two Direct3D 9 backends (`D3D9_BACKEND`):
+  - `dxvk` (default): the game's D3D9 calls go through a bridge (`d3d9_bridge.cpp`) to DXVK built natively for
+    macOS, on KosmicKrisp. Good for prototyping a port.
+  - `none`: no bridge, no DXVK and no Vulkan. The game project replaces the engine's renderer with natives that drive
+    `mtl_render.h`, a C API on Metal. The game's shaders are dumped (`RT_DUMP_SHADERS=1`) and converted at build
+    time with `make shaders` (a `.metallib`) or `make shaders-msl` (Metal source the runtime compiles); shaders first
+    seen at run time are converted then and cached.
+- **Runtime:**
+
+  | Area | |
+  |---|---|
+  | kernel32 (handles, threads, files with overlapped and APC I/O, memory, INI files) | `kernel32.c` |
+  | UCRT, `vcruntime140`, `msvcp140`, including x87 and SSE2 math | `crt.c` |
+  | user32 windows and messages, on Cocoa windows with a `CAMetalLayer` | `user32.c`, `cocoa32.m` |
+  | COM objects for the guest | `com32.c` |
+  | DirectInput 8 (keyboard and mouse); controllers through XInput, shared with the 64-bit runtime | `dinput8.c`, `runtime/gamepad.m` |
+  | XAudio2 2.9 on CoreAudio | `xaudio2_9.c` |
+  | Windows Media Format SDK (`IWMSyncReader`) for WMV / WMA video and audio, on FFmpeg | `wmvcore.c` |
+  | Steam API through the Steam for Mac client, with Steam Cloud | `steam32.c` |
+  | winmm, advapi32, shell32, ole32, gdi32, imm32, ws2_32 and other small DLLs | `misc.c` |
+
+- **Porting.** There is no `template/` for this target yet. A game project's Makefile sets `FW`, `GAME_EXE` (the
+  32-bit exe, DRM removed), `APP_NAME`, `GAME_SRC`, and optionally `NATIVE` and `PATCHES`, then includes
+  `$(FW)/win32/win32.mk`. `GAME_SRC` fills in `rt_game` (`RtGame32` in `win32/runtime/rt32.h`: `name`, `exe`,
+  `win_dir`, `docs_dir`, `image`, `steam_app_id`) and calls `rt_init` and `rt_run`. Then:
+
+  ```
+  make kosmickrisp     # once, for the dxvk backend
+  make gen && make app # make dxvk and make ffmpeg run on first use
+  ```
+
+  `make app` takes `APP_FILE`, `APP_DISPLAY`, `BUNDLE_ID`, `APP_ICON` and `APP_RESOURCES` (extra files for
+  `Contents/Resources`, such as a native renderer's `.metallib`).
+- **Diagnostics.**
+  - `RT_STRICT`: abort on unimplemented imports, with a backtrace. Otherwise they return 0 and are logged once each.
+  - `RT_TRACE_FILES`, `RT_TRACE_MSG`, `RT_TRACE_COM`, `RT_D3D9_TRACE`, `RT_AUDIO_TRACE`: subsystem traces.
+  - `RT_WATCH=address` (hex): log the runtime's writes over that guest address, with the caller. `RT_NATIVE_OFF`: as
+    on Windows x86-64.
+  - `RT_DUMP_SHADERS=1`: dump the game's D3D9 shaders for `make shaders`. `RT_AUDIO_DUMP=file`: dump submitted PCM.
+  - `RT_AUTOKEYS="<seconds>:<key>,..."`: scripted key and controller-button presses for automated runs.
+  - `RT_STEAM_OFFLINE`, `RT_STEAM_LOCAL_SAVES`, `RT_STEAM_API=path`, `RT_D3D9_LIBRARY=path`: run without Steam, keep
+    saves local, or load another `libsteam_api` or D3D9 library.
+  - `RT_LOG_STDERR=1`: keep the log on stderr when it isn't a terminal. Apps started from Finder or Steam log to a file.
 
 ## 32-bit Intel Mac games (`mac32/`)
 
@@ -256,7 +377,9 @@ A separate translator and runtime for i386 Mach-O executables. Games link agains
 
 ## Limitations
 
-- Windows: x86-64 executables only (no 32-bit Windows), no AVX and no SSE4.2 string instructions.
+- Windows x86-64: no AVX.
+- 32-bit Windows: Direct3D 9 games; other graphics APIs and much of the media stack aren't implemented yet. There is
+  no project template yet.
 - 32-bit Mac: i386 executables with OpenGL; Carbon-only games need more platform coverage.
 - Code generated or modified at run time (JIT, packers, self-modifying code), DRM and kernel-level anti-cheat are out
   of scope for static recompilation.
@@ -267,10 +390,20 @@ A separate translator and runtime for i386 Mach-O executables. Games link agains
   * [GitHub Issue Tracker](https://github.com/NightSightProductions/Recomp-Framework/issues)
   * [Discord](https://discord.gg/GKacpbpyQb)
 
+To support development: [Patreon](https://www.patreon.com/NightSightFunding) or
+[Ko-fi](https://ko-fi.com/nightsightproductions).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Bundled third-party components:
 - the Vulkan headers (Khronos, Apache-2.0 or MIT);
 - stb_vorbis (Sean Barrett, public domain or MIT).
+
+Git submodules, used by the `win32` target and built from source:
+- DXVK (zlib), patched by `patches/dxvk` to build natively for macOS;
+- FFmpeg (LGPL-2.1 or later), configured as minimal static LGPL libraries (no `--enable-gpl`). An app that links it
+  statically must meet the LGPL's relinking terms when it is distributed;
+- dxbc-spirv (MIT);
+- SPIRV-Cross (Apache-2.0).
 
 KosmicKrisp is built from Mesa (MIT).
