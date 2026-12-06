@@ -129,6 +129,8 @@ typedef struct {
 #define RT_F_CENTER_WINDOW        (1u << 29)   // cocoa: the windowed game window is centered on its screen (exactly, and
                                                // again when the game resizes it, until the player moves it); dragging
                                                // the title bar doesn't grab the mouse
+#define RT_F_PANEL_MODE           (1u << 30)   // cocoa: fullscreen on a scaled display mode switches that display to its
+                                               // panel's own pixels until fullscreen ends (RT_PANEL_MODE=0/1 overrides)
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)

@@ -289,6 +289,9 @@ static void cursor_apply(void) {   // main thread: hidden while the game hides i
     else if (!hide && cursor_hidden) { [NSCursor unhide]; cursor_hidden = 0; }
     cursor_grab(cursor_hidden);
 }
+static void panel_mode_enter(NSScreen *s);
+static int panel_mode_leave(void);
+static void screen_info(NSWindow *w);
 @interface RtWindowDelegate : NSObject <NSWindowDelegate>
 @property uint32_t hwnd;
 @end
@@ -300,9 +303,10 @@ static void layer_report(NSWindow *w, const char *when) {
            w.frame.size.width, w.frame.size.height, l.bounds.size.width, l.bounds.size.height, l.contentsScale,
            l.drawableSize.width, l.drawableSize.height, l.contentsGravity.UTF8String, (w.styleMask & NSWindowStyleMaskFullScreen) != 0);
 }
-- (void)windowDidEnterFullScreen:(NSNotification *)n { layer_report(n.object, "entered fullscreen"); }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { layer_report(n.object, "entered fullscreen"); panel_mode_enter(((NSWindow *)n.object).screen); }
+- (void)windowDidChangeScreen:(NSNotification *)n { screen_info(n.object); }
 - (void)windowDidExitFullScreen:(NSNotification *)n { layer_report(n.object, "left fullscreen"); rt_log("[cocoa] left fullscreen; last key event: %s", last_key); }
-- (void)windowWillExitFullScreen:(NSNotification *)n { rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key); }
+- (void)windowWillExitFullScreen:(NSNotification *)n { rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key); panel_mode_leave(); }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     // RT_F_CENTER_WINDOW: made key by a click on the title bar (the player is about to drag the window): no grab yet.
     // Grabbing parked the pointer in the middle of the window and detached it while AppKit was dragging, so the window
@@ -337,6 +341,7 @@ static void layer_report(NSWindow *w, const char *when) {
 @property NSRect rtSavedFrame;
 @property NSWindowStyleMask rtSavedMask;
 @property BOOL rtUserPlaced;                  // the player has dragged the window (RT_F_CENTER_WINDOW stops centering)
+@property BOOL rtRefit;                       // the display's mode is being put back: rtSavedFrame again once it has been
 @end
 @implementation RtWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -361,6 +366,127 @@ static void bring_forward(NSWindow *win) {
 static int borderless_fullscreen(void) { static int v = -1; if (v < 0) v = getenv("RT_BORDERLESS_FULLSCREEN") != NULL; return v; }
 static int window_is_fullscreen(NSWindow *w) {
     return w && ((w.styleMask & NSWindowStyleMaskFullScreen) || ([w isKindOfClass:RtWindow.class] && ((RtWindow *)w).rtCovers));
+}
+
+// ---- the panel's own pixels (RT_F_PANEL_MODE). Claude Opus - 2026-12-06
+// A scaled display mode draws the desktop at more (or fewer) pixels than the panel has and resizes the result for it: a
+// 3840x2160 panel at "looks like 2560x1440" is drawn at 5120x2880 and shrunk to 3840x2160. Every frame of a game there
+// is resized once by the compositor, and the window server can't hand it to the display directly (Metal's HUD reads
+// "Composited"; no variable refresh). Windows' exclusive fullscreen changes the display's mode to the game's; here,
+// fullscreen switches a display in a scaled mode to the mode with its panel's own pixels, at the same refresh rate and
+// HiDPI scale, until fullscreen ends. The change is made for this process only (kCGConfigureForAppOnly): macOS puts the
+// player's mode back when the game quits, crashes included.
+static int panel_mode_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("RT_PANEL_MODE"); v = e && *e ? *e != '0' : feat(RT_F_PANEL_MODE); }
+    return v;
+}
+static CGDirectDisplayID screen_display(NSScreen *s) { return [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue]; }
+static CFArrayRef all_modes(CGDirectDisplayID d) {
+    NSDictionary *opt = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    return CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opt);
+}
+// the panel's pixels: the largest of the display's native modes (kDisplayModeNativeFlag); 0 when it lists none
+static int panel_pixels(CGDirectDisplayID d, int *pw, int *ph) {
+    int bw = 0, bh = 0;
+    CFArrayRef modes = all_modes(d);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!(CGDisplayModeGetIOFlags(m) & 0x02000000)) continue;   // kDisplayModeNativeFlag (IOGraphicsTypes.h)
+        int x = (int)CGDisplayModeGetPixelWidth(m), y = (int)CGDisplayModeGetPixelHeight(m);
+        if ((long)x * y > (long)bw * bh) { bw = x; bh = y; }
+    }
+    if (modes) CFRelease(modes);
+    *pw = bw; *ph = bh;
+    return bw > 0;
+}
+// the mode to switch d to (retained), or NULL when its current mode already has the panel's pixels: one with exactly
+// the panel's pixels, usable for the desktop, preferably at the current HiDPI scale and refresh rate
+static CGDisplayModeRef panel_pick(CGDirectDisplayID d) {
+    int nw, nh;
+    if (!panel_pixels(d, &nw, &nh)) return NULL;
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return NULL;
+    size_t cpw = CGDisplayModeGetPixelWidth(cur), cph = CGDisplayModeGetPixelHeight(cur), cw = CGDisplayModeGetWidth(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur), scale = cw ? (double)cpw / cw : 1;
+    CGDisplayModeRelease(cur);
+    if ((int)cpw == nw && (int)cph == nh) return NULL;
+    CGDisplayModeRef best = NULL; double best_score = -1;
+    CFArrayRef modes = all_modes(d);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if ((int)CGDisplayModeGetPixelWidth(m) != nw || (int)CGDisplayModeGetPixelHeight(m) != nh) continue;
+        double mhz = CGDisplayModeGetRefreshRate(m);
+        if (hz > 0 && mhz > 0 && mhz < hz - 0.5) continue;   // never a slower refresh (a TV with 4K only at 30 Hz)
+        double s = (CGDisplayModeIsUsableForDesktopGUI(m) ? 1000 : 0) +
+                   (fabs(CGDisplayModeGetWidth(m) * scale - nw) < 1 ? 100 : 0) + (fabs(mhz - hz) < 0.5 ? 10 : 0) + mhz / 1000;
+        if (s > best_score) { best_score = s; best = m; }
+    }
+    if (best) CGDisplayModeRetain(best);
+    if (modes) CFRelease(modes);
+    if (best) rt_log("[cocoa] display %u: mode %zux%zu (%zux%zu pixels, %.0f Hz); the panel is %dx%d: switching to %zux%zu (%dx%d pixels, %.0f Hz)",
+                     d, cw, cw ? (size_t)(cph * cw / cpw) : 0, cpw, cph, hz, nw, nh, CGDisplayModeGetWidth(best),
+                     CGDisplayModeGetHeight(best), nw, nh, CGDisplayModeGetRefreshRate(best));
+    return best;
+}
+static CGDirectDisplayID panel_switched;   // the display switched, 0 when none
+static void panel_mode_enter(NSScreen *s) {
+    if (!panel_mode_on() || panel_switched) return;
+    if (!s) s = NSScreen.mainScreen;
+    if (!s) return;
+    CGDirectDisplayID d = screen_display(s);
+    CGDisplayModeRef m = panel_pick(d);
+    if (!m) return;
+    CGDisplayConfigRef c;
+    CGError e = CGBeginDisplayConfiguration(&c);
+    if (e == kCGErrorSuccess) {
+        CGConfigureDisplayWithDisplayMode(c, d, m, NULL);
+        e = CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly);
+    }
+    CGDisplayModeRelease(m);
+    if (e == kCGErrorSuccess) panel_switched = d;
+    else rt_log("[cocoa] display %u: the mode switch failed (%d)", d, e);
+}
+// RT_DISPLAY=<name> (NSScreen.localizedName, as macOS's Displays settings show it): the display the game's window opens
+// on and goes fullscreen on. Unset, or no display of that name connected: the one the player is using. (A settings
+// window can offer the connected displays by name.)
+static NSScreen *chosen_screen(void) {
+    const char *e = getenv("RT_DISPLAY");
+    if (!e || !*e) return nil;
+    NSString *n = @(e);
+    for (NSScreen *s in NSScreen.screens) if ([s.localizedName isEqualToString:n]) return s;
+    static int warned;
+    if (!warned++) rt_log("[cocoa] RT_DISPLAY: no display named \"%s\" is connected", e);
+    return nil;
+}
+static NSScreen *fullscreen_screen(NSWindow *win) { return chosen_screen() ?: win.screen ?: NSScreen.mainScreen; }
+// the window, centred on screen s, no larger than its visible area (before macOS fullscreen takes it there)
+static void move_to_screen(NSWindow *win, NSScreen *s) {
+    if (!s || win.screen == s) return;
+    NSRect v = s.visibleFrame, f = win.frame;
+    f.size.width = MIN(f.size.width, v.size.width); f.size.height = MIN(f.size.height, v.size.height);
+    f.origin.x = NSMidX(v) - f.size.width / 2; f.origin.y = NSMidY(v) - f.size.height / 2;
+    [win setFrame:f display:YES];
+}
+// back to the player's own mode; 1 when it had been switched
+static int panel_mode_leave(void) {
+    if (!panel_switched) return 0;
+    rt_log("[cocoa] display %u: back to its own mode", panel_switched);
+    panel_switched = 0;
+    CGRestorePermanentDisplayConfiguration();
+    return 1;
+}
+// the game window's screen, for mtl_render's present size: its backing scale, and its panel's pixels per backing pixel
+// (below 1 on a scaled mode drawn larger than the panel)
+float rt_cocoa_win_scale, rt_cocoa_panel_ratio = 1;
+static void screen_info(NSWindow *w) {
+    NSScreen *s = w.screen ?: NSScreen.mainScreen;
+    if (!s) return;
+    int pw, ph;
+    double bw = s.frame.size.width * s.backingScaleFactor;
+    float r = panel_pixels(screen_display(s), &pw, &ph) && bw > 0 ? (float)(pw / bw) : 1;
+    rt_cocoa_win_scale = (float)s.backingScaleFactor;
+    rt_cocoa_panel_ratio = r < 1 ? r : 1;
 }
 
 
@@ -427,7 +553,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
         win.delegate = d;
         objc_setAssociatedObject(win, "rtdelegate", d, OBJC_ASSOCIATION_RETAIN);
         win.acceptsMouseMovedEvents = YES;
-        if (feat(RT_F_CENTER_WINDOW)) center_window(win, nil); else [win center];
+        NSScreen *cs = chosen_screen();   // RT_DISPLAY
+        if (cs) center_window(win, cs);
+        else if (feat(RT_F_CENTER_WINDOW)) center_window(win, nil); else [win center];
         if (rt_background()) {   // RT_BACKGROUND=1: shown, but neither focused nor brought forward (scripted runs)
             [win orderFrontRegardless];
             [win makeFirstResponder:v];
@@ -439,6 +567,7 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
             else [NSApp activateIgnoringOtherApps:YES];
         }
         windows[@(hwnd)] = win;
+        screen_info(win);
         layer = (CAMetalLayer *)v.layer;
         layer.drawableSize = CGSizeMake(w, h);
     });
@@ -518,14 +647,17 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
             if (on && !rw.rtCovers) {
                 rt_log("[cocoa] the game asks for fullscreen on: the window covers the screen (borderless)");
                 rw.rtSavedFrame = win.frame; rw.rtSavedMask = win.styleMask; rw.rtCovers = YES;
+                NSScreen *fs = fullscreen_screen(win);
+                panel_mode_enter(fs);   // the window is fitted to the screen again once its mode has changed
                 win.styleMask = NSWindowStyleMaskBorderless;
                 NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
-                [win setFrame:(win.screen ?: NSScreen.mainScreen).frame display:YES];
+                [win setFrame:(fs ?: NSScreen.mainScreen).frame display:YES];
                 [win makeKeyAndOrderFront:nil]; [win makeFirstResponder:win.contentView];
                 if (!rt_background()) bring_forward(win);
             } else if (!on && rw.rtCovers) {
                 rt_log("[cocoa] the game asks for fullscreen off: the window gets its frame back");
                 rw.rtCovers = NO;
+                rw.rtRefit = panel_mode_leave();   // and the saved frame set again once the mode is back
                 NSApp.presentationOptions = NSApplicationPresentationDefault;
                 win.styleMask = rw.rtSavedMask;
                 [win setFrame:rw.rtSavedFrame display:YES];
@@ -534,7 +666,7 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
             return;
         }
         int is = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
-        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); [win toggleFullScreen:nil]; if (on && !rt_background() && feat(RT_F_BRING_FORWARD)) bring_forward(win); }
+        if (is != (on != 0)) { rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key); if (on) move_to_screen(win, fullscreen_screen(win)); [win toggleFullScreen:nil]; if (on && !rt_background() && feat(RT_F_BRING_FORWARD)) bring_forward(win); }
     });
     return 1;
 }
@@ -589,12 +721,18 @@ void rt_cocoa_screen_size(int *w, int *h) {
     else dispatch_sync(dispatch_get_main_queue(), ^{ s = NSScreen.mainScreen.frame.size; });
     *w = (int)s.width; *h = (int)s.height;
 }
-// the largest screen in pixels (Retina backing size): the desktop mode D3D-era games cap their mode lists at
-void rt_cocoa_screen_pixels(int *w, int *h) {
+// a screen's size in pixels (Retina backing size; with RT_F_PANEL_MODE the panel's own): the desktop mode D3D-era games
+// cap their mode lists at. The display named name (NSScreen.localizedName); NULL or not connected: the largest
+void rt_cocoa_screen_pixels_of(const char *name, int *w, int *h) {
     __block int bw = 0, bh = 0;
     void (^get)(void) = ^{
-        for (NSScreen *sc in NSScreen.screens) {
+        NSString *n = name && *name ? @(name) : nil;
+        NSArray<NSScreen *> *list = NSScreen.screens;
+        for (NSScreen *sc in NSScreen.screens) if (n && [sc.localizedName isEqualToString:n]) list = @[ sc ];
+        for (NSScreen *sc in list) {
             int x = (int)(sc.frame.size.width * sc.backingScaleFactor), y = (int)(sc.frame.size.height * sc.backingScaleFactor);
+            // RT_F_PANEL_MODE: fullscreen runs at the panel's own pixels, whatever the desktop's scaled mode
+            if (panel_mode_on()) { int px, py; if (panel_pixels(screen_display(sc), &px, &py)) x = px, y = py; }
             if ((long)x * y > (long)bw * bh) { bw = x; bh = y; }
         }
     };
@@ -602,6 +740,8 @@ void rt_cocoa_screen_pixels(int *w, int *h) {
     if (!bw) rt_cocoa_screen_size(&bw, &bh);
     *w = bw; *h = bh;
 }
+// the one RT_DISPLAY names, else the largest
+void rt_cocoa_screen_pixels(int *w, int *h) { rt_cocoa_screen_pixels_of(getenv("RT_DISPLAY"), w, h); }
 
 // ---- automation, for scripted runs (benchmarks): RT_AUTOKEYS="<seconds>:<key>[,...]" presses keys at those times
 // after launch, with the game window brought to the front. Keys: ret esc space up down left right, or a macOS key
@@ -860,6 +1000,20 @@ void rt_cocoa_run(void (*fn)(void)) {
         // it on every button-up and lost the next press). Apply it when the app becomes active too. Claude Opus - 2026-11-28
         [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
                                                       usingBlock:^(NSNotification *n) { cursor_apply(); }];
+        // a display's mode changed (RT_F_PANEL_MODE switching it, or the player): a borderless fullscreen window covers its
+        // screen again, one leaving it gets its frame back, and the present size follows (screen_info)
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil
+                                                           queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            for (NSNumber *k in windows) {
+                NSWindow *w = windows[k];
+                if ([w isKindOfClass:RtWindow.class]) {
+                    RtWindow *rw = (RtWindow *)w;
+                    if (rw.rtCovers) [w setFrame:(w.screen ?: NSScreen.mainScreen).frame display:YES];
+                    else if (rw.rtRefit) { rw.rtRefit = NO; [w setFrame:rw.rtSavedFrame display:YES]; }
+                }
+                screen_info(w);
+            }
+        }];
         NSMenu *bar = [NSMenu new], *app = [NSMenu new];
         NSMenuItem *item = [NSMenuItem new]; item.submenu = app; [bar addItem:item];
         NSMenuItem *fs = [app addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
