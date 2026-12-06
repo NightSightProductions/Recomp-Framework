@@ -198,3 +198,66 @@ void bad_jump(CPU *c, uint64_t target, uint64_t from);
 void missing_func(CPU *c, uint64_t target, uint64_t from);
 void cpu_cpuid(CPU *c);
 void cpu_syscall_trap(CPU *c, uint64_t addr);
+
+// ---- SSE4.2 string compares (pcmpistri / pcmpestri / pcmpistrm / pcmpestrm) ----
+// a = first operand (xmm1), b = second (xmm2/m128); implicit: pcmpi* (lengths up to the first zero element), else
+// la, lb = the explicit lengths (pcmpe*: eax, edx). imm: bit 0 words, bit 1 signed, bits 2-3 aggregation (equal any, ranges,
+// equal each, equal ordered), bits 4-5 polarity, bit 6 most significant index / expanded mask. Returns IntRes2 (one
+// bit per element of b); *flags = CF | ZF << 1 | SF << 2 | OF << 3, as the instruction sets them (AF = PF = 0).
+static inline int rt_pcs_el(XMM x, int i, int words, int sgn) {
+    return words ? (sgn ? (int)x.h[i] : (int)x.w[i]) : (sgn ? (int)x.c[i] : (int)x.b[i]);
+}
+static inline uint32_t rt_pcmpstr(XMM a, XMM b, int implicit, int64_t la, int64_t lb, uint32_t imm, uint32_t *flags) {
+    int words = imm & 1, sgn = (imm >> 1) & 1, agg = (imm >> 2) & 3, pol = (imm >> 4) & 3, n = words ? 8 : 16;
+    if (implicit) {
+        la = n; lb = n;
+        for (int i = 0; i < n; i++) if (!rt_pcs_el(a, i, words, 0)) { la = i; break; }
+        for (int i = 0; i < n; i++) if (!rt_pcs_el(b, i, words, 0)) { lb = i; break; }
+    } else {   // explicit: absolute value, saturated to the element count
+        if (la < 0) la = -la; if (la > n) la = n;
+        if (lb < 0) lb = -lb; if (lb > n) lb = n;
+    }
+    uint32_t r1 = 0;
+    for (int j = 0; j < n; j++) {
+        int bj = rt_pcs_el(b, j, words, sgn), res = 0;
+        switch (agg) {
+        case 0:   // equal any: b[j] is one of a[0..la)
+            if (j < lb) for (int i = 0; i < la; i++) if (rt_pcs_el(a, i, words, sgn) == bj) { res = 1; break; }
+            break;
+        case 1:   // ranges: a holds [lo, hi] pairs
+            if (j < lb) for (int i = 0; i + 1 < la; i += 2)
+                if (rt_pcs_el(a, i, words, sgn) <= bj && bj <= rt_pcs_el(a, i + 1, words, sgn)) { res = 1; break; }
+            break;
+        case 2:   // equal each: invalid on both sides counts as equal
+            res = j < la && j < lb ? rt_pcs_el(a, j, words, sgn) == bj : (j >= la && j >= lb);
+            break;
+        default:  // equal ordered: a (the needle) occurs in b at j
+            res = 1;
+            for (int k = 0; k < n - j; k++) {
+                if (k >= la) break;
+                if (j + k >= lb || rt_pcs_el(a, k, words, sgn) != rt_pcs_el(b, j + k, words, sgn)) { res = 0; break; }
+            }
+            break;
+        }
+        r1 |= (uint32_t)res << j;
+    }
+    uint32_t all = (1u << n) - 1, valid = (1u << lb) - 1, r2 = r1;
+    if (pol == 1) r2 = ~r1 & all;
+    else if (pol == 3) r2 = r1 ^ valid;
+    *flags = (r2 != 0) | (uint32_t)(lb < n) << 1 | (uint32_t)(la < n) << 2 | (r2 & 1) << 3;
+    return r2;
+}
+// pcmp*stri: the index in ecx (element count when nothing matched)
+static inline uint32_t rt_pcmpstr_index(uint32_t r2, uint32_t imm) {
+    int n = imm & 1 ? 8 : 16;
+    if (!r2) return (uint32_t)n;
+    return imm & 0x40 ? 31u - (uint32_t)__builtin_clz(r2) : (uint32_t)__builtin_ctz(r2);
+}
+// pcmp*strm: the mask in xmm0 (bit 6: one all-ones/zeros element per bit; else the bits, zero-extended)
+static inline XMM rt_pcmpstr_mask(uint32_t r2, uint32_t imm) {
+    XMM m = {0};
+    if (!(imm & 0x40)) { m.u[0] = r2; return m; }
+    if (imm & 1) { for (int i = 0; i < 8; i++) m.w[i] = (r2 >> i) & 1 ? 0xFFFF : 0; }
+    else { for (int i = 0; i < 16; i++) m.b[i] = (r2 >> i) & 1 ? 0xFF : 0; }
+    return m;
+}

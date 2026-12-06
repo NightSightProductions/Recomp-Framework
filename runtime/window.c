@@ -829,6 +829,7 @@ void I_user32_dll_RealChildWindowFromPoint(CPU *c) { RET(A0); }
 void I_user32_dll_GetActiveWindow(CPU *c) { RET(g_active); }
 void I_user32_dll_GetForegroundWindow(CPU *c) { RET(g_active); }
 void I_user32_dll_GetFocus(CPU *c) { RET(g_focus); }
+uint64_t win_focus(void) { return g_focus ? g_focus : g_active; }   // rawinput.c: where packets without a target window go
 static uint64_t activate(uint64_t h) {
     uint64_t prev = g_active; Win *w = win_get(h);
     while (w && !toplevel(w)) w = win_get(w->parent);
@@ -879,17 +880,75 @@ void I_user32_dll_SetCursor(CPU *c) {
 }
 void I_user32_dll_GetCursor(CPU *c) { RET(g_cursor); }
 // ShowCursor(show) -> new display counter; the cursor is hidden while it is negative
+static int32_t clip_rect[4]; static int clip_on;
+
+// ---- the virtual cursor (rt_game.virtual_cursor) ----
+// id Tech 7 reads the mouse only through raw input and pins the hidden Windows cursor to the screen center with
+// SetCursorPos every frame. Warping the Mac cursor that often swallows mouse events (macOS suppresses them for a
+// moment after each warp), and a warp's jump leaks into the next event's delta. So while the cursor is hidden the
+// Mac cursor is detached from the mouse and never warped: it stays where it was (no Dock, no hot corners, no clicks
+// outside the window), motion still arrives as event deltas (raw input), and the Windows cursor position is kept
+// here, moved by the deltas and clamped to ClipCursor.
+static pthread_mutex_t vc_mu = PTHREAD_MUTEX_INITIALIZER;
+static int vc_on, app_active = 1;
+static double vcx, vcy;
+static void vc_update(void) {   // under vc_mu
+    int want = rt_game.virtual_cursor && cursor_count < 0 && app_active;
+    if (want == vc_on) return;
+    vc_on = want;
+    if (want) { int x = 0, y = 0; cocoa_cursor_pos(&x, &y); vcx = x; vcy = y; cocoa_mouse_associate(0); }
+    else cocoa_mouse_associate(1);   // the Mac cursor reappears where it was hidden
+}
+// mouse motion (pixels) from cocoa.m: 1 if the virtual cursor took it
+int rt_cursor_moved(int dx, int dy) {
+    pthread_mutex_lock(&vc_mu);
+    int on = vc_on;
+    if (on) {
+        int32_t r[4]; if (clip_on) memcpy(r, clip_rect, 16); else rt_primary_rect(r);
+        vcx += dx; vcy += dy;
+        if (vcx < r[0]) vcx = r[0]; if (vcx > r[2] - 1) vcx = r[2] - 1;
+        if (vcy < r[1]) vcy = r[1]; if (vcy > r[3] - 1) vcy = r[3] - 1;
+    }
+    pthread_mutex_unlock(&vc_mu);
+    return on;
+}
+void rt_cursor_app_active(int active) { pthread_mutex_lock(&vc_mu); app_active = active; vc_update(); pthread_mutex_unlock(&vc_mu); }
+
+// RT_CURSOR_TRACE=1: every cursor call the game makes, with the caller
+static int cur_trace(void) { static int t = -1; if (t < 0) t = getenv("RT_CURSOR_TRACE") != NULL; return t; }
+#define CTRACE(...) do { if (cur_trace()) rt_log("[cursor] " __VA_ARGS__); } while (0)
 void I_user32_dll_ShowCursor(CPU *c) {
+    CTRACE("ShowCursor(%d) from %llx\n", (int)A0, (unsigned long long)rd64(c->rsp));
+    pthread_mutex_lock(&vc_mu);
     int before = cursor_count;
     cursor_count += A0 ? 1 : -1;
     if (before >= 0 && cursor_count < 0) cocoa_cursor_visible(0);
     if (before < 0 && cursor_count >= 0) cocoa_cursor_visible(1);
-    RET((uint32_t)cursor_count);
+    vc_update();
+    int n = cursor_count;
+    pthread_mutex_unlock(&vc_mu);
+    RET((uint32_t)n);
 }
-void I_user32_dll_GetCursorPos(CPU *c) { int x = 0, y = 0; cocoa_cursor_pos(&x, &y); wr32(A0, (uint32_t)x); wr32(A0 + 4, (uint32_t)y); RET(1); }
-void I_user32_dll_SetCursorPos(CPU *c) { cocoa_set_cursor_pos((int32_t)A0, (int32_t)A1); RET(1); }
-static int32_t clip_rect[4]; static int clip_on;
-void I_user32_dll_ClipCursor(CPU *c) { clip_on = A0 != 0; if (A0) memcpy(clip_rect, PTR(A0), 16); RET(1); }   // recorded, not enforced
+void I_user32_dll_GetCursorPos(CPU *c) {
+    int x = 0, y = 0;
+    pthread_mutex_lock(&vc_mu);
+    if (vc_on) { x = (int)vcx; y = (int)vcy; } else cocoa_cursor_pos(&x, &y);
+    pthread_mutex_unlock(&vc_mu);
+    CTRACE("GetCursorPos -> %d,%d from %llx\n", x, y, (unsigned long long)rd64(c->rsp));
+    wr32(A0, (uint32_t)x); wr32(A0 + 4, (uint32_t)y); RET(1);
+}
+void I_user32_dll_SetCursorPos(CPU *c) {
+    CTRACE("SetCursorPos(%d,%d) from %llx\n", (int32_t)A0, (int32_t)A1, (unsigned long long)rd64(c->rsp));
+    pthread_mutex_lock(&vc_mu);
+    if (vc_on) { vcx = (int32_t)A0; vcy = (int32_t)A1; } else cocoa_set_cursor_pos((int32_t)A0, (int32_t)A1);
+    pthread_mutex_unlock(&vc_mu);
+    RET(1);
+}
+// enforced by cocoa.m on each mouse move: the cursor is put back inside the rectangle (rt_clip_cursor)
+void I_user32_dll_ClipCursor(CPU *c) {
+    if (A0) CTRACE("ClipCursor(%d,%d,%d,%d)\n", rd32(A0), rd32(A0 + 4), rd32(A0 + 8), rd32(A0 + 12)); else CTRACE("ClipCursor(NULL)\n");
+    clip_on = A0 != 0; if (A0) memcpy(clip_rect, PTR(A0), 16); RET(1); }
+int rt_clip_cursor(int32_t r[4]) { if (clip_on) memcpy(r, clip_rect, 16); return clip_on; }
 void I_user32_dll_GetClipCursor(CPU *c) { int32_t r[4]; if (clip_on) memcpy(r, clip_rect, 16); else rt_primary_rect(r); memcpy(PTR(A0), r, 16); RET(1); }
 void I_user32_dll_TrackMouseEvent(CPU *c) { RET(1); }
 
@@ -951,6 +1010,7 @@ void win_key_from_cocoa(uint64_t h, uint16_t mac, int down, int repeat, const ui
         win_set_key(k->vk, down);
         if (k->lr) { win_set_key(k->lr, down); win_set_key(k->vk, (keystate[k->lr ^ 1] & 0x80) || down); }   // generic = either side
         di_key(k->scan, k->ext, down);
+        { void rt_raw_key(uint32_t, int, uint32_t, int); rt_raw_key(k->scan, k->ext, k->vk, down); }   // rawinput.c
     }
     int alt = (keystate[VK_MENU] & 0x80) != 0;
     uint32_t scan = k ? k->scan : 0, ext = k ? k->ext : 0;

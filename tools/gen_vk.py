@@ -27,6 +27,8 @@ MANUAL = {
     "vkGetBufferMemoryRequirements2", "vkGetImageMemoryRequirements2", "vkGetBufferMemoryRequirements2KHR",
     "vkGetImageMemoryRequirements2KHR", "vkGetDeviceBufferMemoryRequirements", "vkGetDeviceImageMemoryRequirements",
     "vkGetDeviceBufferMemoryRequirementsKHR", "vkGetDeviceImageMemoryRequirementsKHR",
+    "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFeatures2KHR",
+    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR",
 }
 RET64 = {"uint64_t", "VkDeviceAddress", "VkDeviceSize"}
 RET32 = {"VkResult", "uint32_t", "VkBool32", "int32_t"}

@@ -8,6 +8,8 @@
 // Bodies are buffered in memory (the game's requests and responses are small).
 #import <Foundation/Foundation.h>
 #include <pthread.h>
+#include <dirent.h>
+#include <sys/resource.h>
 #include "rt.h"
 #include "game.h"
 
@@ -104,6 +106,7 @@ static uint32_t perform(Hnd *r) {
     int tmo = r->timeout_ms ? r->timeout_ms : sess && sess->timeout_ms ? sess->timeout_ms : 30000;
     req.timeoutInterval = tmo / 1000.0;
     __block NSHTTPURLResponse *resp = nil; __block NSData *data = nil; __block NSError *err = nil;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg];
@@ -113,8 +116,17 @@ static uint32_t perform(Hnd *r) {
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     [s finishTasksAndInvalidate];
     static int logged;
-    if (logged++ < 40) rt_log("[winhttp] %s %s -> %ld%s%s\n", r->verb, url.UTF8String, (long)(resp ? resp.statusCode : 0),
-                              err ? " error: " : "", err ? err.localizedDescription.UTF8String : "");
+    double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
+    if (logged++ < 400) rt_log("[winhttp] %s %s -> %ld (%.0f ms, %lu bytes)%s%s\n", r->verb, url.UTF8String, (long)(resp ? resp.statusCode : 0),
+                              ms, (unsigned long)data.length, err ? " error: " : "", err ? err.localizedDescription.UTF8String : "");
+    if (err) {   // what kind of failure, and whether the process is out of file descriptors (a lookup then fails at once)
+        static int nerr; int fds = 0;
+        if (nerr++ < 40 || nerr % 200 == 0) {
+            DIR *dd = opendir("/dev/fd"); if (dd) { while (readdir(dd)) fds++; closedir(dd); }
+            struct rlimit rl = {0}; getrlimit(RLIMIT_NOFILE, &rl);
+            rt_log("[winhttp]   failure #%d: %s code %ld; %d file descriptors open (limit %llu)\n", nerr, err.domain.UTF8String, (long)err.code, fds, (unsigned long long)rl.rlim_cur);
+        }
+    }
     if (getenv("RT_HTTP_TRACE")) {   // full exchange, for debugging online services
         rt_log("[winhttp] >>> %s %s\n", r->verb, url.UTF8String);
         for (NSString *k in req.allHTTPHeaderFields) rt_log("[winhttp] >>> %s: %s\n", k.UTF8String, [req.allHTTPHeaderFields[k] UTF8String]);

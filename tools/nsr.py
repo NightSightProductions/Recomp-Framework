@@ -39,7 +39,8 @@ usage:
   nsr.py uninstall
   (every command takes --id <tool id>, default "nsr_proton"; keep "proton" in it, see above)
 
-  --exe          glob (case-insensitive) for the Windows exe Steam starts as the game; anything else Steam runs first
+  --exe          glob (case-insensitive) for the Windows exe Steam starts as the game, or several separated by "|"
+                 (a launcher and the game: 'idTechLauncher.exe|DOOMEternalx64vk.exe'); anything else Steam runs first
                  (redistributable installers, helpers) finishes at once. If left out, the game's exe is found in its
                  Steam folder, provided there is exactly one (not counting crash handlers and installers).
   --pass-paths   start the app as `app <exe path> <game folder> [args]`, for ports that load the original game's
@@ -320,7 +321,17 @@ int main(int argc, char **argv) {
     char path[PATH_MAX], dir[PATH_MAX], base[PATH_MAX], exe[PATH_MAX];
     snprintf(path, sizeof path, "%s", argv[2]); snprintf(dir, sizeof dir, "%s", dirname(path));
     snprintf(path, sizeof path, "%s", argv[2]); snprintf(base, sizeof base, "%s", basename(path));
-    if (fnmatch(glob, base, FNM_CASEFOLD) != 0) { lg("%s is not the game (%s): nothing to do", base, glob); return 0; }
+    int match = 0;   /* the glob may list alternatives: "launcher.exe|game.exe" */
+    for (char *alt = glob, *bar; alt && !match; alt = bar ? bar + 1 : NULL) {
+        char one[PATH_MAX]; bar = strchr(alt, '|');
+        snprintf(one, sizeof one, "%.*s", bar ? (int)(bar - alt) : (int)strlen(alt), alt);
+        match = fnmatch(one, base, FNM_CASEFOLD) == 0;
+    }
+    if (!match) { lg("%s is not the game (%s): nothing to do", base, glob); return 0; }
+    /* a forced exe is in the game's install folder, which is also the game folder then: Steam may start a launcher
+       from a subfolder (DOOM Eternal: launcher/idTechLauncher.exe) */
+    const char *install = getenv("STEAM_COMPAT_INSTALL_PATH");
+    if (*force && install && *install) snprintf(dir, sizeof dir, "%s", install);
     if (*force) snprintf(exe, sizeof exe, "%s/%s", dir, force);
     else snprintf(exe, sizeof exe, "%s", argv[2]);
     if (access(bin, X_OK) != 0) {

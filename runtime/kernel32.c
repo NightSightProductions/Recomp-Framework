@@ -151,7 +151,14 @@ void *rt_heap_realloc(void *old, size_t n, int zero) {
     return hblock(raw, n);
 }
 void I_kernel32_dll_GetProcessHeap(CPU *c) { RET(g_process_heap); }
-void I_kernel32_dll_HeapCreate(CPU *c) { RET(g_process_heap); }
+// Every heap is the one allocator underneath (HeapAlloc ignores its handle), but each HeapCreate gets a handle of its
+// own: engines tell their heaps apart by handle. id Tech 7 compares the current allocation scope's heap with its map
+// and persistent heaps to decide how long registered names live; with one shared handle every name looked map-scoped
+// and the first map change purged the joint-name registry under the models still using it.
+void I_kernel32_dll_HeapCreate(CPU *c) {
+    static _Atomic uint64_t next = 1;
+    RET(g_process_heap + 0x100 * ++next);   // 'HEAP' tag kept; never equal to the process heap
+}
 void I_kernel32_dll_HeapDestroy(CPU *c) { RET(1); }
 void I_kernel32_dll_HeapAlloc(CPU *c) { RET(G(rt_heap_alloc(A2, (A1 & HEAP_ZERO_MEMORY) != 0))); }
 void I_kernel32_dll_HeapReAlloc(CPU *c) {
@@ -286,12 +293,13 @@ void I_kernel32_dll_GetMaximumProcessorCount(CPU *c) { RET(rt_ncpu()); }
 // ProcessorMask +0, Relationship +8 (core 0, NUMA node 1, cache 2, package 3), union +16
 // (core: Flags; cache: Level, Associativity, LineSize, Size, Type). Performance levels become core clusters,
 // each with its own shared L2; cores get private L1 data and instruction caches.
-void I_kernel32_dll_GetLogicalProcessorInformation(CPU *c) {
-    uint64_t buf = A0, plen = A1;
+// The topology both calls report: entries in GetLogicalProcessorInformation's order. eff: the core's efficiency
+// class (higher is faster: performance level 0, Apple's P cores, gets the highest).
+typedef struct { uint64_t mask; uint32_t rel; uint8_t level, assoc; uint16_t line; uint32_t size, type; uint8_t eff; } LpEntry;
+static int lp_entries(LpEntry *e) {
     uint32_t n = rt_ncpu(), line = sysctl_u32("hw.cachelinesize", 64), nlev = sysctl_u32("hw.nperflevels", 1);
     if (nlev < 1) nlev = 1;
     if (nlev > 4) nlev = 4;
-    struct { uint64_t mask; uint32_t rel; uint8_t level, assoc; uint16_t line; uint32_t size, type; } e[64 * 3 + 16];
     int k = 0; uint32_t cpu = 0;
     for (uint32_t lv = 0; lv < nlev && cpu < n; lv++) {
         char key[64];
@@ -299,23 +307,29 @@ void I_kernel32_dll_GetLogicalProcessorInformation(CPU *c) {
         uint32_t cores = nlev > 1 ? LV("physicalcpu", n) : n, l1d = LV("l1dcachesize", 65536), l1i = LV("l1icachesize", 131072);
         uint32_t l2 = LV("l2cachesize", 4u << 20), per_l2 = nlev > 1 ? LV("cpusperl2", cores) : cores;
         #undef LV
+        uint8_t eff = (uint8_t)(nlev - 1 - lv);
         if (cpu + cores > n) cores = n - cpu;
         if (!per_l2) per_l2 = cores;
         for (uint32_t i = 0; i < cores; i++) {
             uint64_t m = 1ull << (cpu + i);
-            e[k++] = (typeof(e[0])){ m, 0, 0, 0, 0, 0, 0 };                // core (Flags 0: no SMT)
-            e[k++] = (typeof(e[0])){ m, 2, 1, 8, (uint16_t)line, l1d, 2 };  // L1 data
-            e[k++] = (typeof(e[0])){ m, 2, 1, 8, (uint16_t)line, l1i, 1 };  // L1 instruction
+            e[k++] = (LpEntry){ m, 0, 0, 0, 0, 0, 0, eff };                 // core (Flags 0: no SMT)
+            e[k++] = (LpEntry){ m, 2, 1, 8, (uint16_t)line, l1d, 2, eff };   // L1 data
+            e[k++] = (LpEntry){ m, 2, 1, 8, (uint16_t)line, l1i, 1, eff };   // L1 instruction
         }
         for (uint32_t i = 0; i < cores; i += per_l2) {
             uint32_t span = cores - i < per_l2 ? cores - i : per_l2;
             uint64_t m = (span >= 64 ? ~0ull : (1ull << span) - 1) << (cpu + i);
-            e[k++] = (typeof(e[0])){ m, 2, 2, 16, (uint16_t)line, l2, 0 }; // shared L2 (unified)
+            e[k++] = (LpEntry){ m, 2, 2, 16, (uint16_t)line, l2, 0, eff };  // shared L2 (unified)
         }
         cpu += cores;
     }
-    e[k++] = (typeof(e[0])){ rt_cpu_mask(), 3, 0, 0, 0, 0, 0 };            // package
-    e[k++] = (typeof(e[0])){ rt_cpu_mask(), 1, 0, 0, 0, 0, 0 };            // NUMA node 0
+    e[k++] = (LpEntry){ rt_cpu_mask(), 3, 0, 0, 0, 0, 0, 0 };              // package
+    e[k++] = (LpEntry){ rt_cpu_mask(), 1, 0, 0, 0, 0, 0, 0 };              // NUMA node 0
+    return k;
+}
+void I_kernel32_dll_GetLogicalProcessorInformation(CPU *c) {
+    uint64_t buf = A0, plen = A1;
+    LpEntry e[64 * 3 + 16]; int k = lp_entries(e);
     uint32_t need = (uint32_t)k * 32;
     if (!buf || rd32(plen) < need) { wr32(plen, need); set_last_error(122); RET(0); return; }   // ERROR_INSUFFICIENT_BUFFER
     memset(PTR(buf), 0, need);
@@ -324,6 +338,49 @@ void I_kernel32_dll_GetLogicalProcessorInformation(CPU *c) {
         wr64(p, e[i].mask); wr32(p + 8, e[i].rel);
         if (e[i].rel == 2) { wr8(p + 16, e[i].level); wr8(p + 17, e[i].assoc); wr16(p + 18, e[i].line); wr32(p + 20, e[i].size); wr32(p + 24, e[i].type); }
     }
+    wr32(plen, need);
+    RET(1);
+}
+// GetLogicalProcessorInformationEx(relationship, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*, *bytes): variable-size
+// entries, Relationship +0, Size +4, then by kind (one processor group, group 0):
+//   core 0 / package 3: Flags +8, EfficiencyClass +9, GroupCount +30, GROUP_AFFINITY +32 (Mask, Group)   48 bytes
+//   NUMA node 1:        NodeNumber +8, GroupCount +30, GROUP_AFFINITY +32                                  48 bytes
+//   cache 2:            Level +8, Associativity +9, LineSize +10, CacheSize +12, Type +16, GroupCount +38,
+//                       GROUP_AFFINITY +40                                                                  56 bytes
+//   group 4:            MaximumGroupCount +8, ActiveGroupCount +10, PROCESSOR_GROUP_INFO +32 (MaximumProcessorCount,
+//                       ActiveProcessorCount, ActiveProcessorMask +40)                                      80 bytes
+// relationship 0xffff (RelationAll): every kind.
+void I_kernel32_dll_GetLogicalProcessorInformationEx(CPU *c) {
+    uint32_t want = (uint32_t)A0; uint64_t buf = A1, plen = A2;
+    LpEntry e[64 * 3 + 16]; int k = lp_entries(e);
+    uint32_t need = 0;
+    #define WANTS(r) (want == 0xffff || want == (r))
+    #define ESIZE(r) ((r) == 2 ? 56u : 48u)
+    for (int i = 0; i < k; i++) if (WANTS(e[i].rel)) need += ESIZE(e[i].rel);
+    if (WANTS(4)) need += 80;
+    if (!buf || rd32(plen) < need) { wr32(plen, need); set_last_error(122); RET(0); return; }   // ERROR_INSUFFICIENT_BUFFER
+    memset(PTR(buf), 0, need);
+    uint64_t p = buf;
+    for (int i = 0; i < k; i++) {
+        uint32_t r = e[i].rel;
+        if (!WANTS(r)) continue;
+        wr32(p, r); wr32(p + 4, ESIZE(r));
+        if (r == 2) {
+            wr8(p + 8, e[i].level); wr8(p + 9, e[i].assoc); wr16(p + 10, e[i].line); wr32(p + 12, e[i].size); wr32(p + 16, e[i].type);
+            wr16(p + 38, 1); wr64(p + 40, e[i].mask);
+        } else {
+            if (r == 0) wr8(p + 9, e[i].eff);
+            wr16(p + 30, 1); wr64(p + 32, e[i].mask);
+        }
+        p += ESIZE(r);
+    }
+    if (WANTS(4)) {
+        wr32(p, 4); wr32(p + 4, 80);
+        wr16(p + 8, 1); wr16(p + 10, 1);
+        wr8(p + 32, (uint8_t)rt_ncpu()); wr8(p + 33, (uint8_t)rt_ncpu()); wr64(p + 72, rt_cpu_mask());
+    }
+    #undef WANTS
+    #undef ESIZE
     wr32(plen, need);
     RET(1);
 }
@@ -572,6 +629,27 @@ void I_kernel32_dll_GetLocaleInfoA(CPU *c) {
     memcpy(PTR(buf), v, (size_t)len);
     RET(len);
 }
+// GetLocaleInfoEx(name, type, wide buf, n): GetLocaleInfoA's values in UTF-16; LOCALE_RETURN_NUMBER gives a DWORD
+void I_kernel32_dll_GetLocaleInfoEx(CPU *c) {
+    uint32_t type = (uint32_t)A1; uint64_t buf = A2; int n = (int)A3;
+    char v[64]; uint64_t tmp = G(v);
+    CPU save = *c;
+    c->rcx = 0x409; c->rdx = type & 0xFFFF; c->r8 = tmp; c->r9 = sizeof v;
+    I_kernel32_dll_GetLocaleInfoA(c);
+    int len = (int)c->rax;
+    *c = save;
+    if (len <= 0) { set_last_error(1004); RET(0); return; }   // ERROR_INVALID_FLAGS
+    if (type & 0x20000000) {   // LOCALE_RETURN_NUMBER
+        uint32_t num = (uint32_t)strtoul(v, NULL, (type & 0xFFFF) == 0x0001 ? 16 : 10);
+        if (!n) { RET(2); return; }
+        if (n < 2) { set_last_error(122); RET(0); return; }
+        wr32(buf, num); RET(2); return;
+    }
+    if (!n) { RET(len); return; }
+    if (n < len) { set_last_error(122); RET(0); return; }
+    for (int i = 0; i < len; i++) wr16(buf + 2ull * i, (uint8_t)v[i]);
+    RET(len);
+}
 // CompareStringW(lcid, flags, s1, n1, s2, n2): ordinal, NORM_IGNORECASE (1) folds ASCII; 1/2/3 = less/equal/greater
 void I_kernel32_dll_CompareStringW(CPU *c) {
     uint32_t fl = (uint32_t)A1; const uint16_t *a = PTR(A2), *b = PTR(AN(4));
@@ -724,7 +802,10 @@ void I_kernel32_dll_EncodePointer(CPU *c) { RET(A0); }
 void I_kernel32_dll_DecodePointer(CPU *c) { RET(A0); }
 // Debug output, with identical repeated lines collapsed (some messages repeat every frame):
 // the first 3 are shown, then one summary per 1000.
+// a game's hook on every debug line (watching for engine messages); the game defines it to use it
+__attribute__((weak)) void rt_debug_line(const char *s) { (void)s; }
 static void debug_out(const char *s) {
+    rt_debug_line(s);
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static struct { uint64_t hash; uint64_t count; } seen[512];
     uint64_t h = 1469598103934665603ull;
@@ -975,18 +1056,27 @@ void I_psapi_dll_GetModuleBaseNameA(CPU *c) {
 void I_kernel32_dll_GetProfileIntA(CPU *c) { RET((uint32_t)A2); }
 
 // GetThreadTimes(thread, *creation, *exit, *kernel, *user): FILETIMEs in 100 ns units. The calling thread's own
-// CPU times come from Mach (GetCurrentThread's pseudo handle, the usual caller); other threads report zero times.
+// CPU times come from Mach: the calling thread (GetCurrentThread's pseudo handle) or any running thread by its handle
+// (the engine's performance overlay samples its worker threads this way: zeros hid their CPU rows).
 #include <mach/mach.h>
+#include "handles.h"
 void I_kernel32_dll_GetThreadTimes(CPU *c) {
     uint64_t kern = 0, user = 0;
-    if (A0 == ~1ull) {
+    mach_port_t port = MACH_PORT_NULL; int own = 0;
+    if (A0 == ~1ull) { port = mach_thread_self(); own = 1; }
+    else {
+        h_lock();
+        HObj *o = h_get(A0);
+        if (o && o->type == HT_THREAD && o->pt && !o->state) port = pthread_mach_thread_np(o->pt);
+        h_unlock();
+    }
+    if (port != MACH_PORT_NULL) {
         thread_basic_info_data_t info; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
-        mach_port_t self = mach_thread_self();
-        if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS) {
+        if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS) {
             user = (uint64_t)info.user_time.seconds * 10000000ull + (uint64_t)info.user_time.microseconds * 10ull;
             kern = (uint64_t)info.system_time.seconds * 10000000ull + (uint64_t)info.system_time.microseconds * 10ull;
         }
-        mach_port_deallocate(mach_task_self(), self);
+        if (own) mach_port_deallocate(mach_task_self(), port);
     }
     if (A1) wr64(A1, 0);
     if (A2) wr64(A2, 0);

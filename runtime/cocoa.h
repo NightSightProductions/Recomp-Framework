@@ -48,5 +48,11 @@ void win_relayout(void);   // re-apply every top-level window's rect (after a di
 // DirectInput feeds (dinput.c)
 void di_key(uint32_t scan, int ext, int down);
 void di_mouse_move(int dx, int dy);
+int rt_raw_mouse_nolegacy(void);      // rawinput.c: the mouse is registered with RIDEV_NOLEGACY (no legacy messages)
+int rt_clip_cursor(int32_t r[4]);     // window.c: the ClipCursor rectangle (screen coordinates), 0 if none
+int rt_cursor_moved(int dx, int dy);  // window.c: mouse motion (pixels) for the virtual cursor; 1 if it took it
+void rt_cursor_app_active(int active); // window.c: the app became active / inactive (the virtual cursor lets go)
+void rt_hid_mouse_app_active(int active);   // hidmouse.m: raw counts only reach the game while the app is active
+void cocoa_mouse_associate(int on);   // cocoa.m: the Mac cursor follows the mouse (1) or stays put (0)
 void di_mouse_wheel(int dz);
 void di_mouse_button(int button, int down);

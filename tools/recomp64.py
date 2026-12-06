@@ -175,7 +175,7 @@ class FuncGen:
                 res = self.jump_table(seen, i)
                 if res:
                     self.tables[i.address] = res
-                    work.extend(t for t in res if t not in seen)
+                    work.extend(t for t in res if t not in seen and self.in_region(t))
             pending = []
             if not work: break
         ins = sorted((x for x in seen.values() if x), key=lambda x: x.address)
@@ -260,13 +260,17 @@ class FuncGen:
                 mm = ops[1].mem
                 if mm.index and mm.scale == 4 and mm.base and mm.base != X.X86_REG_RIP and 0 < mm.disp < self.pe.size:
                     ta = self.pe.base + mm.disp
-                    lim = self.table_limit(prev, k, mm.index) or 2048
+                    bound = self.table_limit(prev, k, mm.index)
+                    lim = bound or 2048
                     tbl = []
                     while len(tbl) < lim:
                         try: v = struct.unpack("<I", self.pe.read(ta + 4 * len(tbl), 4))[0]
                         except KeyError: break
                         t = self.pe.base + v
-                        if not self.in_region(t): break
+                        # With a known bound, an entry can leave this function: a case block split off as a function of
+                        # its own (the switch's out-of-range return, shared with the guarding ja). It becomes a tail call
+                        # and the table goes on. Without a bound, this is where the table ends.
+                        if not self.in_region(t) and not (bound and self.is_code_addr(t)): break
                         tbl.append(t)
                     return tbl or None
             if ops and ops[0].type == X.X86_OP_REG and self.same_gpr(ops[0].reg, r) and x.mnemonic not in ("add", "mov", "movsxd"):
@@ -423,7 +427,8 @@ class FuncGen:
             # capstone does not put loop/loope/loopne/jrcxz/jecxz in CS_GRP_JUMP, so name them explicitly (their targets need labels)
             if (i.group(cs.CS_GRP_JUMP) or i.mnemonic in ("loop", "loope", "loopne", "jrcxz", "jecxz")) and i.operands and i.operands[0].type == X.X86_OP_IMM:
                 if i.operands[0].imm in self.addrs: self.labels.add(i.operands[0].imm)
-            for t in self.tables.get(i.address, []): self.labels.add(t)
+            for t in self.tables.get(i.address, []):
+                if t in self.addrs: self.labels.add(t)
         for k, i in enumerate(self.ins):   # fall-through into a non-adjacent decoded block needs a label
             nx = i.address + i.size
             if not self.ends_block(i) and (k + 1 >= len(self.ins) or self.ins[k + 1].address != nx) and nx in self.addrs:
@@ -525,7 +530,7 @@ class FuncGen:
                 e(self.goto(op.imm, i.address)); return
             tbl = self.tables.get(i.address)
             if tbl:
-                cases = " ".join("case 0x%xull: goto L_%x;" % (t, t) for t in sorted(set(tbl)))
+                cases = " ".join("case 0x%xull: %s" % (t, self.goto(t, i.address)) for t in sorted(set(tbl)))
                 e("{ uint64_t t = %s; switch (t) { %s default: bad_jump(c, t, 0x%xull); return; } }" % (self.rd(op, 8), cases, i.address))
                 return
             if op.type == X.X86_OP_MEM and op.mem.base == X.X86_REG_RIP:
@@ -656,6 +661,12 @@ class FuncGen:
             k = "(%s & %d)" % (self.rd(s, n) if s.type != X.X86_OP_IMM else "%d" % s.imm, BITS[n] - 1)
             op = {"bt": None, "bts": "v | b", "btr": "v & ~b", "btc": "v ^ b"}[m]
             e("{ %s v = %s, b = (%s)1 << %s; cf = (v & b) != 0; %s }" % (U[n], self.rd(d), U[n], k, self.wr(d, op) if op else ""))
+            return True
+        if m == "crc32":   # SSE4.2: CRC-32C (Castagnoli) of 1/2/4/8 bytes, arm64's CRC32C instructions
+            d, s = ops
+            fn = {1: "b", 2: "h", 4: "w", 8: "d"}[s.size]
+            ty = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}[s.size]
+            e(self.wr(d, "__builtin_arm_crc32c%s((uint32_t)%s, (%s)%s)" % (fn, self.rd(d, 4), ty, self.rd(s)), d.size))
             return True
         if m in ("bsf", "bsr", "tzcnt", "lzcnt", "popcnt"):
             d, s = ops; n = d.size
@@ -1197,6 +1208,11 @@ class FuncGen:
         if m in ("blendvps", "blendvpd", "pblendvb") and src:   # SSE4.1: mask is xmm0
             sv, sh = {"blendvps": ("vi", 31), "blendvpd": ("vl", 63), "pblendvb": ("vc", 7)}[m]
             e("{ XMM s_ = %s, d_ = %s, m_ = C.xmm[0]; d_.%s = VSEL(m_.%s >> %d, s_.%s, d_.%s); %s = d_; }" % (src, D, sv, sv, sh, sv, sv, D)); return True
+        if m in ("pcmpistri", "pcmpestri", "pcmpistrm", "pcmpestrm") and src and imm is not None:   # SSE4.2
+            ln = "1, 0, 0" if m[4] == "i" else "0, (int64_t)(int32_t)C.rax, (int64_t)(int32_t)C.rdx"
+            out = ("C.rcx = rt_pcmpstr_index(r_, %du);" % imm) if m.endswith("i") else ("C.xmm[0] = rt_pcmpstr_mask(r_, %du);" % imm)
+            e("{ uint32_t f_; uint32_t r_ = rt_pcmpstr(%s, %s, %s, %du, &f_); %s cf = f_ & 1; zf = (f_ >> 1) & 1; sf = (f_ >> 2) & 1; of = (f_ >> 3) & 1; pr = 1; }"   # AF = PF = 0 (pr = 1: odd parity)
+              % (D, src, ln, imm, out)); return True
         if m == "ptest" and src:
             e("{ XMM s_ = %s, d_ = %s; zf = ((d_.q[0] & s_.q[0]) | (d_.q[1] & s_.q[1])) == 0; cf = ((~d_.q[0] & s_.q[0]) | (~d_.q[1] & s_.q[1])) == 0; of = sf = 0; }" % (src, D)); return True
         if m == "phminposuw" and src:   # SSE4.1: the smallest unsigned word and its index (the first, on a tie)
@@ -1350,17 +1366,20 @@ class Translator:
             except KeyError: continue
             if pe.is_code(v) and (v in pe.pdata or not inside(v)):
                 starts.add(v)
-        # leaf functions (no .pdata) are scanned too, until no new targets appear
-        scanned = set()
+        # leaf functions (no .pdata) are scanned too, until no new targets appear. A leaf is scanned again when a
+        # start found later cuts its region shorter: branches that were inside it may now leave it (a shared
+        # "add rax, 0x40; ret" tail found from elsewhere splits a function whose jne still targets its own end)
+        scanned = {}
         while True:
             srt = sorted(starts)
             new = set()
             for k, s0 in enumerate(srt):
-                if s0 in pe.pdata or s0 in scanned or not pe.is_code(s0): continue
-                scanned.add(s0)
+                if s0 in pe.pdata or not pe.is_code(s0): continue
                 nxt = srt[k + 1] if k + 1 < len(srt) else pe.text_hi
                 k2 = bisect.bisect_right(cov_lo, s0)
                 hi = min(nxt, cov_lo[k2] if k2 < len(cov_lo) else pe.text_hi, pe.code_end(s0))
+                if scanned.get(s0) == hi: continue
+                scanned[s0] = hi
                 o = s0 - pe.text_lo
                 end = hi; jumps = []
                 for (a, sz, mn, opst) in lite.disasm_lite(code[o:hi - pe.text_lo], s0):
@@ -1378,6 +1397,11 @@ class Translator:
                         if (mn == "call" or not (s0 <= t < hi)) and pe.is_code(t) and t not in starts \
                                 and (t in pe.pdata or not inside(t)):
                             new.add(t)
+                        elif mn[0] == "j" and not (s0 <= t < hi) and pe.is_code(t) and t not in starts and inside(t) \
+                                and t not in pe.pdata:
+                            # a jump into the middle of another function (hand-written code sharing blocks, Oodle):
+                            # entered there, with the containing function's whole range, like a catch continuation
+                            new.add(t); self.eh_conts.add(t)
                         elif mn == "jmp": jumps.append(t)
                     if mn in ("ret", "int3") or (mn == "jmp" and opst.startswith("0x")): 
                         if mn == "int3": end = a; break
@@ -1395,9 +1419,13 @@ class Translator:
         JTAB_LOAD = re.compile(r"\[\w+ \+ \w+\*4 \+ (0x[0-9a-f]+)\]")
         while True:
             srt = sorted(starts); drop = set()
+            # judge each start against the last start kept, not the one just before it: that one may be junk itself,
+            # and decoding from it would land across a real instruction boundary (1416f88d8 dropped 1416f88dd,
+            # a real target, and was dropped only later itself)
+            s = srt[0] if srt else 0
             for k in range(1, len(srt)):
-                s, t = srt[k - 1], srt[k]
-                if t in pe.pdata or s in drop: continue
+                t = srt[k]
+                if t in pe.pdata: s = t; continue
                 a, ended, cases, table = s, False, False, None
                 for (x, sz, mn, opst) in lite.disasm_lite(pe.read(s, t - s + 16), s):
                     if x >= t: break
@@ -1413,6 +1441,7 @@ class Translator:
                         if cases and mn in ("jmp", "ret"): continue
                         ended = True; break
                 if not ended and a > t: drop.add(t)
+                else: s = t
             if not drop: break
             print("dropped %d mid-instruction starts: %s" % (len(drop), " ".join("%x" % t for t in sorted(drop))))
             starts -= drop
