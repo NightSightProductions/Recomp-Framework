@@ -305,7 +305,8 @@ Settings of the Metal renderer:
 | `RT_D3D9=metal` | Use the Metal renderer (a build with DXVK; a `D3D9_BACKEND=metal` build always does) |
 | `RT_D3DM_OCCLUSION=0` | Answer every occlusion query "visible" (real queries are on by default) |
 | `RT_D3DM_OCC_WAIT_US=µs` | How long a frame may wait for occlusion results (default 1000) |
-| `RT_METAL_FRAMES=1..3` | Frames the CPU may queue ahead of the GPU (default 3; 2 with `RT_F_METAL_2_FRAMES`) |
+| `RT_METAL_FRAMES=1..3` | Command buffers the CPU may queue ahead of the GPU (default 3; 2 with `RT_F_METAL_2_FRAMES`). A game that commits several a frame (occlusion query batches) gets less than that many frames |
+| `RT_METAL_TIMING=1` | Every 120 frames, per frame: command buffers, GPU busy time, and the time the CPU waited for a free command buffer and for a drawable |
 | `RT_METALFX=0` | No MetalFX upscaling (on with `RT_F_METALFX_PRESENT` when the game renders below the window's pixel size; Cmd+Shift+U toggles it) |
 | `RT_D3DM_NOVSYNC=1` | Present without waiting for the display |
 | `RT_RENDER_SCALE=0..1` | Render the scene below the window's pixel size and upscale it with MetalFX (temporal by default; `RT_TAA=0` for spatial) |

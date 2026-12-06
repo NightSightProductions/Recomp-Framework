@@ -543,10 +543,19 @@ static void end_encoder(void) {
     }
 }
 static pthread_t enc_thread;   // the thread encoding (ensure_cmd)
+// Frame timing (RT_METAL_TIMING=1): every 120 frames, per frame: the command buffers committed, the GPU's busy time and
+// its share of the wall time, and how long the encoding thread waited for a command buffer to come free (frames in
+// flight). Tells a busy GPU from one the CPU only waits on. Claude Opus 5.5 - 2026-12-06
+static int tm_on = -1, tm_waits, tm_cmds;
+static double tm_wait_ms, tm_t0, tm_gpu_busy, tm_drawable_ms;   // tm_gpu_busy under gpu_mu (completion handlers)
+static pthread_mutex_t gpu_mu = PTHREAD_MUTEX_INITIALIZER;
 static void ensure_cmd(void) {
     if (cmd) return;
     enc_thread = pthread_self();
+    if (tm_on < 0) { const char *e = getenv("RT_METAL_TIMING"); tm_on = e && atoi(e) > 0; }
+    double tw = tm_on ? now_ms_early() : 0;
     dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+    if (tm_on) { double w = now_ms_early() - tw; tm_wait_ms += w; if (w > 0.05) tm_waits++; }
     cmd = [queue commandBuffer];
     flush_uploads(cmd);
     dispatch_semaphore_t s = inflight;
@@ -689,7 +698,7 @@ static void present_impl(int interval) {
     }
     double td = now_ms();
     id<CAMetalDrawable> dr = [layer nextDrawable];
-    fs_drawable_ms += now_ms() - td;
+    fs_drawable_ms += now_ms() - td; tm_drawable_ms += now_ms() - td;
     if (!dr) { static int n; if (n++ < 5) rt_log("[mtl] present: no drawable (layer %p)", (__bridge void *)layer); }
     if (dr) {
         Tex *b = tget(backbuf);
@@ -707,6 +716,16 @@ static void present_impl(int interval) {
     if (++dbg[6] % 120 == 0) rt_log("[mtl] last 120 frames: draws %d, no encoder %d, no pipeline %d, passes %d, clears %d+%d, loads skipped %d; textures live %d (made %d, freed %d)",
                                      dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[7], tex_live, tex_made, tex_freed);
     if (dbg[6] % 120 == 0 && draw_time_fwd()) { rt_log("[mtl] draw encoding: %.2f ms per frame", (double)draw_ns_take() / 120e6); }
+    if (tm_on > 0 && dbg[6] % 120 == 0) {
+        double t = now_ms(), wall = tm_t0 ? t - tm_t0 : 0; tm_t0 = t;
+        pthread_mutex_lock(&gpu_mu); double g = tm_gpu_busy; tm_gpu_busy = 0; pthread_mutex_unlock(&gpu_mu);
+        if (wall > 0)
+            rt_log("[mtl] timing, per frame: %.2f ms (%.0f fps); GPU busy %.2f ms (%.0f%%); %.1f command buffers; "
+                   "waited %.2f ms for a free command buffer (%d waits); waited %.2f ms for a drawable",
+                   wall / 120, 120e3 / wall, g / 120, 100 * g / wall, tm_cmds / 120.0, tm_wait_ms / 120, tm_waits,
+                   tm_drawable_ms / 120);
+        tm_wait_ms = 0; tm_waits = 0; tm_cmds = 0; tm_drawable_ms = 0;
+    }
     if (dbg[6] % 120 == 0) memset(dbg, 0, sizeof dbg);
 }
 static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src) {
@@ -1009,14 +1028,15 @@ scaler_ready:
 }
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
 static uint64_t committed_seq, completed_seq;
-static pthread_mutex_t gpu_mu = PTHREAD_MUTEX_INITIALIZER; static double gpu_ms;   // GPU time of completed command buffers
+static double gpu_ms;   // GPU time of completed command buffers (under gpu_mu)
 double mtlr_gpu_ms(void) { pthread_mutex_lock(&gpu_mu); double g = gpu_ms; gpu_ms = 0; pthread_mutex_unlock(&gpu_mu); return g; }
 static void commit_cmd(void) {
     if (!cmd) return;
     end_encoder();
     uint64_t seq = ++committed_seq;
+    tm_cmds++;
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
-        double g = (b.GPUEndTime - b.GPUStartTime) * 1e3; if (g > 0) { pthread_mutex_lock(&gpu_mu); gpu_ms += g; pthread_mutex_unlock(&gpu_mu); }
+        double g = (b.GPUEndTime - b.GPUStartTime) * 1e3; if (g > 0) { pthread_mutex_lock(&gpu_mu); gpu_ms += g; tm_gpu_busy += g; pthread_mutex_unlock(&gpu_mu); }
         uint64_t c = __atomic_load_n(&completed_seq, __ATOMIC_ACQUIRE);
         while (c < seq && !__atomic_compare_exchange_n(&completed_seq, &c, seq, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     }];
