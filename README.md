@@ -308,6 +308,8 @@ Settings of the Metal renderer:
 | `RT_METAL_FRAMES=1..3` | Command buffers the CPU may queue ahead of the GPU (default 3; 2 with `RT_F_METAL_2_FRAMES`). A game that commits several a frame (occlusion query batches) gets less than that many frames |
 | `RT_METAL_TIMING=1` | Every 120 frames, per frame: command buffers, GPU busy time, and the time the CPU waited for a free command buffer and for a drawable |
 | `RT_METALFX=0` | No MetalFX upscaling (on with `RT_F_METALFX_PRESENT` when the game renders below the window's pixel size; Cmd+Shift+U toggles it) |
+| `RT_PANEL_MODE=0` / `1` | Fullscreen on a scaled display mode (a 4K panel at "looks like 2560x1440", drawn at 5120x2880) switches that display to its panel's own pixels until fullscreen ends, never at a lower refresh rate; macOS puts the mode back when the game quits (on with `RT_F_PANEL_MODE`) |
+| `RT_DISPLAY=<name>` | The display the game's window opens and goes fullscreen on, by its name in macOS's Displays settings (default: the one in use); the D3D9 mode list goes up to its size |
 | `RT_D3DM_NOVSYNC=1` | Present without waiting for the display |
 | `RT_RENDER_SCALE=0..1` | Render the scene below the window's pixel size and upscale it with MetalFX (temporal by default; `RT_TAA=0` for spatial) |
 | `RT_FORCE_AF=n` | Anisotropic filtering forced to n |

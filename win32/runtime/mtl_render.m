@@ -624,8 +624,14 @@ static CGSize fx_target(uint32_t w, uint32_t h) {
     // RT_F_METALFX_PRESENT turns it on by default; RT_METALFX=0/1 overrides either way
     if (mtlr_fx_on < 0) { const char *e = getenv("RT_METALFX"); mtlr_fx_on = e && *e ? *e != '0' : feat(RT_F_METALFX_PRESENT); }
     if (!mtlr_fx_on || !layer) return CGSizeMake(w, h);
-    CGFloat scale = NSScreen.mainScreen.backingScaleFactor; if (scale < 1) scale = 1;
+    extern float rt_cocoa_win_scale, rt_cocoa_panel_ratio;   // cocoa32.m: the game window's screen
+    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : NSScreen.mainScreen.backingScaleFactor; if (scale < 1) scale = 1;
     CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
+    // a scaled display mode drawn larger than its panel (a 3840x2160 panel at "looks like 2560x1440" is drawn at
+    // 5120x2880): a frame that already has the panel's pixels is presented as it is, since MetalFX would only enlarge it
+    // for macOS to shrink it back. Smaller frames are still upscaled to the window's pixels. Claude Opus - 2026-12-06
+    CGFloat r = rt_cocoa_panel_ratio;
+    if (r < 0.99f && MIN(pw * r / w, ph * r / h) < 1.05) return CGSizeMake(w, h);
     CGFloat k = MIN(pw / w, ph / h);
     if (k < 1.05) return CGSizeMake(w, h);   // (nearly) native already
     return CGSizeMake(floor(w * k), floor(h * k));
