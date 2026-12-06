@@ -13,6 +13,7 @@ typedef struct HObj {
     pthread_t pt;
     int fd;                      // file
     uint32_t fflags;             // file: CreateFile flags (FILE_FLAG_OVERLAPPED, DELETE_ON_CLOSE, ...)
+    uint64_t iocp, iocp_key;     // file: the completion port it is associated with, and its key (iocp.c)
     char *name;                  // file: host path (utf-8)
     void *data;                  // type-specific
     void (*close)(struct HObj *);
@@ -29,3 +30,4 @@ void h_signal_all(void);      // only for suspended-thread starts (ResumeThread)
 void h_wake(HObj *o);         // hmu held: wake the threads waiting on o after its state changed
 uint32_t h_wait(int n, const uint64_t *hs, int all, uint32_t ms);
 uint64_t thread_self_handle(void);
+void rt_iocp_complete(HObj *file, uint64_t ovl, uint32_t status, uint64_t bytes);   // iocp.c

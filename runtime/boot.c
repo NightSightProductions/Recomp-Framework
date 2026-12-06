@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
 #endif
     rt_reexec_fixed_layout(argv);
     int dev = argc >= 3 && argv[1][0] != '-' && argv[1][0] != '+';
-    if (!isatty(2)) {   // launched from Finder or by Steam (not a terminal): keep a log file
+    {   // keep a log file: stderr itself when launched from Finder or Steam, a copy next to the terminal otherwise
         char log[PATH_MAX];
         snprintf(log, sizeof log, "%s/Library/Logs/%s.log", getenv("HOME") ? getenv("HOME") : "/tmp", rt_game.log_name);
         // keep the previous sessions' logs: a game that restarts itself spans several processes.
@@ -150,7 +150,8 @@ int main(int argc, char **argv) {
         }
         char prev[PATH_MAX]; snprintf(prev, sizeof prev, "%.*s.prev.log", stem, log);
         rename(log, prev);
-        freopen(log, "w", stderr);
+        if (!isatty(2) || getenv("SteamAppId")) freopen(log, "w", stderr);
+        else { extern FILE *rt_log_copy; rt_log_copy = fopen(log, "w"); if (rt_log_copy) setvbuf(rt_log_copy, NULL, _IONBF, 0); }
     }
     setvbuf(stderr, NULL, _IONBF, 0);
     rt_init();

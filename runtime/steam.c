@@ -279,7 +279,15 @@ static void a_BIsDlcInstalled(CPU *c, int i, int s) { RET(S.online ? S.BIsDlcIns
     FLAT(bool, FileWrite, const char *, const void *, int32_t) FLAT(int32_t, FileRead, const char *, void *, int32_t) \
     FLAT(bool, FileDelete, const char *) FLAT(int32_t, GetFileSize, const char *) FLAT(int64_t, GetFileTimestamp, const char *) \
     FLAT(int32_t, GetFileCount) FLAT(const char *, GetFileNameAndSize, int, int32_t *) \
-    FLAT(bool, BeginFileWriteBatch) FLAT(bool, EndFileWriteBatch)
+    FLAT(bool, BeginFileWriteBatch) FLAT(bool, EndFileWriteBatch) \
+    FLAT(uint64_t, FileWriteAsync, const char *, const void *, uint32_t) FLAT(uint64_t, FileReadAsync, const char *, uint32_t, uint32_t) \
+    FLAT(bool, FileReadAsyncComplete, uint64_t, void *, uint32_t) FLAT(bool, FileForget, const char *) \
+    FLAT(uint64_t, FileShare, const char *) FLAT(bool, SetSyncPlatforms, const char *, int) \
+    FLAT(uint64_t, FileWriteStreamOpen, const char *) FLAT(bool, FileWriteStreamWriteChunk, uint64_t, const void *, int32_t) \
+    FLAT(bool, FileWriteStreamClose, uint64_t) FLAT(bool, FileWriteStreamCancel, uint64_t) \
+    FLAT(bool, FileExists, const char *) FLAT(bool, FilePersisted, const char *) FLAT(int, GetSyncPlatforms, const char *) \
+    FLAT(bool, GetQuota, uint64_t *, uint64_t *) FLAT(bool, IsCloudEnabledForAccount) FLAT(bool, IsCloudEnabledForApp) \
+    FLAT(void, SetCloudEnabledForApp, bool)
 FLATS
 #undef FLAT
 static void flat_load(void *h) {
@@ -479,7 +487,59 @@ static void ut_ImageSize(CPU *c, int i, int s) {
 }
 static void ut_ImageRGBA(CPU *c, int i, int s) { NEED(GetImageRGBA) RET(f_GetImageRGBA(S.utils, (int)A1, PTR(A2), (int)A3)); }
 
+// ---------------- ISteamRemoteStorage (rt_game.steam_remote_storage) ----------------
+// STEAMREMOTESTORAGE_INTERFACE_VERSION012..014 slots 0-23 (the file and cloud-switch methods; UGC and the rest keep
+// answering 0). Offline, NEED answers 0 for each: no cloud, no files.
+// A game can have a say over every call (rt_steam_storage_name in game.h, for a test mode that keeps a port away
+// from the player's saves): it gets the file name and what the call does with it, and answers with the name to use
+// or refuses the call. The rt_steam_storage_* functions below are for such a hook.
+__attribute__((weak)) const char *rt_steam_storage_name(int op, const char *name, char *buf, size_t n) { (void)op; (void)buf; (void)n; return name; }
+#define RS_NAME(op, ret) char nb_[512]; const char *name = rt_steam_storage_name(op, A1 ? STR(A1) : "", nb_, sizeof nb_); if (!name) { RET(ret); return; }
+#define RS_ASK(op, ret) { char nb_[8]; if (!rt_steam_storage_name(op, "", nb_, sizeof nb_)) { RET(ret); return; } }
+int rt_steam_storage_count(void) { return S.rs && f_GetFileCount ? f_GetFileCount(S.rs) : -1; }
+const char *rt_steam_storage_file(int i, int32_t *size) { return S.rs && f_GetFileNameAndSize ? f_GetFileNameAndSize(S.rs, i, size) : NULL; }
+int rt_steam_storage_exists(const char *name) { return S.rs && f_FileExists ? f_FileExists(S.rs, name) : 0; }
+int rt_steam_storage_delete(const char *name) { return S.rs && f_FileDelete ? f_FileDelete(S.rs, name) : 0; }
+
+static void rs_FileWrite(CPU *c, int i, int s) { RS_NAME(RT_RS_WRITE, 0) NEED(FileWrite) RET(f_FileWrite(S.rs, name, PTR(A2), (int32_t)A3)); }
+static void rs_FileRead(CPU *c, int i, int s) { RS_NAME(RT_RS_READ, 0) NEED(FileRead) RET((uint32_t)f_FileRead(S.rs, name, PTR(A2), (int32_t)A3)); }
+static void rs_FileWriteAsync(CPU *c, int i, int s) { RS_NAME(RT_RS_WRITE, 0) NEED(FileWriteAsync) RET(f_FileWriteAsync(S.rs, name, PTR(A2), (uint32_t)A3)); }
+static void rs_FileReadAsync(CPU *c, int i, int s) { RS_NAME(RT_RS_READ, 0) NEED(FileReadAsync) RET(f_FileReadAsync(S.rs, name, (uint32_t)A2, (uint32_t)A3)); }
+static void rs_FileReadAsyncComplete(CPU *c, int i, int s) { NEED(FileReadAsyncComplete) RET(f_FileReadAsyncComplete(S.rs, A1, PTR(A2), (uint32_t)A3)); }
+static void rs_FileForget(CPU *c, int i, int s) { RS_NAME(RT_RS_DELETE, 0) NEED(FileForget) RET(f_FileForget(S.rs, name)); }
+static void rs_FileDelete(CPU *c, int i, int s) { RS_NAME(RT_RS_DELETE, 0) NEED(FileDelete) RET(f_FileDelete(S.rs, name)); }
+static void rs_FileShare(CPU *c, int i, int s) { RS_NAME(RT_RS_SHARE, 0) NEED(FileShare) RET(f_FileShare(S.rs, name)); }
+static void rs_SetSyncPlatforms(CPU *c, int i, int s) { RS_NAME(RT_RS_SETTING, 0) NEED(SetSyncPlatforms) RET(f_SetSyncPlatforms(S.rs, name, (int)A2)); }
+static void rs_StreamOpen(CPU *c, int i, int s) { RS_NAME(RT_RS_STREAM, ~0ull) NEED(FileWriteStreamOpen) RET(f_FileWriteStreamOpen(S.rs, name)); }
+static void rs_StreamChunk(CPU *c, int i, int s) { RS_ASK(RT_RS_STREAM, 0) NEED(FileWriteStreamWriteChunk) RET(f_FileWriteStreamWriteChunk(S.rs, A1, PTR(A2), (int32_t)A3)); }
+static void rs_StreamClose(CPU *c, int i, int s) { RS_ASK(RT_RS_STREAM, 0) NEED(FileWriteStreamClose) RET(f_FileWriteStreamClose(S.rs, A1)); }
+static void rs_StreamCancel(CPU *c, int i, int s) { RS_ASK(RT_RS_STREAM, 0) NEED(FileWriteStreamCancel) RET(f_FileWriteStreamCancel(S.rs, A1)); }
+static void rs_FileExists(CPU *c, int i, int s) { RS_NAME(RT_RS_READ, 0) NEED(FileExists) RET(f_FileExists(S.rs, name)); }
+static void rs_FilePersisted(CPU *c, int i, int s) { NEED(FilePersisted) RET(f_FilePersisted(S.rs, STR(A1))); }
+static void rs_GetFileSize(CPU *c, int i, int s) { RS_NAME(RT_RS_READ, 0) NEED(GetFileSize) RET((uint32_t)f_GetFileSize(S.rs, name)); }
+static void rs_GetFileTimestamp(CPU *c, int i, int s) { RS_NAME(RT_RS_READ, 0) NEED(GetFileTimestamp) RET((uint64_t)f_GetFileTimestamp(S.rs, name)); }
+static void rs_GetSyncPlatforms(CPU *c, int i, int s) { NEED(GetSyncPlatforms) RET((uint32_t)f_GetSyncPlatforms(S.rs, STR(A1))); }
+static void rs_GetFileCount(CPU *c, int i, int s) { RS_ASK(RT_RS_LIST, 0) NEED(GetFileCount) RET((uint32_t)f_GetFileCount(S.rs)); }
+static void rs_GetFileNameAndSize(CPU *c, int i, int s) {
+    NEED(GetFileNameAndSize)
+    // the name lives in the Steam client's memory, which the guest can read (identity-mapped host pointers)
+    RET((uint64_t)(uintptr_t)f_GetFileNameAndSize(S.rs, (int)A1, PTR(A2)));
+}
+static void rs_GetQuota(CPU *c, int i, int s) { NEED(GetQuota) RET(f_GetQuota(S.rs, PTR(A1), PTR(A2))); }
+static void rs_CloudForAccount(CPU *c, int i, int s) { NEED(IsCloudEnabledForAccount) RET(f_IsCloudEnabledForAccount(S.rs)); }
+static void rs_CloudForApp(CPU *c, int i, int s) { NEED(IsCloudEnabledForApp) RET(f_IsCloudEnabledForApp(S.rs)); }
+static void rs_SetCloudForApp(CPU *c, int i, int s) { { char nb_[8]; if (!rt_steam_storage_name(RT_RS_SETTING, "", nb_, sizeof nb_)) return; } NEED(SetCloudEnabledForApp) f_SetCloudEnabledForApp(S.rs, (bool)(A1 & 0xff)); }
+static void remote_storage_slots(void) {
+    if (!rt_game.steam_remote_storage) return;
+    static const slotfn rs[] = { rs_FileWrite, rs_FileRead, rs_FileWriteAsync, rs_FileReadAsync, rs_FileReadAsyncComplete,
+        rs_FileForget, rs_FileDelete, rs_FileShare, rs_SetSyncPlatforms, rs_StreamOpen, rs_StreamChunk, rs_StreamClose,
+        rs_StreamCancel, rs_FileExists, rs_FilePersisted, rs_GetFileSize, rs_GetFileTimestamp, rs_GetSyncPlatforms,
+        rs_GetFileCount, rs_GetFileNameAndSize, rs_GetQuota, rs_CloudForAccount, rs_CloudForApp, rs_SetCloudForApp };
+    for (size_t k = 0; k < sizeof rs / sizeof *rs; k++) impl[IF_REMOTESTORAGE][k] = rs[k];
+}
+
 __attribute__((constructor)) static void steam_slots(void) {
+    remote_storage_slots();
     impl[IF_USER][1] = u_BLoggedOn;            impl[IF_USER][2] = u_GetSteamID;
     impl[IF_USER][13] = u_GetAuthSessionTicket; impl[IF_USER][16] = u_CancelAuthTicket;
     impl[IF_USER][20] = u_RequestEncryptedAppTicket; impl[IF_USER][21] = u_GetEncryptedAppTicket;
@@ -703,6 +763,8 @@ static const struct { int id; const char *fields; } layouts[] = {
     { 1102, "8,4" },           // UserStatsStored_t
     { 1103, "8,1,1*128,4,4" }, // UserAchievementStored_t
     { 1203, "8,1" },           // P2PSessionConnectFail_t
+    { 1307, "4,8,1*260" },     // RemoteStorageFileShareResult_t
+    { 1332, "8,4,4,4" },       // RemoteStorageFileReadAsyncComplete_t
 };
 // walks the fields for one packing: fills the offsets, returns the struct size; *nf = number of fields
 static int layout_offsets(const char *f, int win, int *off, int *sz, int *cnt, int *nf) {

@@ -57,8 +57,10 @@ void di_key(uint32_t scan, int ext, int down) {
     if (!!(keys[dik] & 0x80) != !!down) { keys[dik] = down ? 0x80 : 0; push(DEV_KEYBOARD, dik, down ? 0x80 : 0); }
     pthread_mutex_unlock(&dmu);
 }
+void rt_raw_mouse_move(int dx, int dy); void rt_raw_mouse_wheel(int dz); void rt_raw_mouse_button(int b, int down);   // rawinput.c
 void di_mouse_move(int dx, int dy) {
     if (!dx && !dy) return;
+    rt_raw_mouse_move(dx, dy);
     pthread_mutex_lock(&dmu);
     mx += dx; my += dy;
     if (dx) push(DEV_MOUSE, 0, (uint32_t)dx);   // DIMOFS_X
@@ -66,12 +68,14 @@ void di_mouse_move(int dx, int dy) {
     pthread_mutex_unlock(&dmu);
 }
 void di_mouse_wheel(int dz) {
+    rt_raw_mouse_wheel(dz);
     pthread_mutex_lock(&dmu);
     mz += dz; push(DEV_MOUSE, 8, (uint32_t)dz);  // DIMOFS_Z
     pthread_mutex_unlock(&dmu);
 }
 void di_mouse_button(int b, int down) {
     if (b < 0 || b > 7) return;
+    rt_raw_mouse_button(b, down);
     pthread_mutex_lock(&dmu);
     mbuttons[b] = down ? 0x80 : 0; push(DEV_MOUSE, 12 + (uint32_t)b, down ? 0x80 : 0);   // DIMOFS_BUTTON0..7
     pthread_mutex_unlock(&dmu);

@@ -366,3 +366,78 @@ void I_winmm_dll_waveOutClose(CPU *c) {
     free(w);   // the guest CPU (CALLBACK_FUNCTION) is kept: the queue's thread may still be inside a callback
     RET(0);
 }
+
+// ---------------- wide names, command line, jobs, affinity ----------------
+// the W forms of the names above (sizes in characters)
+static int put_name_w(uint64_t buf, uint64_t psize, const char *s, int count_nul) {
+    uint32_t need = (uint32_t)strlen(s) + 1, have = rd32(psize);
+    if (have < need) { wr32(psize, need); set_last_error(count_nul ? 122 : 111); return 0; }
+    for (uint32_t i = 0; i < need; i++) wr16(buf + 2 * i, (uint16_t)(uint8_t)s[i]);
+    wr32(psize, count_nul ? need : need - 1);
+    return 1;
+}
+void I_advapi32_dll_GetUserNameW(CPU *c) { RET(put_name_w(A0, A1, "Player", 1)); }
+void I_kernel32_dll_GetComputerNameW(CPU *c) { RET(put_name_w(A0, A1, rt_game.computer_name ? rt_game.computer_name : "MAC", 0)); }
+
+// CommandLineToArgvW(cmdline, *argc) -> LPWSTR[] in one LocalAlloc block (the caller frees it with LocalFree).
+// Windows' rules: argv[0] runs to the next quote pair or whitespace with no escapes; in later arguments, 2n
+// backslashes before a quote are n backslashes and the quote toggles quoting, 2n+1 are n and a literal quote; "" inside
+// quotes is a literal quote; other backslashes are literal.
+void *rt_heap_alloc(size_t n, int zero);
+void I_shell32_dll_CommandLineToArgvW(CPU *c) {
+    const uint16_t *s = PTR(A0);
+    if (!A1) { set_last_error(87); RET(0); return; }
+    size_t len = s ? w16len(s) : 0;
+    // worst case: every character its own argument (pointer + 1 char + NUL each)
+    size_t nmax = len + 2;
+    uint8_t *blk = rt_heap_alloc(nmax * 8 + (len + nmax) * 2 + 2, 1);
+    uint64_t *argv = (uint64_t *)blk; uint16_t *out = (uint16_t *)(blk + nmax * 8);
+    int argc = 0; size_t i = 0;
+    // argv[0]
+    argv[argc++] = G(out);
+    if (s && s[0] == '"') { for (i = 1; i < len && s[i] != '"'; i++) *out++ = s[i]; if (i < len) i++; }
+    else if (s) { for (; i < len && s[i] != ' ' && s[i] != '\t'; i++) *out++ = s[i]; }
+    *out++ = 0;
+    for (;;) {
+        while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+        if (i >= len) break;
+        argv[argc++] = G(out);
+        int quoted = 0;
+        while (i < len) {
+            if (!quoted && (s[i] == ' ' || s[i] == '\t')) break;
+            if (s[i] == '\\') {
+                size_t k = 0; while (i + k < len && s[i + k] == '\\') k++;
+                if (i + k < len && s[i + k] == '"') {
+                    for (size_t j = 0; j < k / 2; j++) *out++ = '\\';
+                    if (k & 1) { *out++ = '"'; i += k + 1; }
+                    else i += k;   // the quote is handled next
+                } else { for (size_t j = 0; j < k; j++) *out++ = '\\'; i += k; }
+                continue;
+            }
+            if (s[i] == '"') {
+                if (quoted && i + 1 < len && s[i + 1] == '"') { *out++ = '"'; i += 2; continue; }
+                quoted = !quoted; i++; continue;
+            }
+            *out++ = s[i++];
+        }
+        *out++ = 0;
+    }
+    wr32(A1, (uint32_t)argc);
+    RET(G(blk));
+}
+
+// Job objects (id Tech 7 puts itself in one so its child processes die with it): accepted, no effect
+void I_kernel32_dll_CreateJobObjectA(CPU *c) {
+    static uint64_t h;
+    if (!h) { HObj *o = h_alloc(HT_OTHER); h = h_new(o); }
+    RET(h);
+}
+void I_kernel32_dll_CreateJobObjectW(CPU *c) { I_kernel32_dll_CreateJobObjectA(c); }
+void I_kernel32_dll_SetInformationJobObject(CPU *c) { RET(1); }
+void I_kernel32_dll_AssignProcessToJobObject(CPU *c) { RET(1); }
+// SetThreadGroupAffinity(thread, GROUP_AFFINITY *new, *old): macOS has no thread pinning; report group 0, all CPUs
+void I_kernel32_dll_SetThreadGroupAffinity(CPU *c) {
+    uint64_t old = A2;   // GROUP_AFFINITY: Mask +0, Group +8, Reserved[3] +10
+    if (old) { wr64(old, rt_cpu_mask()); wr16(old + 8, 0); wr16(old + 10, 0); wr16(old + 12, 0); wr16(old + 14, 0); }
+    RET(1);
+}

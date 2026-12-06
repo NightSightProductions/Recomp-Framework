@@ -199,6 +199,56 @@ void I_vulkan_1_dll_vkCreateInstance(CPU *c) {
     RET((uint32_t)r);
 }
 
+// ---------------- faked features ----------------
+// Features a game requires before it creates a device but only uses for debug views or cosmetics, which the driver
+// lacks: reported as supported, then dropped again at vkCreateDevice (below), so the driver never sees them.
+//   fillModeNonSolid  wireframe debug views (polygon mode LINE / POINT draw filled)
+//   wideLines         line widths other than 1 (lines draw 1 pixel wide)
+// RT_VK_NO_FAKE=1 reports the driver's features as they are.
+static void fake_features(VkPhysicalDeviceFeatures *f) {
+    static int off = -1; if (off < 0) off = getenv("RT_VK_NO_FAKE") != NULL;
+    if (!f || off) return;
+    static int said;
+    if (!said++ && (!f->fillModeNonSolid || !f->wideLines))
+        rt_log("[vulkan] faked features:%s%s\n", f->fillModeNonSolid ? "" : " fillModeNonSolid", f->wideLines ? "" : " wideLines");
+    f->fillModeNonSolid = VK_TRUE; f->wideLines = VK_TRUE;
+}
+static PFN_vkGetPhysicalDeviceFeatures p_vkGetPhysicalDeviceFeatures;
+void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures(CPU *c) {
+    VK_LOAD(vkGetPhysicalDeviceFeatures, );
+    p_vkGetPhysicalDeviceFeatures((VkPhysicalDevice)PTR(A0), PTR(A1));
+    fake_features(PTR(A1));
+}
+static PFN_vkGetPhysicalDeviceFeatures2 p_vkGetPhysicalDeviceFeatures2;
+void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(CPU *c) {
+    VK_LOAD(vkGetPhysicalDeviceFeatures2, );
+    VkPhysicalDeviceFeatures2 *f = PTR(A1);
+    p_vkGetPhysicalDeviceFeatures2((VkPhysicalDevice)PTR(A0), f);
+    if (f) fake_features(&f->features);
+}
+void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2KHR(CPU *c) { I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(c); }
+
+// Subgroup stages: KosmicKrisp offers subgroup operations in fragment and compute shaders only; id Tech 7 refuses a
+// device without vertex as well ("Could not find support for required subgroup stages"), although its vertex
+// shaders use none. The vertex stage is reported too (RT_VK_NO_FAKE=1: as the driver has it).
+static PFN_vkGetPhysicalDeviceProperties2 p_vkGetPhysicalDeviceProperties2;
+void I_vulkan_1_dll_vkGetPhysicalDeviceProperties2(CPU *c) {
+    VK_LOAD(vkGetPhysicalDeviceProperties2, );
+    VkPhysicalDeviceProperties2 *p = PTR(A1);
+    p_vkGetPhysicalDeviceProperties2((VkPhysicalDevice)PTR(A0), p);
+    static int off = -1; if (off < 0) off = getenv("RT_VK_NO_FAKE") != NULL;
+    if (!p || off) return;
+    const VkShaderStageFlags want = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    for (VkBaseOutStructure *s = p->pNext; s; s = s->pNext) {
+        VkShaderStageFlags *st = s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES ? &((VkPhysicalDeviceSubgroupProperties *)s)->supportedStages
+                               : s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES ? &((VkPhysicalDeviceVulkan11Properties *)s)->subgroupSupportedStages : NULL;
+        if (!st || (*st & want) == want) continue;
+        static int said; if (!said++) rt_log("[vulkan] faked subgroup stages: 0x%x -> 0x%x\n", *st, *st | want);
+        *st |= want;
+    }
+}
+void I_vulkan_1_dll_vkGetPhysicalDeviceProperties2KHR(CPU *c) { I_vulkan_1_dll_vkGetPhysicalDeviceProperties2(c); }
+
 // ---------------- device ----------------
 static VkPhysicalDevice g_pd;
 static VkDevice g_dev;
@@ -242,8 +292,21 @@ void I_vulkan_1_dll_vkCreateDevice(CPU *c) {
         }
     }
 
+    // the same for features enabled through a VkPhysicalDeviceFeatures2 in the chain (restored after the call)
+    VkPhysicalDeviceFeatures *chained = NULL, chained_was;
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci.pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) { chained = &((VkPhysicalDeviceFeatures2 *)s)->features; break; }
+    if (chained) {
+        VkPhysicalDeviceFeatures have; p_vkGetPhysicalDeviceFeatures(pd, &have);
+        chained_was = *chained;
+        VkBool32 *w = (VkBool32 *)chained, *h = (VkBool32 *)&have;
+        for (size_t i = 0; i < sizeof have / sizeof(VkBool32); i++)
+            if (w[i] && !h[i]) { rt_log("[vulkan] device feature %s unsupported, dropped\n", i < sizeof vk_feature_names / sizeof *vk_feature_names ? vk_feature_names[i] : "?"); w[i] = VK_FALSE; }
+    }
+
     VkPhysicalDeviceProperties pp; p_vkGetPhysicalDeviceProperties(pd, &pp);
     VkResult r = p_vkCreateDevice(pd, &ci, NULL, PTR(A3));
+    if (chained) *chained = chained_was;
     if (r == VK_SUCCESS) { g_pd = pd; g_dev = *(VkDevice *)PTR(A3); }
     rt_log("[vulkan] vkCreateDevice(%s, vendor 0x%x, api %u.%u.%u) -> %d\n", pp.deviceName, pp.vendorID,
            VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion), VK_API_VERSION_PATCH(pp.apiVersion), r);

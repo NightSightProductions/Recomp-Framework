@@ -287,8 +287,10 @@ static int64_t io_all(int fd, uint8_t *buf, size_t n, int64_t off, int wr) {
     return (int64_t)done;
 }
 // OVERLAPPED: Internal(status) +0, InternalHigh(bytes) +8, Offset +16, OffsetHigh +20, hEvent +24
-static void ovl_done(uint64_t ovl, uint32_t status, uint64_t n) {
+// file: the handle's object (NULL if unknown); a file associated with a completion port gets a packet (iocp.c)
+static void ovl_done(HObj *file, uint64_t ovl, uint32_t status, uint64_t n) {
     wr64(ovl, status); wr64(ovl + 8, n);
+    rt_iocp_complete(file, ovl, status, n);
     uint64_t ev = rd64(ovl + 24) & ~3ull;   // low bit: "don't post to a completion port"
     if (ev) {
         h_lock();
@@ -311,13 +313,13 @@ static void rw_file(CPU *c, int wr) {
     int64_t r = io_all(fd, PTR(buf), n, off, wr);
     if (r < 0) {
         uint32_t e = errno_err(errno, NULL);
-        if (ovl) ovl_done(ovl, 0xC0000001u, 0);
+        if (ovl) ovl_done(o, ovl, 0xC0000001u, 0);
         set_last_error(e); RET(0); return;
     }
     if (pdone) wr32(pdone, (uint32_t)r);
     if (ovl) {
-        if (!wr && r == 0 && n) { ovl_done(ovl, 0xC0000011u, 0); set_last_error(ERR_HANDLE_EOF); RET(0); return; }   // STATUS_END_OF_FILE
-        ovl_done(ovl, 0, (uint64_t)r);
+        if (!wr && r == 0 && n) { ovl_done(o, ovl, 0xC0000011u, 0); set_last_error(ERR_HANDLE_EOF); RET(0); return; }   // STATUS_END_OF_FILE
+        ovl_done(o, ovl, 0, (uint64_t)r);
     }
     RET(1);
 }
@@ -349,13 +351,13 @@ void I_kernel32_dll_ReadFileScatter(CPU *c) {
         ssize_t r = preadv(fd, iov, k, off + (int64_t)total);
         if (r < 0) {
             if (errno == EINTR) continue;
-            ovl_done(ovl, 0xC0000001u, total); set_last_error(errno_err(errno, NULL)); RET(0); return;
+            ovl_done(o, ovl, 0xC0000001u, total); set_last_error(errno_err(errno, NULL)); RET(0); return;
         }
         total += (size_t)r;
         if ((size_t)r < want) break;   // end of file
     }
-    if (!total && n) ovl_done(ovl, 0xC0000011u, 0);   // STATUS_END_OF_FILE, reported by GetOverlappedResult
-    else ovl_done(ovl, 0, total);
+    if (!total && n) ovl_done(o, ovl, 0xC0000011u, 0);   // STATUS_END_OF_FILE, reported by GetOverlappedResult
+    else ovl_done(o, ovl, 0, total);
     set_last_error(997);   // ERROR_IO_PENDING
     RET(0);
 }
@@ -481,8 +483,8 @@ void I_kernel32_dll_SetFileInformationByHandle(CPU *c) {
 // No other process shares these files: byte-range locks always succeed.
 void I_kernel32_dll_LockFile(CPU *c) { RET(1); }
 void I_kernel32_dll_UnlockFile(CPU *c) { RET(1); }
-void I_kernel32_dll_LockFileEx(CPU *c) { if (AN(5)) ovl_done(AN(5), 0, 0); RET(1); }
-void I_kernel32_dll_UnlockFileEx(CPU *c) { if (AN(4)) ovl_done(AN(4), 0, 0); RET(1); }
+void I_kernel32_dll_LockFileEx(CPU *c) { HObj *o = NULL; fd_of(A0, &o); if (AN(5)) ovl_done(o, AN(5), 0, 0); RET(1); }
+void I_kernel32_dll_UnlockFileEx(CPU *c) { HObj *o = NULL; fd_of(A0, &o); if (AN(4)) ovl_done(o, AN(4), 0, 0); RET(1); }
 
 // ---------------- attributes / file operations by name ----------------
 static void get_attrs(CPU *c, int wide) {

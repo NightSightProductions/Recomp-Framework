@@ -75,8 +75,9 @@ static NSWindowStyleMask style_mask(int titled, int resizable, int minimizable) 
 - (void)applicationDidBecomeActive:(NSNotification *)n {
     for (NSWindow *w in NSApp.windows) if (w.visible && [w respondsToSelector:@selector(view)]) update_presentation((RTWindow *)w);
     win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
+    rt_cursor_app_active(1); rt_hid_mouse_app_active(1);
 }
-- (void)applicationDidResignActive:(NSNotification *)n { win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0); }
+- (void)applicationDidResignActive:(NSNotification *)n { rt_cursor_app_active(0); rt_hid_mouse_app_active(0); win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0); }
 @end
 
 static void app_init(void) {   // main thread
@@ -101,6 +102,7 @@ static void app_init(void) {   // main thread
 @property double pxPerPt;   // guest pixels per point for this view (0 = the global mapping)
 @property uint64_t hwnd;
 @end
+void rt_input_event(uint64_t age_ns, uint64_t gap_ns, int mag);   // rawinput.c
 @implementation RTView
 - (BOOL)wantsUpdateLayer { return YES; }
 - (CALayer *)makeBackingLayer { CAMetalLayer *l = [CAMetalLayer layer]; l.contentsScale = px_per_pt(); return l; }   // drawable = guest pixels
@@ -126,7 +128,7 @@ static uint64_t mk_flags(NSEvent *e) {
 }
 - (void)button:(NSEvent *)e msg:(uint32_t)msg vk:(int)vk down:(int)down xbutton:(int)xb {
     win_set_key(vk, down);
-    win_from_cocoa(self.hwnd, msg, mk_flags(e) | (uint64_t)xb << 16, [self clientPos:e]);
+    if (!rt_raw_mouse_nolegacy()) win_from_cocoa(self.hwnd, msg, mk_flags(e) | (uint64_t)xb << 16, [self clientPos:e]);
 }
 - (void)mouseDown:(NSEvent *)e { [self button:e msg:WM_LBUTTONDOWN vk:VK_LBUTTON down:1 xbutton:0]; }
 - (void)mouseUp:(NSEvent *)e { [self button:e msg:WM_LBUTTONUP vk:VK_LBUTTON down:0 xbutton:0]; }
@@ -141,7 +143,18 @@ static uint64_t mk_flags(NSEvent *e) {
     else if (e.buttonNumber <= 4) [self button:e msg:WM_XBUTTONUP vk:(int)(VK_XBUTTON1 + e.buttonNumber - 3) down:0 xbutton:(int)(e.buttonNumber - 2)];
 }
 - (void)moved:(NSEvent *)e {
-    int dx = (int)lround(e.deltaX * g_scale), dy = (int)lround(e.deltaY * g_scale);
+    // whole pixels for the game, the fractions carried to the next move (slow motion would round to nothing)
+    // <PREFIX>_MOUSE_SCALE (e.g. 1.5): a multiplier on the motion the game gets (raw input, DirectInput, virtual cursor)
+    static double fx, fy, scale = -1;
+    if (scale < 0) { const char *v = rt_game_env("MOUSE_SCALE"); scale = v && atof(v) > 0 ? atof(v) : 1; }
+    {   // input statistics (rawinput.c): the event's age on arrival, the silence before it, its size
+        static double last_ts; double ts = e.timestamp, nows = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        double age = nows - ts, gap = last_ts ? ts - last_ts : 0; last_ts = ts;
+        rt_input_event(age > 0 ? (uint64_t)(age * 1e9) : 0, gap > 0 ? (uint64_t)(gap * 1e9) : 0, (int)(fabs(e.deltaX) + fabs(e.deltaY)));
+    }
+    fx += e.deltaX * g_scale * scale; fy += e.deltaY * g_scale * scale;
+    int dx = (int)fx, dy = (int)fy;
+    fx -= dx; fy -= dy;
     atomic_fetch_add(&g_dx, dx); atomic_fetch_add(&g_dy, dy);
     di_mouse_move(dx, dy);
     if (g_cur) [g_cur set];   // AppKit may have put the arrow back (window edges, other apps)
@@ -149,7 +162,14 @@ static uint64_t mk_flags(NSEvent *e) {
     // its cursor in response. Sent at most every 50 ms so moves still coalesce in the queue.
     static uint64_t last_sc; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (rt_game.win32_cursors && now - last_sc > 50000000ull) { last_sc = now; win_from_cocoa(self.hwnd, 0x20, self.hwnd, 1 | (uint64_t)WM_MOUSEMOVE << 16); }
-    win_from_cocoa(self.hwnd, WM_MOUSEMOVE, mk_flags(e), [self clientPos:e]);
+    // ClipCursor: the cursor goes back inside the rectangle (screen coordinates), as Windows keeps it there
+    int32_t r[4];
+    if (!rt_cursor_moved(dx, dy) && rt_clip_cursor(r) && r[2] > r[0] && r[3] > r[1]) {
+        int x, y; cocoa_cursor_pos(&x, &y);
+        int cx = x < r[0] ? r[0] : x >= r[2] ? r[2] - 1 : x, cy = y < r[1] ? r[1] : y >= r[3] ? r[3] - 1 : y;
+        if (cx != x || cy != y) cocoa_set_cursor_pos(cx, cy);
+    }
+    if (!rt_raw_mouse_nolegacy()) win_from_cocoa(self.hwnd, WM_MOUSEMOVE, mk_flags(e), [self clientPos:e]);
 }
 - (void)mouseMoved:(NSEvent *)e { [self moved:e]; }
 - (void)mouseDragged:(NSEvent *)e { [self moved:e]; }
@@ -160,7 +180,7 @@ static uint64_t mk_flags(NSEvent *e) {
     if (fabs(d) < 1) return;
     di_mouse_wheel((int)lround(d));
     int x, y; cocoa_cursor_pos(&x, &y);
-    win_from_cocoa(self.hwnd, WM_MOUSEWHEEL, mk_flags(e) | (uint64_t)(uint16_t)(int16_t)lround(d) << 16, (uint64_t)(uint16_t)x | (uint64_t)(uint16_t)y << 16);
+    if (!rt_raw_mouse_nolegacy()) win_from_cocoa(self.hwnd, WM_MOUSEWHEEL, mk_flags(e) | (uint64_t)(uint16_t)(int16_t)lround(d) << 16, (uint64_t)(uint16_t)x | (uint64_t)(uint16_t)y << 16);
 }
 - (void)key:(NSEvent *)e down:(int)down {
     // with Option held, Windows reports the unmodified character (WM_SYSCHAR)
@@ -346,8 +366,10 @@ void cocoa_frame_insets(int titled, int resizable, int *l, int *t, int *r, int *
 }
 
 // ---------------- events ----------------
+void rt_input_pump_mark(void);   // rawinput.c
 void cocoa_pump(int wait_ms) {
     if (![NSThread isMainThread]) return;
+    rt_input_pump_mark();
     if (!g_active) {   // no app yet: still run the main queue (window creation from another thread waits on it)
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait_ms > 0 ? wait_ms / 1000.0 : 0, true);
         return;
@@ -376,6 +398,7 @@ void cocoa_set_cursor_pos(int x, int y) {
     CGWarpMouseCursorPosition(CGPointMake(ox + x * k, oy + y * k));
     CGAssociateMouseAndMouseCursorPosition(true);   // no input freeze after the warp
 }
+void cocoa_mouse_associate(int on) { CGAssociateMouseAndMouseCursorPosition(on ? true : false); }
 void cocoa_cursor_visible(int v) { on_main(^{ if (v) [NSCursor unhide]; else [NSCursor hide]; }); }
 // Custom cursors (CreateIconIndirect): an NSCursor from a 32-bit BGRA image (straight alpha, top row first),
 // sized so one cursor pixel covers one guest pixel. SetCursor shows it; SetCursor(NULL) shows no image.

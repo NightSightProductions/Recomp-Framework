@@ -1,4 +1,5 @@
 // Runtime core: guest image, dispatch, host-function thunks, CPU helpers, guest calls.
+#include <sys/sysctl.h>
 #include "rt.h"
 #include <limits.h>
 #include "game.h"
@@ -21,11 +22,13 @@ int rt_strict;   // RT_STRICT=1: abort on unimplemented imports
 
 // ---------------- logging ----------------
 // RT_LOGTIME=1: prefix lines with seconds since start (for timing startup phases)
+FILE *rt_log_copy;   // launched from a terminal: the log file as well (boot.c)
 void rt_log(const char *fmt, ...) {
     static int timed = -1; static uint64_t t0;
     if (timed < 0) { timed = getenv("RT_LOGTIME") != NULL; t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     if (timed) fprintf(stderr, "%8.3f ", (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9);
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    if (rt_log_copy) { va_start(ap, fmt); vfprintf(rt_log_copy, fmt, ap); va_end(ap); }
 }
 
 // ---------------- host functions callable from guest code ----------------
@@ -142,7 +145,8 @@ void rt_backtrace(CPU *c) {
     int n = 0;
     for (uint64_t p = c->rsp; p < c->stack_hi && p < c->rsp + 0x2000 && n < 16; p += 8) {
         uint64_t v = rd64(p);
-        if (v >= gimage_base + 0x1000 && v < gimage_base + 0x1fc3000) { rt_log(" %llx", (unsigned long long)v); n++; }
+        // inside the exe's .text (its range from the fast lookup table; DOOM 2016's size was hard-coded here before)
+        if (v >= rt_fast_lo && v < rt_fast_lo + 16 * rt_fast_n) { rt_log(" %llx", (unsigned long long)v); n++; }
     }
     rt_log("\n");
 }
@@ -156,15 +160,22 @@ void cpu_cpuid(CPU *c) {
     case 1:
         a = 0x000306A9;   // family 6 (Ivy Bridge-like)
         b = ((rt_ncpu() & 0xFF) << 16) | (8u << 8);  // logical CPU count, clflush 64
-        // ecx: SSE3, PCLMUL off, SSSE3, CX16, SSE4.1, POPCNT; no SSE4.2 (pcmpistri/pcmpestri are not translated), no AVX/OSXSAVE/FMA
-        cc = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 23);
+        // ecx: SSE3, PCLMUL off, SSSE3, CX16, SSE4.1, SSE4.2 (string compares and crc32 are translated), POPCNT;
+        // no AVX/OSXSAVE/FMA. id Tech 7 refuses to start without SSE4.2.
+        cc = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
         // edx: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2, HTT
         d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26) | (1u << 28);
         break;
     case 7: a = b = cc = d = 0; break;   // no AVX2/BMI
     case 0x80000000: a = 0x80000004; break;
     case 0x80000001: cc = 1u << 0; d = (1u << 29) | (1u << 20); break;   // LAHF, LM, NX
-    case 0x80000002: a = 0x6c707041; b = 0x694d2065; cc = 0x00000000; d = 0; break;   // "Apple Mi"
+    case 0x80000002: case 0x80000003: case 0x80000004: {   // the brand string: the host's ("Apple M5"), 48 bytes
+        static char brand[48];
+        if (!brand[0]) { size_t n = sizeof brand - 1; if (sysctlbyname("machdep.cpu.brand_string", brand, &n, NULL, 0) || !brand[0]) strcpy(brand, "Apple Silicon"); }
+        uint32_t w[4]; memcpy(w, brand + 16 * (leaf - 0x80000002), 16);
+        a = w[0]; b = w[1]; cc = w[2]; d = w[3];
+        break;
+    }
     default: break;
     }
     c->rax = a; c->rbx = b; c->rcx = cc; c->rdx = d;

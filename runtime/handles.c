@@ -389,12 +389,11 @@ static void *thread_main(void *p) {
 }
 static __thread uint64_t self_handle;
 uint64_t thread_self_handle(void) {
-    if (!self_handle) { HObj *o = h_alloc(HT_THREAD); o->tid = rt_thread_id(); self_handle = h_new(o); }
+    if (!self_handle) { HObj *o = h_alloc(HT_THREAD); o->tid = rt_thread_id(); o->pt = pthread_self(); self_handle = h_new(o); }
     return self_handle;
 }
-// CreateThread(sec, stack, start, param, flags, *tid)
-void I_kernel32_dll_CreateThread(CPU *c) {
-    uint64_t stack = A1 ? A1 : (1u << 20), start = A2, param = A3; uint32_t flags = (uint32_t)AN(4); uint64_t ptid = AN(5);
+// A guest thread running start(param): its handle (0 on failure), and its id in *tid. Also std::thread (_Thrd_start).
+uint64_t rt_create_thread(uint64_t stack, uint64_t start, uint64_t param, uint32_t flags, uint32_t *tid) {
     if (stack < (1u << 20)) stack = 1u << 20;
     ThreadStart *ts = calloc(1, sizeof *ts);
     ts->cpu = cpu_new(stack);
@@ -405,12 +404,19 @@ void I_kernel32_dll_CreateThread(CPU *c) {
     ts->obj->refs = 0;
     uint64_t h = h_new(ts->obj);
     ts->obj->refs = 2;   // the caller's handle + the running thread
-    if (ptid) wr32(ptid, ts->obj->tid);
+    if (tid) *tid = ts->obj->tid;
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);   // host stack for nested C frames
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_t t;
-    if (pthread_create(&t, &at, thread_main, ts)) { RET(0); return; }
+    if (pthread_create(&t, &at, thread_main, ts)) return 0;
     ts->obj->pt = t;
+    return h;
+}
+// CreateThread(sec, stack, start, param, flags, *tid)
+void I_kernel32_dll_CreateThread(CPU *c) {
+    uint32_t tid = 0; uint64_t ptid = AN(5);
+    uint64_t h = rt_create_thread(A1 ? A1 : (1u << 20), A2, A3, (uint32_t)AN(4), &tid);
+    if (h && ptid) wr32(ptid, tid);
     RET(h);
 }
 void I_kernel32_dll_OpenThread(CPU *c) {

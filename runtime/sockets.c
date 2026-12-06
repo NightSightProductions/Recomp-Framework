@@ -114,7 +114,8 @@ static void ws_forget(int fd);
 static void ws_connecting(int fd);
 static void ws_write_blocked(int fd);
 static void ws_rearm(int fd, uint32_t bits);
-void I_wsock32_dll__3(CPU *c) { NT("[net] closesocket(%d)\n", sfd(A0)); ws_forget(sfd(A0)); RET(close(sfd(A0)) ? fail() : 0); }   // closesocket
+void rt_ovl_cancel(int fd);
+void I_wsock32_dll__3(CPU *c) { NT("[net] closesocket(%d)\n", sfd(A0)); ws_forget(sfd(A0)); rt_ovl_cancel(sfd(A0)); RET(close(sfd(A0)) ? fail() : 0); }   // closesocket
 // #2 bind(s, addr, len) / #4 connect(s, addr, len)
 static void addr_call(CPU *c, int connect_) {
     struct sockaddr_storage a; socklen_t n = addr_in(A1, (uint32_t)A2, &a);
@@ -698,4 +699,248 @@ void I_ws2_32_dll_WSAWaitForMultipleEvents(CPU *c) {
     uint32_t n = (uint32_t)A0; uint64_t hs[64];
     for (uint32_t i = 0; i < n && i < 64; i++) hs[i] = rd64(A1 + 8 * i);
     RET(h_wait((int)(n < 64 ? n : 64), hs, (int)A2, (uint32_t)A3));
+}
+
+// ---- overlapped datagram I/O (WSARecvFrom / WSASendTo with an OVERLAPPED and an event; first used by PlayFab
+// Party, PartyWin.dll) ----
+// OVERLAPPED: Internal +0 (status: STATUS_PENDING 0x103 while pending, 0 done, else 0xC0000000 | WSA error),
+// InternalHigh +8 (bytes), Offset +16 (the flags WSAGetOverlappedResult returns), hEvent +24.
+// A receive that has nothing to read is parked with ovl_poller, which completes it when the socket becomes readable.
+// Sends complete at once. closesocket cancels the socket's parked receives (WSA_OPERATION_ABORTED).
+// Completion routines aren't supported (none of the games use them).
+#define STATUS_PENDING_ 0x103u
+#define WSA_IO_PENDING_ 997u
+#define WSA_IO_INCOMPLETE_ 996u
+#define WSA_OPERATION_ABORTED_ 995u
+typedef struct { int fd; uint64_t bufs, from, fromlen, flags, ovl; uint32_t nbuf; } OvlRecv;
+static OvlRecv ovl_q[512]; static int ovl_n;
+static pthread_mutex_t ovl_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ovl_wake[2] = { -1, -1 };
+static void ovl_done(uint64_t ovl, uint32_t err, uint64_t bytes, uint32_t flags) {
+    wr64(ovl + 8, bytes); wr32(ovl + 16, flags);
+    __atomic_store_n((uint64_t *)PTR(ovl), err ? 0xC0000000ull | err : 0, __ATOMIC_RELEASE);
+    uint64_t ev = rd64(ovl + 24) & ~1ull;   // the low bit only suppresses completion-port posting
+    if (ev) ws_set_event(ev);
+}
+// one non-blocking receive into the WSABUF array { ULONG len; CHAR *buf }: 1 done (err/bytes set), 0 would block
+static int ovl_try_recv(int fd, uint64_t bufs, uint32_t nbuf, uint64_t from, uint64_t fromlen, uint32_t *err, uint64_t *bytes, uint32_t *oflags) {
+    struct iovec iov[16]; uint32_t n = nbuf < 16 ? nbuf : 16;
+    for (uint32_t i = 0; i < n; i++) { iov[i].iov_len = rd32(bufs + 16 * i); iov[i].iov_base = PTR(rd64(bufs + 16 * i + 8)); }
+    struct sockaddr_storage a; struct msghdr m = { .msg_name = &a, .msg_namelen = sizeof a, .msg_iov = iov, .msg_iovlen = (int)n };
+    ssize_t r = recvmsg(fd, &m, MSG_DONTWAIT);
+    if (r < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) return 0;
+    *oflags = 0;
+    if (r < 0) { *err = wsa_err(errno); *bytes = 0; return 1; }
+    if (from && m.msg_namelen) addr_out(&a, from, fromlen);
+    *bytes = (uint64_t)r;
+    *err = (m.msg_flags & MSG_TRUNC) ? 10040 : 0;   // WSAEMSGSIZE: the datagram was larger than the buffers
+    if (m.msg_flags & MSG_TRUNC) *oflags = 0x0100;  // MSG_PARTIAL
+    return 1;
+}
+static void *ovl_poller(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct pollfd pf[513]; int n = 0;
+        pthread_mutex_lock(&ovl_mu);
+        pf[n].fd = ovl_wake[0]; pf[n++].events = POLLIN;
+        for (int i = 0; i < ovl_n; i++) { pf[n].fd = ovl_q[i].fd; pf[n++].events = POLLIN; }
+        pthread_mutex_unlock(&ovl_mu);
+        if (poll(pf, (nfds_t)n, -1) < 0) continue;
+        if (pf[0].revents) { char b[64]; while (read(ovl_wake[0], b, sizeof b) == sizeof b) {} }
+        pthread_mutex_lock(&ovl_mu);
+        for (int k = 1; k < n; k++) {
+            if (!(pf[k].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+            // the first receive parked on this socket takes the datagram (Windows completes them in order)
+            for (int i = 0; i < ovl_n; i++) if (ovl_q[i].fd == pf[k].fd) {
+                OvlRecv *q = &ovl_q[i]; uint32_t err, fl; uint64_t bytes;
+                if (ovl_try_recv(q->fd, q->bufs, q->nbuf, q->from, q->fromlen, &err, &bytes, &fl)) {
+                    if (q->flags) wr32(q->flags, fl);
+                    uint64_t ovl = q->ovl;
+                    memmove(q, q + 1, (size_t)(ovl_n - i - 1) * sizeof *q); ovl_n--;
+                    ovl_done(ovl, err, bytes, fl);
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&ovl_mu);
+    }
+    return NULL;
+}
+static void ovl_init(void) {
+    if (pipe(ovl_wake)) return;
+    fcntl(ovl_wake[0], F_SETFL, O_NONBLOCK); fcntl(ovl_wake[1], F_SETFL, O_NONBLOCK);
+    pthread_t t; pthread_create(&t, NULL, ovl_poller, NULL); pthread_detach(t);
+}
+static void ovl_poke(void) { if (ovl_wake[1] >= 0) { char b = 0; (void)!write(ovl_wake[1], &b, 1); } }
+// closesocket: the socket's parked receives end with WSA_OPERATION_ABORTED
+void rt_ovl_cancel(int fd) {
+    pthread_mutex_lock(&ovl_mu);
+    for (int i = 0; i < ovl_n; ) {
+        if (ovl_q[i].fd != fd) { i++; continue; }
+        uint64_t ovl = ovl_q[i].ovl;
+        memmove(&ovl_q[i], &ovl_q[i + 1], (size_t)(ovl_n - i - 1) * sizeof ovl_q[0]); ovl_n--;
+        ovl_done(ovl, WSA_OPERATION_ABORTED_, 0, 0);
+    }
+    pthread_mutex_unlock(&ovl_mu);
+    ovl_poke();
+}
+// WSARecvFrom(s, WSABUF *bufs, count, *bytes, *flags, from, *fromlen, OVERLAPPED *, completion routine)
+void I_ws2_32_dll_WSARecvFrom(CPU *c) {
+    int fd = sfd(A0); uint64_t bufs = A1; uint32_t nbuf = (uint32_t)A2; uint64_t pbytes = A3;
+    uint64_t pflags = AN(4), from = AN(5), fromlen = AN(6), ovl = AN(7), routine = AN(8);
+    if (routine) { static int said; if (!said++) rt_log("[net] WSARecvFrom: completion routines not supported\n"); }
+    if (!ovl) {   // a plain (blocking or non-blocking) receive
+        struct iovec iov[16]; uint32_t n = nbuf < 16 ? nbuf : 16;
+        for (uint32_t i = 0; i < n; i++) { iov[i].iov_len = rd32(bufs + 16 * i); iov[i].iov_base = PTR(rd64(bufs + 16 * i + 8)); }
+        struct sockaddr_storage a; struct msghdr m = { .msg_name = &a, .msg_namelen = sizeof a, .msg_iov = iov, .msg_iovlen = (int)n };
+        ssize_t r = recvmsg(fd, &m, 0);
+        if (r < 0) { RET(fail()); return; }
+        if (from && m.msg_namelen) addr_out(&a, from, fromlen);
+        if (pbytes) wr32(pbytes, (uint32_t)r);
+        if (pflags) wr32(pflags, 0);
+        RET(0); return;
+    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, ovl_init);
+    uint32_t err, fl; uint64_t bytes;
+    pthread_mutex_lock(&ovl_mu);
+    int parked_before = 0; for (int i = 0; i < ovl_n; i++) if (ovl_q[i].fd == fd) { parked_before = 1; break; }
+    if (!parked_before && ovl_try_recv(fd, bufs, nbuf, from, fromlen, &err, &bytes, &fl)) {
+        pthread_mutex_unlock(&ovl_mu);
+        if (pflags) wr32(pflags, fl);
+        ovl_done(ovl, err, bytes, fl);
+        if (err) { set_last_error(err); RET(SOCKET_ERROR); return; }
+        if (pbytes) wr32(pbytes, (uint32_t)bytes);
+        RET(0); return;
+    }
+    if (ovl_n == 512) { pthread_mutex_unlock(&ovl_mu); set_last_error(10055); RET(SOCKET_ERROR); return; }
+    __atomic_store_n((uint64_t *)PTR(ovl), (uint64_t)STATUS_PENDING_, __ATOMIC_RELEASE); wr64(ovl + 8, 0);
+    ovl_q[ovl_n++] = (OvlRecv){ fd, bufs, from, fromlen, pflags, ovl, nbuf };
+    pthread_mutex_unlock(&ovl_mu);
+    ovl_poke();
+    set_last_error(WSA_IO_PENDING_); RET(SOCKET_ERROR);
+}
+// WSASendTo(s, WSABUF *bufs, count, *bytes, flags, to, tolen, OVERLAPPED *, completion routine): completes at once
+void I_ws2_32_dll_WSASendTo(CPU *c) {
+    int fd = sfd(A0); uint64_t bufs = A1; uint32_t nbuf = (uint32_t)A2; uint64_t pbytes = A3;
+    uint64_t to = AN(5); uint32_t tolen = (uint32_t)AN(6); uint64_t ovl = AN(7);
+    struct iovec iov[16]; uint32_t n = nbuf < 16 ? nbuf : 16;
+    for (uint32_t i = 0; i < n; i++) { iov[i].iov_len = rd32(bufs + 16 * i); iov[i].iov_base = PTR(rd64(bufs + 16 * i + 8)); }
+    struct sockaddr_storage a; socklen_t al = to ? addr_in(to, tolen, &a) : 0;
+    struct msghdr m = { .msg_name = al ? &a : NULL, .msg_namelen = al, .msg_iov = iov, .msg_iovlen = (int)n };
+    ssize_t r = sendmsg(fd, &m, 0);
+    if (r < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {   // a full send buffer: wait for room, as a blocking send would
+        struct pollfd p = { fd, POLLOUT, 0 }; poll(&p, 1, 1000);
+        r = sendmsg(fd, &m, 0);
+    }
+    uint32_t err = r < 0 ? wsa_err(errno) : 0;
+    if (r < 0) { static int said; if (said++ < 8) { char h[64]; net_addr_str(&a, h, sizeof h); NT("[net] WSASendTo(%d, %s): %s\n", fd, h, strerror(errno)); } }
+    if (ovl) ovl_done(ovl, err, r < 0 ? 0 : (uint64_t)r, 0);
+    if (err) { set_last_error(err); RET(SOCKET_ERROR); return; }
+    if (pbytes) wr32(pbytes, (uint32_t)r);
+    RET(0);
+}
+// WSAGetOverlappedResult(s, OVERLAPPED *, *bytes, wait, *flags)
+void I_ws2_32_dll_WSAGetOverlappedResult(CPU *c) {
+    uint64_t ovl = A1, pbytes = A2; int wait = (int)(uint32_t)A3; uint64_t pflags = AN(4);
+    uint64_t st = __atomic_load_n((uint64_t *)PTR(ovl), __ATOMIC_ACQUIRE);
+    if (st == STATUS_PENDING_) {
+        if (!wait) { set_last_error(WSA_IO_INCOMPLETE_); RET(0); return; }
+        uint64_t ev = rd64(ovl + 24) & ~1ull;
+        while ((st = __atomic_load_n((uint64_t *)PTR(ovl), __ATOMIC_ACQUIRE)) == STATUS_PENDING_) {
+            if (ev) h_wait(1, &ev, 0, 50); else usleep(1000);
+        }
+    }
+    if (pbytes) wr32(pbytes, (uint32_t)rd64(ovl + 8));
+    if (pflags) wr32(pflags, rd32(ovl + 16));
+    if (st) { set_last_error((uint32_t)(st & 0xFFFF)); RET(0); return; }
+    RET(1);
+}
+
+// ---- GetAddrInfoExW: resolved on a helper thread when an OVERLAPPED is given (its event signals the end) ----
+// ADDRINFOEXW: flags +0, family +4, socktype +8, protocol +12, addrlen +16, canonname +24, addr +32, blob +40,
+// bloblen +48, provider +56, next +64 (72 bytes)
+static uint64_t addrinfoex_list(const struct addrinfo *res) {
+    uint64_t head = 0, *link = &head;
+    for (const struct addrinfo *r = res; r; r = r->ai_next) {
+        if (r->ai_family != AF_INET && r->ai_family != AF_INET6) continue;
+        uint8_t *e = calloc(1, 72 + 28);
+        struct sockaddr_storage ss; memset(&ss, 0, sizeof ss); memcpy(&ss, r->ai_addr, r->ai_addrlen);
+        uint32_t len = 28; uint64_t sa = G(e + 72);
+        addr_out(&ss, sa, G(&len));
+        wr32(G(e), (uint32_t)r->ai_flags); wr32(G(e) + 4, r->ai_family == AF_INET6 ? W_AF_INET6 : AF_INET);
+        wr32(G(e) + 8, (uint32_t)r->ai_socktype); wr32(G(e) + 12, (uint32_t)r->ai_protocol);
+        wr64(G(e) + 16, len); wr64(G(e) + 32, sa);
+        *link = G(e); link = (uint64_t *)(e + 64);
+    }
+    return head;
+}
+static uint32_t addrinfoex_resolve(const char *node, const char *serv, int family, int socktype, int protocol, int flags, uint64_t *out) {
+    struct addrinfo h = { .ai_family = family == W_AF_INET6 ? AF_INET6 : family, .ai_socktype = socktype, .ai_protocol = protocol, .ai_flags = flags & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST) }, *res = NULL;
+    int r = getaddrinfo(node, serv, &h, &res);
+    if (r) { *out = 0; return eai_err(r); }
+    *out = addrinfoex_list(res);
+    freeaddrinfo(res);
+    return *out ? 0 : 11001;   // WSAHOST_NOT_FOUND
+}
+typedef struct { char *node, *serv; int family, socktype, protocol, flags; uint64_t presult, ovl; } AiJob;
+static void *addrinfoex_thread(void *p) {
+    AiJob *j = p; uint64_t res;
+    uint32_t err = addrinfoex_resolve(j->node, j->serv, j->family, j->socktype, j->protocol, j->flags, &res);
+    wr64(j->presult, res);
+    // GetAddrInfoExOverlappedResult reads the error from Internal
+    __atomic_store_n((uint64_t *)PTR(j->ovl), (uint64_t)err, __ATOMIC_RELEASE);
+    uint64_t ev = rd64(j->ovl + 24) & ~1ull; if (ev) ws_set_event(ev);
+    free(j->node); free(j->serv); free(j);
+    return NULL;
+}
+// GetAddrInfoExW(name, service, namespace, nspid, hints, *result, timeout, OVERLAPPED *, routine, *cancel handle)
+void I_ws2_32_dll_GetAddrInfoExW(CPU *c) {
+    char *node = A0 ? w16_to_utf8(PTR(A0)) : NULL, *serv = A1 ? w16_to_utf8(PTR(A1)) : NULL;
+    uint64_t hints = AN(4), presult = AN(5), ovl = AN(7), cancel = AN(9);
+    int family = hints ? (int)rd32(hints + 4) : 0, socktype = hints ? (int)rd32(hints + 8) : 0;
+    int protocol = hints ? (int)rd32(hints + 12) : 0, flags = hints ? (int)rd32(hints) : 0;
+    if (cancel) wr64(cancel, 0);
+    if (!ovl) {
+        uint64_t res; uint32_t err = addrinfoex_resolve(node, serv, family, socktype, protocol, flags, &res);
+        free(node); free(serv);
+        wr64(presult, res); RET(err); return;
+    }
+    AiJob *j = calloc(1, sizeof *j);
+    *j = (AiJob){ node, serv, family, socktype, protocol, flags, presult, ovl };
+    __atomic_store_n((uint64_t *)PTR(ovl), (uint64_t)WSA_IO_PENDING_, __ATOMIC_RELEASE);
+    pthread_t t; pthread_create(&t, NULL, addrinfoex_thread, j); pthread_detach(t);
+    RET(WSA_IO_PENDING_);
+}
+// GetAddrInfoExOverlappedResult(OVERLAPPED *): the error, WSA_IO_INCOMPLETE until it ends
+void I_ws2_32_dll_GetAddrInfoExOverlappedResult(CPU *c) {
+    uint64_t st = __atomic_load_n((uint64_t *)PTR(A0), __ATOMIC_ACQUIRE);
+    RET(st == WSA_IO_PENDING_ ? WSA_IO_INCOMPLETE_ : (uint32_t)st);
+}
+void I_ws2_32_dll_FreeAddrInfoExW(CPU *c) {
+    for (uint64_t e = A0; e; ) { uint64_t next = rd64(e + 64); free(PTR(e)); e = next; }
+}
+
+// GetBestInterface(dest IPv4 in network order, *index): the interface the route to dest leaves through, found by
+// connecting a UDP socket (no packet is sent) and matching its local address
+void I_iphlpapi_dll_GetBestInterface(CPU *c) {
+    uint32_t dest = (uint32_t)A0; uint64_t out = A1;
+    if (!out) { RET(87); return; }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = { .sin_len = sizeof sa, .sin_family = AF_INET, .sin_port = htons(9) };
+    sa.sin_addr.s_addr = dest ? dest : htonl(0x08080808);
+    struct sockaddr_in me; socklen_t ml = sizeof me;
+    unsigned idx = 0;
+    if (fd >= 0 && !connect(fd, (struct sockaddr *)&sa, sizeof sa) && !getsockname(fd, (struct sockaddr *)&me, &ml)) {
+        struct ifaddrs *ifs = NULL;
+        if (!getifaddrs(&ifs)) {
+            for (struct ifaddrs *i = ifs; i; i = i->ifa_next)
+                if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET
+                    && ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr == me.sin_addr.s_addr) { idx = if_nametoindex(i->ifa_name); break; }
+            freeifaddrs(ifs);
+        }
+    }
+    if (fd >= 0) close(fd);
+    if (!idx) { RET(1168); return; }   // ERROR_NOT_FOUND
+    wr32(out, idx);
+    RET(0);
 }
