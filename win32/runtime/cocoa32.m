@@ -487,7 +487,19 @@ void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
         int place = feat(RT_F_CENTER_WINDOW) && [win isKindOfClass:RtWindow.class] && !window_is_fullscreen(win);
         NSPoint tl = NSMakePoint(win.frame.origin.x, NSMaxY(win.frame));
         NSScreen *screen = win.screen;   // before the resize (it can move the window to another screen's count)
-        [win setContentSize:NSMakeSize(w, h)];
+        NSSize size = NSMakeSize(w, h);
+        // larger than the screen (FNV at iSize 3840x2160 on a 2560x1440 screen): AppKit cut the window's height to the
+        // screen and kept its width, and the game's picture, scaled to fit that wide strip, sat in its middle, its left
+        // a black band and its right off the screen. The window is scaled down to fit instead, the game's shape kept
+        // (the back buffer keeps its size; the layer scales it). Claude Opus - 2026-12-05
+        if (place) {
+            NSRect a = (screen ?: NSScreen.mainScreen).visibleFrame;
+            NSSize chrome = NSMakeSize(win.frame.size.width - win.contentLayoutRect.size.width,
+                                       win.frame.size.height - win.contentLayoutRect.size.height);
+            double fit = fmin((a.size.width - chrome.width) / size.width, (a.size.height - chrome.height) / size.height);
+            if (fit < 1 && fit > 0) size = NSMakeSize(floor(size.width * fit), floor(size.height * fit));
+        }
+        [win setContentSize:size];
         if (place) {
             if (!((RtWindow *)win).rtUserPlaced) center_window(win, screen);
             else { [win setFrameTopLeftPoint:tl]; keep_title_bar_reachable(win); }
