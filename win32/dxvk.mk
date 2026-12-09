@@ -7,13 +7,20 @@ DXVK_OUT   = $(BUILD)/dxvk
 DXVK_LIB   = $(DXVK_OUT)/libdxvk_d3d9.dylib
 DXVK_INC   = -I$(DXVK_SRC)/include -I$(DXVK_SRC)/include/native/windows -I$(DXVK_SRC)/include/native/directx
 
+# the framework's patches applied to the DXVK source; the d3d9 bridge includes a header they add, so it waits for them
+DXVK_PATCHED = $(DXVK_OUT)/.patched
+
 dxvk: $(DXVK_LIB)
-$(DXVK_LIB): $(wildcard $(W32)/../patches/dxvk/*.patch)
+$(DXVK_PATCHED): $(wildcard $(W32)/patches/dxvk/*.patch)
 	@test -f $(DXVK_SRC)/meson.build || git -C $(W32)/.. submodule update --init --recursive third_party/dxvk
-	@for p in $(abspath $(W32)/../patches/dxvk)/*.patch; do \
+	@for p in $(abspath $(W32)/patches/dxvk)/*.patch; do \
 	    git -C $(DXVK_SRC) apply --reverse --check "$$p" 2>/dev/null && continue; \
 	    git -C $(DXVK_SRC) apply "$$p" && echo "applied $$(basename $$p)" || exit 1; \
 	done
+	@mkdir -p $(DXVK_OUT)
+	@touch $@
+$(BUILD)/w32/d3d9_bridge.o: $(DXVK_PATCHED)
+$(DXVK_LIB): $(DXVK_PATCHED)
 	@test -d $(DXVK_BUILD) || meson setup $(DXVK_BUILD) $(DXVK_SRC) --buildtype=release -Denable_d3d9=true -Denable_d3d8=false \
 	    -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false -Dnative_sdl3=disabled -Dnative_sdl2=disabled -Dnative_glfw=disabled
 	ninja -C $(DXVK_BUILD) src/d3d9/libdxvk_d3d9.0.dylib

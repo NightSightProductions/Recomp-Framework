@@ -10,3 +10,10 @@
 [submodule "third_party/spirv-cross"]
 	path = third_party/spirv-cross
 	url = https://github.com/KhronosGroup/SPIRV-Cross.git
+[submodule "third_party/dxmt"]
+	path = third_party/dxmt
+	url = https://github.com/3Shain/dxmt.git
+[submodule "third_party/imgui"]
+	path = third_party/imgui
+	url = https://github.com/ocornut/imgui.git
+	branch = docking

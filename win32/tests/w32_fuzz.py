@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Differential test of the win32 (i386) translator, one instruction at a time (the 32-bit counterpart of
-tests/insn_fuzz.py).
+win64/tests/insn_fuzz.py).
 
 Every distinct instruction form of a 32-bit PE that encodes the same way in 64-bit mode (register and [base+index]
 memory forms; not the 1-byte inc/dec, push/pop, absolute [disp32] -- RIP-relative in 64-bit mode --, stack or
@@ -11,9 +11,16 @@ XMM registers and memory:
   - translated by recomp_w32.py and compiled for arm64 against cpu32.h, the buffer at GUEST_BASE + the same address.
 The low 32 bits of eax..edi, xmm0-7, the flags (CF PF ZF SF OF) and the changed memory are compared.
 
-usage: w32_fuzz.py GAME_EXE [--trials N] [--only mnemonic,...] [--max-forms N]
+usage: w32_fuzz.py GAME_EXE [--trials N] [--only mnemonic,...] [--max-forms N] [--ir]
+  --ir  translate through the shared IR (recomp_w32.py --ir)
 """
-import os, sys, re, random, struct, subprocess, collections
+import collections
+import os
+import random
+import re
+import struct
+import subprocess
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 W32 = os.path.dirname(HERE)
@@ -21,7 +28,7 @@ FW = os.path.dirname(W32)
 sys.path.insert(0, os.path.join(W32, "tools"))
 import capstone as cs
 from capstone import x86 as X
-import recomp_w32 as R
+import recomp_w32
 
 OUT = os.path.join(os.getcwd(), "build", "w32fuzz")
 CODE_BASE = 0x00500000          # where the snippets pretend to live (guest addresses)
@@ -36,200 +43,429 @@ SKIP = {"push", "pop", "pushal", "popal", "pushfd", "popfd", "leave", "enter", "
         "clflush", "stmxcsr", "ldmxcsr", "lea", "int", "into", "cld", "std", "sti", "cli", "inc", "dec", "bound", "arpl",
         "aaa", "aas", "aam", "aad", "daa", "das", "salc", "xlatb", "les", "lds", "lfs", "lgs", "lss", "fwait", "wait",
         "in", "out", "insb", "insd", "insw", "outsb", "outsd", "outsw", "iretd", "retf", "lahf", "sahf", "emms"}
+# AVX, x87, rep/loop/lock prefixes and jumps
+SKIP_PREFIXES = ("v", "f", "rep", "loop", "lock", "j")
+STACK_AND_SEGMENT_REGISTERS = {"esp", "sp", "eip", "fs", "gs", "cs", "ds", "es", "ss"}
+STRING_OP = re.compile(r"(movs|stos|lods|cmps|scas)[bwd]$")
+
+# the harness's output record (w32_fuzz_harness.c Record): 16 registers, 16 XMM registers, padding, the number of
+# changed bytes (0xFFFFFFFF: the snippet faulted) and up to 64 (offset, value) changes
+RECORD_SIZE = 16 * 8 + 16 * 16 + 8 + 4 + 64 * 5
+RECORD_XMM = 128
+RECORD_CHANGE_COUNT = 392
+FAULTED = 0xFFFFFFFF
+
 
 def gpr(name):
-    r = R.REG.get(name.lower())
-    return r[0] if r else None
+    """The 32-bit register a capstone register name is part of, or None."""
+    register = recomp_w32.REG.get(name.lower())
+    if register:
+        return register[0]
+    return None
+
+
+def is_branch(insn):
+    return (insn.group(cs.CS_GRP_JUMP) or insn.group(cs.CS_GRP_CALL) or insn.group(cs.CS_GRP_RET)
+            or insn.group(cs.CS_GRP_INT))
+
+
+def has_xmm_operand(insn):
+    return any(op.type == X.X86_OP_REG and insn.reg_name(op.reg).startswith("xmm") for op in insn.operands)
+
+
+def operand_key(insn, op):
+    """The form of one operand ("m4i", "r1h", "x16", "i1"...), or None for one the harnesses can't set up."""
+    if op.type == X.X86_OP_MEM:
+        if op.mem.segment != 0 or not op.mem.base or op.mem.base == op.mem.index or abs(op.mem.disp) > 0x40000:
+            return None
+        return "m%d%s" % (op.size, "i" if op.mem.index else "")
+    if op.type == X.X86_OP_REG:
+        register = insn.reg_name(op.reg)
+        if register.startswith(("st", "mm", "ymm")):
+            return None
+        if register not in recomp_w32.REG and not register.startswith("xmm"):
+            return None
+        if register.startswith("xmm"):
+            kind = "x"
+        else:
+            kind = "r"
+        if register in ("ah", "bh", "ch", "dh"):
+            high_byte = "h"
+        else:
+            high_byte = ""
+        return kind + str(op.size) + high_byte
+    return "i%d" % op.size
+
+
+def form_key(insn):
+    """(mnemonic, operand forms...) of an instruction the harnesses can run, or None."""
+    mnemonic = insn.mnemonic
+    if is_branch(insn):
+        return None
+    if mnemonic in SKIP or mnemonic.startswith(SKIP_PREFIXES):
+        return None
+    if STRING_OP.match(mnemonic) and not has_xmm_operand(insn):
+        return None
+    if insn.bytes[0] in range(0x40, 0x50) or insn.bytes[0] == 0x67:   # REX in 64-bit mode / address size
+        return None
+    regs_read, regs_write = insn.regs_access()
+    touched = {insn.reg_name(register) for register in list(regs_read) + list(regs_write)}
+    if touched & STACK_AND_SEGMENT_REGISTERS:
+        return None
+    key = [mnemonic]
+    for op in insn.operands:
+        part = operand_key(insn, op)
+        if part is None:
+            return None
+        key.append(part)
+    return tuple(key)
+
 
 def collect(pe, md, starts, max_per=2):
+    """{form key: up to max_per different (encoding, instruction)} from the code at each function start."""
     forms = collections.OrderedDict()
-    for s in starts:
-        try: data = pe.read(s, min(0x600, pe.code_end(s) - s))
-        except (KeyError, StopIteration): continue
-        for i in md.disasm(data, s):
-            m = i.mnemonic
-            if m in ("ret", "jmp", "int3"): break
-            if i.group(cs.CS_GRP_JUMP) or i.group(cs.CS_GRP_CALL) or i.group(cs.CS_GRP_RET) or i.group(cs.CS_GRP_INT): continue
-            if m in SKIP or m.startswith(("v", "f", "rep", "loop", "lock", "j", "cmov")) and not m.startswith("cmov"): continue
-            if re.match(r"(movs|stos|lods|cmps|scas)[bwd]$", m) and not any(op.type == X.X86_OP_REG and i.reg_name(op.reg).startswith("xmm") for op in i.operands): continue
-            if i.bytes[0] in range(0x40, 0x50) or i.bytes[0] == 0x67: continue   # REX in 64-bit mode / address size
-            regs_read, regs_write = i.regs_access()
-            touched = {i.reg_name(r) for r in list(regs_read) + list(regs_write)}
-            if touched & {"esp", "sp", "eip", "fs", "gs", "cs", "ds", "es", "ss"}: continue
-            ok, key = True, [m]
-            for op in i.operands:
-                if op.type == X.X86_OP_MEM:
-                    if op.mem.segment != 0 or not op.mem.base or op.mem.base == op.mem.index or abs(op.mem.disp) > 0x40000: ok = False; break
-                    key.append("m%d%s" % (op.size, "i" if op.mem.index else ""))
-                elif op.type == X.X86_OP_REG:
-                    rn = i.reg_name(op.reg)
-                    if rn.startswith(("st", "mm", "ymm")) or (rn not in R.REG and not rn.startswith("xmm")): ok = False; break
-                    key.append(("x" if rn.startswith("xmm") else "r") + str(op.size) + ("h" if rn in ("ah", "bh", "ch", "dh") else ""))
-                else:
-                    key.append("i%d" % op.size)
-            if not ok: continue
-            lst = forms.setdefault(tuple(key), [])
-            if len(lst) < max_per and not any(b == bytes(i.bytes) for b, _ in lst): lst.append((bytes(i.bytes), i))
+    for start in starts:
+        try:
+            data = pe.read(start, min(0x600, pe.code_end(start) - start))
+        except (KeyError, StopIteration):
+            continue
+        for insn in md.disasm(data, start):
+            if insn.mnemonic in ("ret", "jmp", "int3"):
+                break
+            key = form_key(insn)
+            if key is None:
+                continue
+            samples = forms.setdefault(key, [])
+            if len(samples) < max_per and not any(encoding == bytes(insn.bytes) for encoding, _ in samples):
+                samples.append((bytes(insn.bytes), insn))
     return forms
 
+
 class FakePE:
-    def __init__(self, code): self.code, self.base, self.size, self.iat, self.sections = code, CODE_BASE, len(code), {}, []
-    def read(self, a, n): o = a - CODE_BASE; return bytes(self.code[o:o + n])
-    def is_code(self, a): return CODE_BASE <= a < CODE_BASE + len(self.code)
-    def code_end(self, a): return CODE_BASE + len(self.code)
+    """The test snippets, laid out as an image for the translator."""
+
     text_lo = CODE_BASE
+
+    def __init__(self, code):
+        self.code = code
+        self.base = CODE_BASE
+        self.size = len(code)
+        self.iat = {}
+        self.sections = []
+
+    def read(self, address, size):
+        offset = address - CODE_BASE
+        return bytes(self.code[offset:offset + size])
+
+    def is_code(self, address):
+        return CODE_BASE <= address < CODE_BASE + len(self.code)
+
+    def code_end(self, address):
+        return CODE_BASE + len(self.code)
+
     @property
-    def text_hi(self): return CODE_BASE + len(self.code)
+    def text_hi(self):
+        return CODE_BASE + len(self.code)
+
 
 class FakeTR:
+    """The parts of the translator (translator/discovery.py Translator) that FuncGen reads."""
+
     def __init__(self, pe, md, addrs):
-        self.pe, self.md = pe, md
+        self.pe = pe
+        self.md = md
         self.funcs = self.strong = set(addrs)
-        self.unsupported, self.imports_used, self.noreturn = collections.Counter(), set(), set()
+        self.unsupported = collections.Counter()
+        self.imports_used = set()
+        self.noreturn = set()
+
+
+def option(name, default):
+    """The value after --name on the command line, or default."""
+    if name in sys.argv:
+        return sys.argv[sys.argv.index(name) + 1]
+    return default
+
+
+def registers_touched(insn):
+    """The 32-bit registers the instruction reads, writes or addresses memory with."""
+    regs_read, regs_write = insn.regs_access()
+    touched = {gpr(insn.reg_name(register)) for register in list(regs_read) + list(regs_write)} - {None}
+    for op in insn.operands:
+        if op.type == X.X86_OP_REG and gpr(insn.reg_name(op.reg)):
+            touched.add(gpr(insn.reg_name(op.reg)))
+        if op.type == X.X86_OP_MEM:
+            if op.mem.base:
+                touched.add(gpr(insn.reg_name(op.mem.base)))
+            if op.mem.index:
+                touched.add(gpr(insn.reg_name(op.mem.index)))
+    return touched
+
+
+def make_tests(forms, only, max_forms):
+    """(key, bytes, spare register, address registers, text) for each sample."""
+    tests = []
+    for key, samples in forms.items():
+        if only and key[0] not in only:
+            continue
+        for encoding, insn in samples:
+            touched = registers_touched(insn)
+            # the register the snippet pops the flags into: one the instruction doesn't use
+            spare = next((register for register in POP if register not in touched), None)
+            if not spare:
+                continue
+            address_registers = set()
+            for op in insn.operands:
+                if op.type == X.X86_OP_MEM:
+                    address_registers.add(("b", gpr(insn.reg_name(op.mem.base))))
+                    if op.mem.index:
+                        address_registers.add(("i", gpr(insn.reg_name(op.mem.index))))
+            if any(register is None for _, register in address_registers):
+                continue
+            tests.append((key, encoding, spare, address_registers, insn.mnemonic + " " + insn.op_str))
+        if len(tests) >= max_forms:
+            break
+    return tests
+
+
+def snippet_code(tests):
+    """Each test in its own slot: insn; pushf; pop <spare>; ret, padded with int3."""
+    code = bytearray()
+    for _, encoding, spare, _, _ in tests:
+        snippet = encoding + b"\x9c" + POP[spare] + b"\xc3"
+        code += snippet + b"\xcc" * (SLOT - len(snippet))
+    return code
+
+
+def write_arm_code(code, md, addrs, use_ir):
+    """The snippets translated by the translator's own code generator, for the arm64 harness."""
+    translator = FakeTR(FakePE(code), md, addrs)
+    translator.use_ir = use_ir
+    recomp_w32.TR = translator
+    bodies = []
+    for address in addrs:
+        try:
+            bodies.append(recomp_w32.FuncGen(translator, address).gen())
+        except Exception:
+            bodies.append('void F_%x(CPU *c) { bad_insn(c, 0x%xu, "translator error"); }' % (address, address))
+    function_list = ",".join("F_%x" % address for address in addrs)
+    with open(os.path.join(OUT, "arm_code.c"), "w") as f:
+        f.write('#include "cpu32.h"\n#pragma clang diagnostic ignored "-Wunused-label"\n')
+        f.write("".join("void F_%x(CPU *c);\n" % address for address in addrs))
+        f.write("\n\n".join(bodies))
+        f.write("\nconst gfn fuzz_fns[] = {%s};\nconst int fuzz_n = %d;\n" % (function_list, len(addrs)))
+    with open(os.path.join(OUT, "code.bin"), "wb") as f:
+        f.write(code)
+
+
+class RandomInputs:
+    """Register and XMM values that hit the interesting cases: zero, signs, limits, NaN-free floats."""
+
+    def __init__(self, seed):
+        self.rnd = random.Random(seed)
+
+    def float_value(self):
+        rnd = self.rnd
+        choice = rnd.random()
+        if choice < 0.1:
+            return rnd.choice([0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e-30, 65536.0, 2147483648.0, -2147483649.0, 1e10, 3.5,
+                               -2.5])
+        if choice < 0.55:
+            return rnd.uniform(-1000, 1000)
+        return rnd.uniform(-1, 1)
+
+    def xmm(self):
+        rnd = self.rnd
+        choice = rnd.random()
+        if choice < 0.4:
+            return struct.pack("<4f", *[self.float_value() for _ in range(4)])
+        if choice < 0.6:
+            return struct.pack("<2d", self.float_value(), self.float_value())
+        if choice < 0.8:
+            return bytes(rnd.getrandbits(8) for _ in range(16))
+        return struct.pack("<4i", *[rnd.randint(-40000, 40000) for _ in range(4)])
+
+    def gpr(self):
+        rnd = self.rnd
+        choice = rnd.random()
+        if choice < 0.4:
+            return rnd.getrandbits(32)
+        if choice < 0.65:
+            return rnd.randint(0, 70)
+        if choice < 0.8:
+            return rnd.choice([0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0xFFFF, 0x8000])
+        return (-rnd.randint(1, 1000)) & 0xFFFFFFFF
+
+
+def address_trial(rnd, address_registers, gprs):
+    """Base registers point into the buffer, index registers hold small values."""
+    for kind, register in address_registers:
+        index = GPRS.index(register)
+        if kind == "b":
+            gprs[index] = BUF_MID + rnd.randint(-64, 64)
+        else:
+            gprs[index] = rnd.randint(0, 16)
+        used_as_index_too = any(other_kind == "i" and other == register for other_kind, other in address_registers)
+        if kind == "b" and used_as_index_too:
+            gprs[index] = rnd.randint(0, 16)
+
+
+def division_trial(rnd, text, gprs):
+    """No #DE: a small dividend and, when the divisor is a register, a non-zero one."""
+    gprs[0] = rnd.randint(0, 1 << 20)
+    gprs[2] = 0
+    if " " in text:
+        divisor = text.split(" ", 1)[1].strip()
+    else:
+        divisor = ""
+    divisor_register = gpr(divisor) if divisor else None
+    if divisor_register:
+        gprs[GPRS.index(divisor_register)] = rnd.randint(1, 1000)
+
+
+def write_inputs(tests, trials):
+    inputs = RandomInputs(1234)
+    with open(os.path.join(OUT, "inputs.bin"), "wb") as f:
+        f.write(struct.pack("<III", len(tests), trials, SLOT))
+        for key, _, _, address_registers, text in tests:
+            for _ in range(trials):
+                gprs = [inputs.gpr() for _ in range(16)]
+                address_trial(inputs.rnd, address_registers, gprs)
+                if key[0] in ("div", "idiv"):
+                    division_trial(inputs.rnd, text, gprs)
+                gprs[GPRS.index("esp")] = 0
+                xmms = b"".join(inputs.xmm() for _ in range(16))
+                f.write(struct.pack("<16Q", *gprs) + xmms + struct.pack("<I", inputs.rnd.getrandbits(32)))
+    with open(os.path.join(OUT, "tests.txt"), "w") as f:
+        for key, _, spare, _, text in tests:
+            f.write("%s\t%s\t%s\n" % (" ".join(key), spare, text))
+
+
+def run(cmd):
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode:
+        print(" ".join(cmd))
+        print(result.stdout[-3000:], result.stderr[-3000:])
+        sys.exit(1)
+
+
+def build_and_run_harnesses():
+    """Builds the x86_64 and arm64 harnesses and runs both; their records go to OUT/{x86h,armh}.out."""
+    harness = os.path.join(HERE, "w32_fuzz_harness.c")
+    run(["clang", "-O1", "-arch", "x86_64", "-DX86", "-Wl,-pagezero_size,0x1000", "-Wl,-image_base,0x100000000",
+         harness, os.path.join(FW, "win64", "tests", "fuzz_x86.S"), "-o", os.path.join(OUT, "x86h")])
+    run(["clang", "-O1", "-arch", "arm64", "-I" + os.path.join(W32, "runtime"), "-w", harness,
+         os.path.join(OUT, "arm_code.c"), "-o", os.path.join(OUT, "armh")])
+    for side in ("x86h", "armh"):
+        if side == "x86h":
+            architecture = "-x86_64"
+        else:
+            architecture = "-arm64"
+        with open(os.path.join(OUT, side + ".out"), "wb") as output:
+            result = subprocess.run(["arch", architecture, os.path.join(OUT, side), OUT],
+                                    stdout=output, stderr=subprocess.PIPE)
+            if result.returncode:
+                print(side, "failed:", result.stderr.decode()[-2000:])
+                sys.exit(1)
+
 
 def main():
     exe = sys.argv[1]
-    trials = int(sys.argv[sys.argv.index("--trials") + 1]) if "--trials" in sys.argv else 24
-    only = set(sys.argv[sys.argv.index("--only") + 1].split(",")) if "--only" in sys.argv else None
-    max_forms = int(sys.argv[sys.argv.index("--max-forms") + 1]) if "--max-forms" in sys.argv else 100000
+    trials = int(option("--trials", 24))
+    only_option = option("--only", None)
+    only = set(only_option.split(",")) if only_option else None
+    max_forms = int(option("--max-forms", 100000))
     os.makedirs(OUT, exist_ok=True)
-    tr = R.Translator(exe)
-    md32 = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32); md32.detail = True
-    forms = collect(tr.pe, md32, sorted(tr.funcs))
-    tests = []
-    for key, samples in forms.items():
-        if only and key[0] not in only: continue
-        for b, i in samples:
-            regs_read, regs_write = i.regs_access()
-            touched = {gpr(i.reg_name(r)) for r in list(regs_read) + list(regs_write)} - {None}
-            for op in i.operands:
-                if op.type == X.X86_OP_REG and gpr(i.reg_name(op.reg)): touched.add(gpr(i.reg_name(op.reg)))
-                if op.type == X.X86_OP_MEM:
-                    if op.mem.base: touched.add(gpr(i.reg_name(op.mem.base)))
-                    if op.mem.index: touched.add(gpr(i.reg_name(op.mem.index)))
-            spare = next((r for r in POP if r not in touched), None)
-            if not spare: continue
-            addr_regs = set()
-            for op in i.operands:
-                if op.type == X.X86_OP_MEM:
-                    addr_regs.add(("b", gpr(i.reg_name(op.mem.base))))
-                    if op.mem.index: addr_regs.add(("i", gpr(i.reg_name(op.mem.index))))
-            if any(r is None for _, r in addr_regs): continue
-            tests.append((key, b, spare, addr_regs, i.mnemonic + " " + i.op_str))
-        if len(tests) >= max_forms: break
+    translator = recomp_w32.Translator(exe)
+    md32 = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
+    md32.detail = True
+    forms = collect(translator.pe, md32, sorted(translator.funcs))
+    tests = make_tests(forms, only, max_forms)
     print("%d instruction forms, %d tests x %d trials" % (len(forms), len(tests), trials))
 
-    code = bytearray()
-    for _, b, spare, _, _ in tests:
-        snip = b + b"\x9c" + POP[spare] + b"\xc3"
-        code += snip + b"\xcc" * (SLOT - len(snip))
+    code = snippet_code(tests)
     addrs = [CODE_BASE + SLOT * k for k in range(len(tests))]
-
-    ftr = FakeTR(FakePE(code), md32, addrs)
-    R.TR = ftr
-    bodies = []
-    for a in addrs:
-        try: bodies.append(R.FuncGen(ftr, a).gen())
-        except Exception as ex: bodies.append('void F_%x(CPU *c) { bad_insn(c, 0x%xu, "translator error"); }' % (a, a))
-    with open(os.path.join(OUT, "arm_code.c"), "w") as f:
-        f.write('#include "cpu32.h"\n#pragma clang diagnostic ignored "-Wunused-label"\n')
-        f.write("".join("void F_%x(CPU *c);\n" % a for a in addrs))
-        f.write("\n\n".join(bodies))
-        f.write("\nconst gfn fuzz_fns[] = {%s};\nconst int fuzz_n = %d;\n" % (",".join("F_%x" % a for a in addrs), len(addrs)))
-    with open(os.path.join(OUT, "code.bin"), "wb") as f: f.write(code)
-
-    rnd = random.Random(1234)
-    def fval():
-        r = rnd.random()
-        if r < 0.1: return rnd.choice([0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e-30, 65536.0, 2147483648.0, -2147483649.0, 1e10, 3.5, -2.5])
-        if r < 0.55: return rnd.uniform(-1000, 1000)
-        return rnd.uniform(-1, 1)
-    def xmm_rand():
-        k = rnd.random()
-        if k < 0.4: return struct.pack("<4f", *[fval() for _ in range(4)])
-        if k < 0.6: return struct.pack("<2d", fval(), fval())
-        if k < 0.8: return bytes(rnd.getrandbits(8) for _ in range(16))
-        return struct.pack("<4i", *[rnd.randint(-40000, 40000) for _ in range(4)])
-    def gpr_rand():
-        k = rnd.random()
-        if k < 0.4: return rnd.getrandbits(32)
-        if k < 0.65: return rnd.randint(0, 70)
-        if k < 0.8: return rnd.choice([0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 0xFFFF, 0x8000])
-        return (-rnd.randint(1, 1000)) & 0xFFFFFFFF
-    with open(os.path.join(OUT, "inputs.bin"), "wb") as f:
-        f.write(struct.pack("<III", len(tests), trials, SLOT))
-        for key, b, spare, addr_regs, text in tests:
-            for _ in range(trials):
-                g = [gpr_rand() for _ in range(16)]
-                for kind, r in addr_regs:
-                    idx = GPRS.index(r)
-                    g[idx] = BUF_MID + rnd.randint(-64, 64) if kind == "b" else rnd.randint(0, 16)
-                    if kind == "b" and any(k2 == "i" and r2 == r for k2, r2 in addr_regs): g[idx] = rnd.randint(0, 16)
-                if key[0] in ("div", "idiv"):
-                    g[0] = rnd.randint(0, 1 << 20); g[2] = 0
-                    src = text.split(" ", 1)[1].strip() if " " in text else ""
-                    rr = gpr(src) if src else None
-                    if rr: g[GPRS.index(rr)] = rnd.randint(1, 1000)
-                g[4] = 0
-                x = b"".join(xmm_rand() for _ in range(16))
-                f.write(struct.pack("<16Q", *g) + x + struct.pack("<I", rnd.getrandbits(32)))
-    with open(os.path.join(OUT, "tests.txt"), "w") as f:
-        for key, b, spare, _, text in tests: f.write("%s\t%s\t%s\n" % (" ".join(key), spare, text))
-
-    harness = os.path.join(HERE, "w32_fuzz_harness.c")
-    def run(cmd):
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode: print(" ".join(cmd)); print(r.stdout[-3000:], r.stderr[-3000:]); sys.exit(1)
-    run(["clang", "-O1", "-arch", "x86_64", "-DX86", "-Wl,-pagezero_size,0x1000", "-Wl,-image_base,0x100000000",
-         harness, os.path.join(FW, "tests", "fuzz_x86.S"), "-o", os.path.join(OUT, "x86h")])
-    run(["clang", "-O1", "-arch", "arm64", "-I" + os.path.join(W32, "runtime"), "-w", harness, os.path.join(OUT, "arm_code.c"), "-o", os.path.join(OUT, "armh")])
-    for side in ("x86h", "armh"):
-        with open(os.path.join(OUT, side + ".out"), "wb") as o:
-            r = subprocess.run(["arch", "-x86_64" if side == "x86h" else "-arm64", os.path.join(OUT, side), OUT], stdout=o, stderr=subprocess.PIPE)
-            if r.returncode: print(side, "failed:", r.stderr.decode()[-2000:]); sys.exit(1)
+    write_arm_code(code, md32, addrs, "--ir" in sys.argv)
+    write_inputs(tests, trials)
+    build_and_run_harnesses()
     compare(tests, trials)
 
-FLAGS_MASK = 0x8c5
+
+FLAGS_MASK = 0x8c5   # CF PF ZF SF OF
+# flags an instruction leaves undefined: not compared
 UNDEF = {"imul": 0xc4, "mul": 0xc4, "div": 0x8c5, "idiv": 0x8c5, "bsf": 0x885, "bsr": 0x885,
          "bt": 0x8c4, "bts": 0x8c4, "btr": 0x8c4, "btc": 0x8c4}
+SHIFTS = ("shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd")
+
+
 def undef_mask(text):
-    m = text.split(" ")[0]
-    if m in UNDEF: return UNDEF[m]
-    if m in ("shl", "shr", "sar", "sal", "rol", "ror", "rcl", "rcr", "shld", "shrd"):
+    mnemonic = text.split(" ")[0]
+    if mnemonic in UNDEF:
+        return UNDEF[mnemonic]
+    if mnemonic in SHIFTS:
+        # OF is only defined for shifts by 1
         last = text.split(",")[-1].strip()
-        try: n = int(last, 0)
-        except ValueError: n = None
-        return 0x800 if n != 1 else 0
+        try:
+            count = int(last, 0)
+        except ValueError:
+            count = None
+        if count != 1:
+            return 0x800
+        return 0
     return 0
 
+
+def record_differences(x86_record, arm_record, spare, text):
+    """The registers, flags and memory in which two records differ."""
+    x86_gprs = struct.unpack_from("<16Q", x86_record)
+    arm_gprs = struct.unpack_from("<16Q", arm_record)
+    differences = []
+    for register in range(8):
+        if register == 4:   # esp
+            continue
+        x86_value = x86_gprs[register] & 0xFFFFFFFF
+        arm_value = arm_gprs[register] & 0xFFFFFFFF
+        if GPRS[register] == spare:
+            mask = FLAGS_MASK & ~undef_mask(text)
+            x86_value &= mask
+            arm_value &= mask
+            name = "flags"
+        else:
+            name = GPRS[register]
+        if x86_value != arm_value:
+            differences.append("%s x86=%x arm=%x" % (name, x86_value, arm_value))
+    for register in range(8):
+        start = RECORD_XMM + 16 * register
+        x86_xmm = x86_record[start:start + 16]
+        arm_xmm = arm_record[start:start + 16]
+        if x86_xmm != arm_xmm:
+            differences.append("xmm%d x86=%s arm=%s" % (register, x86_xmm.hex(), arm_xmm.hex()))
+    if x86_record[384:] != arm_record[384:]:
+        differences.append("memory differs")
+    return differences
+
+
 def compare(tests, trials):
-    rec = 16 * 8 + 16 * 16 + 8 + 4 + 64 * 5
-    a, b = open(os.path.join(OUT, "x86h.out"), "rb").read(), open(os.path.join(OUT, "armh.out"), "rb").read()
+    x86_out = open(os.path.join(OUT, "x86h.out"), "rb").read()
+    arm_out = open(os.path.join(OUT, "armh.out"), "rb").read()
     bad = collections.OrderedDict()
-    for t, (key, _, spare, _, text) in enumerate(tests):
-        for k in range(trials):
-            o = (t * trials + k) * rec
-            ra, rb = a[o:o + rec], b[o:o + rec]
-            if ra == rb: continue
-            if struct.unpack_from("<I", ra, 392)[0] == 0xFFFFFFFF: continue
-            ga, gb = struct.unpack_from("<16Q", ra), struct.unpack_from("<16Q", rb)
-            diffs = []
-            for r in range(8):
-                if r == 4: continue
-                va, vb = ga[r] & 0xFFFFFFFF, gb[r] & 0xFFFFFFFF
-                if GPRS[r] == spare:
-                    mask = FLAGS_MASK & ~undef_mask(text); va &= mask; vb &= mask; name = "flags"
-                else: name = GPRS[r]
-                if va != vb: diffs.append("%s x86=%x arm=%x" % (name, va, vb))
-            for r in range(8):
-                xa, xb = ra[128 + 16 * r:144 + 16 * r], rb[128 + 16 * r:144 + 16 * r]
-                if xa != xb: diffs.append("xmm%d x86=%s arm=%s" % (r, xa.hex(), xb.hex()))
-            if ra[384:] != rb[384:]: diffs.append("memory differs")
-            if diffs: bad.setdefault(text, []).append(diffs)
+    for test, (_, _, spare, _, text) in enumerate(tests):
+        for trial in range(trials):
+            offset = (test * trials + trial) * RECORD_SIZE
+            x86_record = x86_out[offset:offset + RECORD_SIZE]
+            arm_record = arm_out[offset:offset + RECORD_SIZE]
+            if x86_record == arm_record:
+                continue
+            if struct.unpack_from("<I", x86_record, RECORD_CHANGE_COUNT)[0] == FAULTED:
+                continue
+            differences = record_differences(x86_record, arm_record, spare, text)
+            if differences:
+                bad.setdefault(text, []).append(differences)
     print("%d of %d tests differ" % (len(bad), len(tests)))
-    for text, d in bad.items():
-        print("  %-42s %2d/%d  %s" % (text[:42], len(d), trials, "; ".join(d[0])[:200]))
-    print("by mnemonic:", dict(collections.Counter(t.split(" ")[0] for t in bad).most_common()))
+    for text, failures in bad.items():
+        print("  %-42s %2d/%d  %s" % (text[:42], len(failures), trials, "; ".join(failures[0])[:200]))
+    print("by mnemonic:", dict(collections.Counter(text.split(" ")[0] for text in bad).most_common()))
+
 
 if __name__ == "__main__":
     main()

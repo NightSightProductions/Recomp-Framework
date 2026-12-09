@@ -24,19 +24,22 @@ PATCHES   ?=
 W32       = $(FW)/win32
 
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-parentheses-equality
-W32_INC    = -I$(W32)/runtime
+# -I$(FW): the host layer's headers, included as "host/time.h"...
+W32_INC    = -I$(W32)/runtime -I$(FW)
 CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
 GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
+# RECOMP_IR=1: translate through the shared IR (tools/ir) the instructions it covers; off by default while it grows
+RECOMP_IR ?= 0
+TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(filter 1,$(RECOMP_IR)),--ir)
 
 gen:
 	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
-W32_HDR = $(wildcard $(W32)/runtime/*.h)
+W32_HDR = $(wildcard $(W32)/runtime/*.h) $(HOST_HDR)
 $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/tables32.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GEN_CFLAGS) -c $< -o $@
@@ -59,14 +62,18 @@ endif
 include $(W32)/dxvk.mk
 include $(W32)/ffmpeg.mk
 include $(W32)/sm3msl.mk
-include $(FW)/kosmickrisp.mk
+include $(FW)/kosmickrisp/kosmickrisp.mk
 RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/w32/%.o,$(W32_RT_M)) \
            $(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
 RT_OBJ  += $(BUILD)/w32/gamepad.o
-$(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
+# the host's windows, which cocoa32.m is built on
+HOST_EXTRA = window.m
+include $(FW)/host/host.mk
+RT_OBJ  += $(HOST_OBJ)
+$(BUILD)/w32/gamepad.o: $(FW)/win64/runtime/gamepad.m
 	@mkdir -p $(dir $@)
-	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
+	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/win64/runtime -c $< -o $@
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(GAME_SRC))
 $(BUILD)/w32/%.o: $(W32)/runtime/%.c $(W32_HDR)
 	@mkdir -p $(dir $@)
@@ -90,7 +97,7 @@ $(BUILD)/game/%.o: %.c $(W32_HDR)
 FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit \
               -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
+	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) $(HOST_LIBS) -lc++ -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

@@ -2,105 +2,131 @@
 import struct
 
 CRT_DLLS = ("api-ms-win-crt-", "ucrtbase", "vcruntime", "msvcp", "msvcr")
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_WRITE = 0x80000000
+IMPORT_BY_ORDINAL = 0x80000000
+IMPORT_DESCRIPTOR_SIZE = 20
+SECTION_HEADER_SIZE = 40
 
 
 def dll_key(dll):
     """Short name used in shim symbols: kernel32.dll -> kernel32; every Universal CRT / VC runtime DLL -> crt."""
-    d = dll.lower()
-    if d.startswith(CRT_DLLS): return "crt"
-    return d[:-4] if d.endswith(".dll") else d
+    lower = dll.lower()
+    if lower.startswith(CRT_DLLS):
+        return "crt"
+    if lower.endswith(".dll"):
+        return lower[:-4]
+    return lower
 
 
 class PE32:
     def __init__(self, path):
         self.path = path
-        self.data = d = open(path, "rb").read()
-        e = struct.unpack_from("<I", d, 0x3C)[0]
-        if d[e:e + 4] != b"PE\0\0": raise ValueError("not a PE file")
-        nsec, = struct.unpack_from("<H", d, e + 6)
-        optsz, = struct.unpack_from("<H", d, e + 20)
-        o = e + 24
-        if struct.unpack_from("<H", d, o)[0] != 0x10B: raise ValueError("not a PE32 (i386) image")
-        self.entry_rva, = struct.unpack_from("<I", d, o + 16)
-        self.base, = struct.unpack_from("<I", d, o + 28)
-        self.size, = struct.unpack_from("<I", d, o + 56)
+        self.data = data = open(path, "rb").read()
+        pe_header = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe_header:pe_header + 4] != b"PE\0\0":
+            raise ValueError("not a PE file")
+        section_count, = struct.unpack_from("<H", data, pe_header + 6)
+        optional_header_size, = struct.unpack_from("<H", data, pe_header + 20)
+        optional_header = pe_header + 24
+        if struct.unpack_from("<H", data, optional_header)[0] != 0x10B:
+            raise ValueError("not a PE32 (i386) image")
+        self.entry_rva, = struct.unpack_from("<I", data, optional_header + 16)
+        self.base, = struct.unpack_from("<I", data, optional_header + 28)
+        self.size, = struct.unpack_from("<I", data, optional_header + 56)
         self.entry = self.base + self.entry_rva
-        ndir, = struct.unpack_from("<I", d, o + 92)
-        self.dirs = [struct.unpack_from("<II", d, o + 96 + 8 * k) for k in range(ndir)]
+        directory_count, = struct.unpack_from("<I", data, optional_header + 92)
+        self.dirs = [struct.unpack_from("<II", data, optional_header + 96 + 8 * k) for k in range(directory_count)]
         self.sections = []   # (name, va, vsize, file offset, file size, characteristics)
-        t = o + optsz
-        for k in range(nsec):
-            s = t + 40 * k
-            name = d[s:s + 8].rstrip(b"\0").decode("latin-1")
-            vs, va, rs, ro = struct.unpack_from("<IIII", d, s + 8)
-            ch, = struct.unpack_from("<I", d, s + 36)
-            self.sections.append((name, self.base + va, vs, ro, rs, ch))
-        code = [s for s in self.sections if s[5] & 0x20000000 and s[0] != ".bind"]   # MEM_EXECUTE (not the DRM stub)
-        self.code = code
-        self.text_lo = min(s[1] for s in code)
-        self.text_hi = max(s[1] + s[2] for s in code)
+        section_table = optional_header + optional_header_size
+        for k in range(section_count):
+            header = section_table + SECTION_HEADER_SIZE * k
+            name = data[header:header + 8].rstrip(b"\0").decode("latin-1")
+            virtual_size, rva, file_size, file_offset = struct.unpack_from("<IIII", data, header + 8)
+            characteristics, = struct.unpack_from("<I", data, header + 36)
+            self.sections.append((name, self.base + rva, virtual_size, file_offset, file_size, characteristics))
+        # the executable sections, except .bind: the DRM stub
+        self.code = [section for section in self.sections
+                     if section[5] & IMAGE_SCN_MEM_EXECUTE and section[0] != ".bind"]
+        self.text_lo = min(section[1] for section in self.code)
+        self.text_hi = max(section[1] + section[2] for section in self.code)
         self.iat = {}        # slot VA -> "dll!name" or "dll!#ord"
         self.imports = []    # (dll, name, slot)
         self.read_imports()
         self.exports = {}
         self.tls = None
 
-    def is_code(self, a):
-        return any(va <= a < va + vs for _, va, vs, _, _, _ in self.code)
+    def is_code(self, address):
+        return any(va <= address < va + vsize for _, va, vsize, _, _, _ in self.code)
 
-    def code_end(self, a):
-        for _, va, vs, _, _, _ in self.code:
-            if va <= a < va + vs: return va + vs
-        return a
+    def code_end(self, address):
+        for _, va, vsize, _, _, _ in self.code:
+            if va <= address < va + vsize:
+                return va + vsize
+        return address
 
-    def off(self, a):
-        for _, va, vs, fo, fs, _ in self.sections:
-            if va <= a < va + max(vs, fs):
-                if a - va >= fs: return None   # zero-fill tail
-                return fo + a - va
-        raise KeyError(a)
+    def off(self, address):
+        """The file offset of a virtual address; None in a section's zero-filled tail."""
+        for _, va, vsize, file_offset, file_size, _ in self.sections:
+            if va <= address < va + max(vsize, file_size):
+                if address - va >= file_size:
+                    return None
+                return file_offset + address - va
+        raise KeyError(address)
 
-    def read(self, a, n):
+    def read(self, address, length):
         out = bytearray()
-        while n > 0:
-            o = self.off(a)
-            sec = next(s for s in self.sections if s[1] <= a < s[1] + max(s[2], s[4]))
-            chunk = min(n, sec[1] + max(sec[2], sec[4]) - a)
-            if o is None: out += bytes(chunk)
+        while length > 0:
+            offset = self.off(address)
+            section = next(section for section in self.sections
+                           if section[1] <= address < section[1] + max(section[2], section[4]))
+            _, va, vsize, _, file_size, _ = section
+            chunk = min(length, va + max(vsize, file_size) - address)
+            if offset is None:
+                out += bytes(chunk)
             else:
-                avail = max(0, min(chunk, sec[1] + sec[4] - a))
-                out += self.data[o:o + avail] + bytes(chunk - avail)
-            a += chunk; n -= chunk
+                in_file = max(0, min(chunk, va + file_size - address))
+                out += self.data[offset:offset + in_file] + bytes(chunk - in_file)
+            address += chunk
+            length -= chunk
         return bytes(out)
 
-    def u32(self, a):
-        return struct.unpack("<I", self.read(a, 4))[0]
+    def u32(self, address):
+        return struct.unpack("<I", self.read(address, 4))[0]
 
-    def cstr(self, a):
-        o = self.off(a); e = self.data.index(b"\0", o)
-        return self.data[o:e].decode("latin-1")
+    def cstr(self, address):
+        start = self.off(address)
+        end = self.data.index(b"\0", start)
+        return self.data[start:end].decode("latin-1")
 
     def read_imports(self):
         rva, size = self.dirs[1]
-        if not rva: return
-        a = self.base + rva
+        if not rva:
+            return
+        descriptor = self.base + rva
         while True:
-            ilt, _, _, name, iat = struct.unpack("<IIIII", self.read(a, 20))
-            if not name: break
-            dll = self.cstr(self.base + name)
+            lookup_table, _, _, name_rva, iat = struct.unpack("<IIIII", self.read(descriptor, IMPORT_DESCRIPTOR_SIZE))
+            if not name_rva:
+                break
+            dll = self.cstr(self.base + name_rva)
             k = 0
-            src = ilt or iat
+            names_table = lookup_table or iat
             while True:
-                v = self.u32(self.base + src + 4 * k)
-                if not v: break
+                entry = self.u32(self.base + names_table + 4 * k)
+                if not entry:
+                    break
                 slot = self.base + iat + 4 * k
-                n = "#%d" % (v & 0xFFFF) if v & 0x80000000 else self.cstr(self.base + v + 2)
-                self.iat[slot] = "%s!%s" % (dll, n)
-                self.imports.append((dll, n, slot))
+                if entry & IMPORT_BY_ORDINAL:
+                    name = "#%d" % (entry & 0xFFFF)
+                else:
+                    name = self.cstr(self.base + entry + 2)   # skip the hint
+                self.iat[slot] = "%s!%s" % (dll, name)
+                self.imports.append((dll, name, slot))
                 k += 1
-            a += 20
+            descriptor += IMPORT_DESCRIPTOR_SIZE
 
-    def writable(self, a):
-        for _, va, vs, _, fs, ch in self.sections:
-            if va <= a < va + max(vs, fs): return bool(ch & 0x80000000)
+    def writable(self, address):
+        for _, va, vsize, _, file_size, characteristics in self.sections:
+            if va <= address < va + max(vsize, file_size):
+                return bool(characteristics & IMAGE_SCN_MEM_WRITE)
         return True

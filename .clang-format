@@ -1,0 +1,27 @@
+# The framework's C style (CONTRIBUTING.md): one statement per line, 4-space indent, 120 columns.
+# For rewriting old code to it; a change to existing code still only reformats the lines it touches.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ObjCBlockIndentWidth: 4
+ColumnLimit: 120
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: true
+BreakBeforeBraces: Attach
+IndentCaseLabels: false
+PointerAlignment: Right
+SpacesBeforeTrailingComments: 3
+ReflowComments: false
+SortIncludes: Never
+AlignTrailingComments: false
+AlignConsecutiveMacros: false
+AlignOperands: true
+AlignAfterOpenBracket: Align
+BinPackArguments: true
+BinPackParameters: true
+Cpp11BracedListStyle: false
+IndentPPDirectives: None
+MaxEmptyLinesToKeep: 1

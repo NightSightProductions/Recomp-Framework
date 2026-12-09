@@ -7,64 +7,110 @@
 #import <Metal/Metal.h>
 #include "d3d9_internal.h"
 
+// the version token of a vs/ps 2.x or 3.x shader
+static int is_shader_version(uint32_t token) {
+    uint32_t kind = token >> 16;
+    uint32_t major = (token >> 8) & 0xFF;
+    uint32_t minor = token & 0xFF;
+    return (kind == 0xFFFE || kind == 0xFFFF) && (major == 2 || major == 3) && (minor == 0 || minor == 1);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc < 2) { fprintf(stderr, "usage: %s FILE [--dump DIR] [--verbose]\n", argv[0]); return 2; }
-        const char *dump = NULL; int verbose = 0;
+        if (argc < 2) {
+            fprintf(stderr, "usage: %s FILE [--dump DIR] [--verbose]\n", argv[0]);
+            return 2;
+        }
+        const char *dump = NULL;
+        int verbose = 0;
         for (int i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
-            else if (!strcmp(argv[i], "--verbose")) verbose = 1;
+            if (!strcmp(argv[i], "--dump") && i + 1 < argc)
+                dump = argv[++i];
+            else if (!strcmp(argv[i], "--verbose"))
+                verbose = 1;
         }
         NSData *data = [NSData dataWithContentsOfFile:@(argv[1])];
-        if (!data) { fprintf(stderr, "can't read %s\n", argv[1]); return 1; }
-        const uint8_t *b = data.bytes; size_t n = data.length;
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        int found = 0, translated = 0, compiled = 0, seen_dup = 0;
+        if (!data) {
+            fprintf(stderr, "can't read %s\n", argv[1]);
+            return 1;
+        }
+        const uint8_t *bytes = data.bytes;
+        size_t size = data.length;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        int found = 0;
+        int translated = 0;
+        int compiled = 0;
+        int duplicates = 0;
         NSMutableSet *hashes = [NSMutableSet set];
         NSMutableDictionary<NSString *, NSNumber *> *errors = [NSMutableDictionary dictionary];
-        for (size_t off = 0; off + 8 <= n; off++) {
-            uint32_t v; memcpy(&v, b + off, 4);
-            uint32_t hi = v >> 16, mj = (v >> 8) & 0xFF, mn = v & 0xFF;
-            if (!((hi == 0xFFFE || hi == 0xFFFF) && (mj == 2 || mj == 3) && (mn == 0 || mn == 1))) continue;
-            size_t max = (n - off) / 4;
-            uint32_t *tok = malloc(max * 4 > (1u << 20) ? (1u << 20) : max * 4);
-            size_t cap = max > (1u << 18) ? (1u << 18) : max;
-            memcpy(tok, b + off, cap * 4);
-            size_t len = d3d9_shader_length(tok, cap);
-            if (!len) { free(tok); continue; }
+        for (size_t offset = 0; offset + 8 <= size; offset++) {
+            uint32_t version;
+            memcpy(&version, bytes + offset, 4);
+            if (!is_shader_version(version))
+                continue;
+            int pixel_shader = (version >> 16) == 0xFFFF;
+            size_t tokens_left = (size - offset) / 4;
+            uint32_t *tokens = malloc(tokens_left * 4 > (1u << 20) ? (1u << 20) : tokens_left * 4);
+            size_t capacity = tokens_left > (1u << 18) ? (1u << 18) : tokens_left;
+            memcpy(tokens, bytes + offset, capacity * 4);
+            size_t length = d3d9_shader_length(tokens, capacity);
+            if (!length) {
+                free(tokens);
+                continue;
+            }
             found++;
             ShaderInfo info;
-            if (!d3d9_translate_shader(tok, len, &info)) {
-                NSString *k = @(info.error); errors[k] = @(errors[k].intValue + 1);
-                if (verbose) printf("0x%zx %s: translate: %s\n", off, hi == 0xFFFF ? "ps" : "vs", info.error);
-                free(tok); off += len * 4 - 1; continue;
+            if (!d3d9_translate_shader(tokens, length, &info)) {
+                NSString *error = @(info.error);
+                errors[error] = @(errors[error].intValue + 1);
+                if (verbose)
+                    printf("0x%zx %s: translate: %s\n", offset, pixel_shader ? "ps" : "vs", info.error);
+                free(tokens);
+                offset += length * 4 - 1;
+                continue;
             }
             translated++;
-            if ([hashes containsObject:@(info.hash)]) { seen_dup++; free(info.msl); free(tok); off += len * 4 - 1; continue; }
+            if ([hashes containsObject:@(info.hash)]) {
+                duplicates++;
+                free(info.msl);
+                free(tokens);
+                offset += length * 4 - 1;
+                continue;
+            }
             [hashes addObject:@(info.hash)];
-            char *src = info.stage ? d3d9_ps_source(&info) : d3d9_vs_source(&info, NULL, NULL);
-            NSError *err = nil;
-            MTLCompileOptions *opt = [MTLCompileOptions new];
-            id<MTLLibrary> lib = [dev newLibraryWithSource:@(src) options:opt error:&err];
-            if (lib && [lib newFunctionWithName:info.stage ? @"ps_main" : @"vs_main"]) compiled++;
+            char *source = info.stage ? d3d9_ps_source(&info) : d3d9_vs_source(&info, NULL, NULL);
+            NSError *compile_error = nil;
+            MTLCompileOptions *options = [MTLCompileOptions new];
+            id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:options error:&compile_error];
+            if (library && [library newFunctionWithName:info.stage ? @"ps_main" : @"vs_main"])
+                compiled++;
             else {
-                NSString *msg = err.localizedDescription ?: @"no function";
-                NSRange r = [msg rangeOfString:@"error: "];
-                NSString *k = r.location != NSNotFound ? [[msg substringFromIndex:r.location] componentsSeparatedByString:@"\n"][0] : msg;
-                errors[k] = @(errors[k].intValue + 1);
-                if (verbose) printf("0x%zx %s %08x: compile: %s\n", off, info.stage ? "ps" : "vs", info.hash, k.UTF8String);
+                NSString *message = compile_error.localizedDescription ?: @"no function";
+                // count each error by its first line
+                NSRange error_start = [message rangeOfString:@"error: "];
+                NSString *error =
+                    error_start.location != NSNotFound ? [[message substringFromIndex:error_start.location]
+                                                             componentsSeparatedByString:@"\n"][0] : message;
+                errors[error] = @(errors[error].intValue + 1);
+                if (verbose)
+                    printf("0x%zx %s %08x: compile: %s\n", offset, info.stage ? "ps" : "vs", info.hash,
+                           error.UTF8String);
                 if (dump) {
-                    NSString *p = [NSString stringWithFormat:@"%s/%s_%08x.metal", dump, info.stage ? "ps" : "vs", info.hash];
-                    [@(src) writeToFile:p atomically:NO encoding:NSUTF8StringEncoding error:nil];
+                    NSString *path =
+                        [NSString stringWithFormat:@"%s/%s_%08x.metal", dump, info.stage ? "ps" : "vs", info.hash];
+                    [@(source) writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
                 }
             }
-            free(src); free(info.msl); free(tok);
-            off += len * 4 - 1;
+            free(source);
+            free(info.msl);
+            free(tokens);
+            offset += length * 4 - 1;
         }
-        printf("shaders found %d, translated %d (%d duplicates), unique compiled %d of %lu\n",
-               found, translated, seen_dup, compiled, (unsigned long)hashes.count);
+        printf("shaders found %d, translated %d (%d duplicates), unique compiled %d of %lu\n", found, translated,
+               duplicates, compiled, (unsigned long)hashes.count);
         NSArray *keys = [errors keysSortedByValueUsingSelector:@selector(compare:)];
-        for (NSString *k in keys.reverseObjectEnumerator) printf("  %5d  %s\n", errors[k].intValue, k.UTF8String);
+        for (NSString *error in keys.reverseObjectEnumerator)
+            printf("  %5d  %s\n", errors[error].intValue, error.UTF8String);
         return compiled == (int)hashes.count && errors.count == 0 ? 0 : 1;
     }
 }

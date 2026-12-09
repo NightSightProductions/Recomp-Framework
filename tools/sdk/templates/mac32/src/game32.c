@@ -1,0 +1,54 @@
+// @NAME@ on Recomp-Framework's mac32 target: settings and the hooks the host calls (see
+// framework/mac32/runtime/game32.h). The hooks usually call the engine's own C entry points (the ones the original
+// app's Cocoa code called), found by name with guest_func("_Symbol") and called with guest_call(c, addr, nargs, args).
+#include "game32.h"
+#include "tables.h"
+
+const Rt32Game rt32_game = {
+    .name = "@NAME@",
+    .app_bundle = "@APP_BUNDLE@",
+    .exe_name = "@EXE@",
+    .steam_folder = "@STEAM_FOLDER@",
+    .prefs_domain = "@PREFS_DOMAIN@",   // the original app's bundle ID, so settings are shared with it
+    .support_dir = "@SLUG@",
+    .log_name = "@APP_NAME@-recomp",
+    .width = 1024,
+    .height = 768,
+    @EXE_SHA_LINE@
+    // opt-in (see game32.h): .gl_fast_buffers = 1, .gl_invariant_position = 1, .metalfx = 1, .cf_release = 1
+};
+
+static uint32_t call_engine(CPU *c, const char *symbol) {
+    return guest_call(c, guest_func(symbol), 0, NULL);
+}
+
+// Replace "_Engine_Start" and "_Engine_Frame" with the engine's own entry points.
+int game32_start(CPU *c) {
+    return (call_engine(c, "_Engine_Start") & 0xFF) != 0;
+}
+void game32_window_size(CPU *c, float *width, float *height) {
+    *width = 1024;
+    *height = 768;
+}
+int game32_windowed(CPU *c) {
+    return 1;
+}
+void game32_frame(CPU *c) {
+    call_engine(c, "_Engine_Frame");
+}
+int game32_quit_requested(CPU *c) {
+    return 0;
+}
+void game32_mouse_move(CPU *c, float x, float y) {
+}
+void game32_mouse_button(CPU *c, int button, int down, int clicks) {
+}
+void game32_wheel(CPU *c, int delta) {
+}
+void game32_key(CPU *c, int down, uint32_t character, uint32_t modifiers) {
+}
+void game32_modifier(CPU *c, int which, int down) {
+}
+
+// Engine functions replaced natively are listed in hle.txt and defined here as H_<name>(CPU *c), for example the
+// engine's present call:  void H_RenderPresent(CPU *c) { host_present(); }

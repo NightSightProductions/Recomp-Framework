@@ -1,0 +1,155 @@
+diff --git a/src/util/wsi_host.hpp b/src/util/wsi_host.hpp
+new file mode 100644
+index 0000000..b72f2e7
+--- /dev/null
++++ b/src/util/wsi_host.hpp
+@@ -0,0 +1,41 @@
++/*
++ * Recomp-Framework: DXMT's native build has no window system of its own ("headless"). The program
++ * that loads it can stand in for one by exporting the functions below. Each is looked up by name
++ * when it is first needed; where the program doesn't have it, the headless answer is given.
++ *
++ * A window and a monitor are the HWND and HMONITOR the program itself uses. The functions that
++ * return int return 0 for a window or monitor they don't know.
++ */
++
++#pragma once
++
++#include <dlfcn.h>
++#include <cstdint>
++
++namespace dxmt::wsi::host {
++
++/* int dxmt_host_window_size(window, width, height): the size of what the window draws, in pixels */
++using WindowSize = int (*)(void *window, uint32_t *width, uint32_t *height);
++
++/* void *dxmt_host_window_monitor(window): the monitor the window is on */
++using WindowMonitor = void *(*)(void *window);
++
++/* void *dxmt_host_monitor(index): the monitors, the primary one first; NULL past the last */
++using Monitor = void *(*)(uint32_t index);
++
++/* int dxmt_host_monitor_number(monitor): 1 for the primary monitor, as in \\.\DISPLAY1 */
++using MonitorNumber = int (*)(void *monitor);
++
++/* int dxmt_host_monitor_rect(monitor, rect): left, top, right, bottom on the desktop, in pixels */
++using MonitorRect = int (*)(void *monitor, int32_t rect[4]);
++
++/* int dxmt_host_monitor_mode(monitor, number, width, height, hertz): the monitor's mode `number`
++ * counted from 0, or its current one for ENUM_CURRENT_SETTINGS and ENUM_REGISTRY_SETTINGS */
++using MonitorMode = int (*)(void *monitor, uint32_t number, uint32_t *width, uint32_t *height, uint32_t *hertz);
++
++template <typename Function>
++Function find(const char *name) {
++  return reinterpret_cast<Function>(dlsym(RTLD_DEFAULT, name));
++}
++
++} // namespace dxmt::wsi::host
+diff --git a/src/util/wsi_monitor_headless.cpp b/src/util/wsi_monitor_headless.cpp
+index 2aaa61c..57bed1a 100644
+--- a/src/util/wsi_monitor_headless.cpp
++++ b/src/util/wsi_monitor_headless.cpp
+@@ -9,28 +9,54 @@
+  */
+ 
+ #include "wsi_monitor.hpp"
++#include "wsi_host.hpp"
++
++#include <cwchar>
+ 
+ namespace dxmt::wsi {
+ 
+-HMONITOR getDefaultMonitor() {
+-  return nullptr;
++HMONITOR enumMonitors(uint32_t index) {
++  static auto host_monitor = host::find<host::Monitor>("dxmt_host_monitor");
++  return host_monitor ? (HMONITOR)host_monitor(index) : nullptr;
+ }
+ 
+-HMONITOR enumMonitors(uint32_t index) {
+-  return nullptr;
++HMONITOR getDefaultMonitor() {
++  return enumMonitors(0);
+ }
+ 
+ bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) {
+-  return false;
++  static auto host_monitor_number = host::find<host::MonitorNumber>("dxmt_host_monitor_number");
++  int number = host_monitor_number ? host_monitor_number(hMonitor) : 0;
++  if (number <= 0)
++    return false;
++  std::swprintf(Name, 32, L"\\\\.\\DISPLAY%d", number);
++  return true;
+ }
+ 
+ bool getDesktopCoordinates(HMONITOR hMonitor, RECT *pRect) {
+-  return false;
++  static auto host_monitor_rect = host::find<host::MonitorRect>("dxmt_host_monitor_rect");
++  int32_t rect[4];
++  if (!host_monitor_rect || !host_monitor_rect(hMonitor, rect))
++    return false;
++  pRect->left = rect[0];
++  pRect->top = rect[1];
++  pRect->right = rect[2];
++  pRect->bottom = rect[3];
++  return true;
+ }
+ 
+ static inline bool retrieveDisplayMode(HMONITOR hMonitor, DWORD modeNumber,
+                                        WsiMode *pMode) {
+-  return false;
++  static auto host_monitor_mode = host::find<host::MonitorMode>("dxmt_host_monitor_mode");
++  uint32_t width, height, hertz;
++  if (!host_monitor_mode || !host_monitor_mode(hMonitor, modeNumber, &width, &height, &hertz))
++    return false;
++  pMode->width = width;
++  pMode->height = height;
++  pMode->refreshRate = WsiRational{hertz, 1};
++  pMode->bitsPerPixel = 32;
++  pMode->interlaced = false;
++  return true;
+ }
+ 
+ bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode *pMode) {
+diff --git a/src/util/wsi_window_headless.cpp b/src/util/wsi_window_headless.cpp
+index 382e150..2b45ba8 100644
+--- a/src/util/wsi_window_headless.cpp
++++ b/src/util/wsi_window_headless.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "wsi_window.hpp"
+ #include "wsi_monitor.hpp"
++#include "wsi_host.hpp"
+ 
+ #include "util_string.hpp"
+ #include "log/log.hpp"
+@@ -17,11 +18,17 @@
+ namespace dxmt::wsi {
+ 
+ void getWindowSize(HWND hWindow, uint32_t *pWidth, uint32_t *pHeight) {
++  static auto host_window_size = host::find<host::WindowSize>("dxmt_host_window_size");
++  uint32_t width = 1024;
++  uint32_t height = 1024;
++  if (host_window_size)
++    host_window_size(hWindow, &width, &height);
++
+   if (pWidth)
+-    *pWidth = 1024;
++    *pWidth = width;
+ 
+   if (pHeight)
+-    *pHeight = 1024;
++    *pHeight = height;
+ }
+ 
+ void resizeWindow(HWND hWindow, DXMTWindowState *pState, uint32_t width,
+@@ -48,7 +55,8 @@ bool restoreDisplayMode(HMONITOR hMonitor) {
+ }
+ 
+ HMONITOR getWindowMonitor(HWND hWindow) {
+-  return 0;
++  static auto host_window_monitor = host::find<host::WindowMonitor>("dxmt_host_window_monitor");
++  return host_window_monitor ? (HMONITOR)host_window_monitor(hWindow) : 0;
+ }
+ 
+ bool isWindow(HWND hWindow) { return true; }
