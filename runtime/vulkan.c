@@ -118,6 +118,51 @@ static void add_name(const char **list, uint32_t *n, uint32_t max, const char *e
     if (*n < max) list[(*n)++] = e;
 }
 
+// ---------------- device extensions ----------------
+static PFN_vkEnumerateDeviceExtensionProperties p_vkEnumerateDeviceExtensionProperties;
+// Extensions a translated DXVK requires that this driver may lack. VK_KHR_pipeline_library defines
+// no commands (pipeline libraries only become usable through VK_EXT_graphics_pipeline_library, which
+// stays disabled), so advertising it costs nothing; DXVK 2.7 refuses the whole device without it.
+static const char *g_fake_device_exts[] = { "VK_KHR_pipeline_library", NULL };
+
+void I_vulkan_1_dll_vkEnumerateDeviceExtensionProperties(CPU *c) {
+    VK_LOAD(vkEnumerateDeviceExtensionProperties, RET((uint32_t)VK_ERROR_EXTENSION_NOT_PRESENT););
+    VkPhysicalDevice pd = (VkPhysicalDevice)PTR(A0);
+    uint32_t *count = PTR(A2);
+    VkExtensionProperties *props = PTR(A3);
+    uint32_t n = 0;
+    VkResult r = p_vkEnumerateDeviceExtensionProperties(pd, NULL, &n, NULL);
+    if (r != VK_SUCCESS || !count) { RET((uint32_t)r); return; }
+    VkExtensionProperties *av = calloc(n + 8, sizeof *av);
+    if (n) r = p_vkEnumerateDeviceExtensionProperties(pd, NULL, &n, av);
+    uint32_t total = n;
+    for (int k = 0; g_fake_device_exts[k]; k++)
+        if (!has_ext(av, n, g_fake_device_exts[k])) {
+            snprintf(av[total].extensionName, VK_MAX_EXTENSION_NAME_SIZE, "%s", g_fake_device_exts[k]);
+            av[total].specVersion = 1;
+            total++;
+        }
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        rt_log("[vulkan] device enumeration: driver has %u extensions\n", n);
+        for (uint32_t i = 0; i < n; i++) rt_log("[vulkan] driver device extension: %s (%u)\n", av[i].extensionName, av[i].specVersion);
+        for (int k = 0; g_fake_device_exts[k]; k++)
+            if (!has_ext(av, n, g_fake_device_exts[k])) rt_log("[vulkan] faked device extension: %s\n", g_fake_device_exts[k]);
+    }
+    if (props) {
+        uint32_t out = *count < total ? *count : total;
+        memcpy(props, av, out * sizeof *props);
+        *count = out;
+        free(av);
+        RET(out >= total ? (uint32_t)VK_SUCCESS : (uint32_t)VK_INCOMPLETE);
+        return;
+    }
+    *count = total;
+    free(av);
+    RET((uint32_t)VK_SUCCESS);
+}
+
 // ---------------- instance ----------------
 static PFN_vkEnumerateInstanceExtensionProperties p_vkEnumerateInstanceExtensionProperties;
 static PFN_vkCreateInstance p_vkCreateInstance;
@@ -225,6 +270,25 @@ void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(CPU *c) {
     VkPhysicalDeviceFeatures2 *f = PTR(A1);
     p_vkGetPhysicalDeviceFeatures2((VkPhysicalDevice)PTR(A0), f);
     if (f) fake_features(&f->features);
+    // Features in the pNext chain for extensions the driver lacks but a translated DXVK requires
+    // (RT_VK_NO_FAKE=1: as the driver has them). Vulkan struct layouts are host/guest identical.
+    static int off = -1; if (off < 0) off = getenv("RT_VK_NO_FAKE") != NULL;
+    if (!f || off) return;
+    for (VkBaseOutStructure *s = f->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
+            VkPhysicalDeviceRobustness2FeaturesEXT *r = (VkPhysicalDeviceRobustness2FeaturesEXT *)s;
+            if (!r->robustBufferAccess2) { r->robustBufferAccess2 = VK_TRUE; rt_log("[vulkan] faked feature: robustBufferAccess2\n"); }
+            if (!r->nullDescriptor)       { r->nullDescriptor = VK_TRUE;       rt_log("[vulkan] faked feature: nullDescriptor\n"); }
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR) {
+            VkPhysicalDeviceMaintenance5FeaturesKHR *m = (VkPhysicalDeviceMaintenance5FeaturesKHR *)s;
+            if (!m->maintenance5) { m->maintenance5 = VK_TRUE; rt_log("[vulkan] faked feature: maintenance5\n"); }
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            VkPhysicalDeviceVulkan13Features *v = (VkPhysicalDeviceVulkan13Features *)s;
+            if (!v->synchronization2) { v->synchronization2 = VK_TRUE; rt_log("[vulkan] faked feature: synchronization2\n"); }
+        }
+    }
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2KHR(CPU *c) { I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(c); }
 

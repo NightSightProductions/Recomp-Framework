@@ -828,6 +828,9 @@ void I_user32_dll_RealChildWindowFromPoint(CPU *c) { RET(A0); }
 // ---------------- activation / focus / capture ----------------
 void I_user32_dll_GetActiveWindow(CPU *c) { RET(g_active); }
 void I_user32_dll_GetForegroundWindow(CPU *c) { RET(g_active); }
+// FindWindowA/W(class, title): only the game's own window is known; report none matching
+void I_user32_dll_FindWindowA(CPU *c) { RET(0); }
+void I_user32_dll_FindWindowW(CPU *c) { RET(0); }
 void I_user32_dll_GetFocus(CPU *c) { RET(g_focus); }
 uint64_t win_focus(void) { return g_focus ? g_focus : g_active; }   // rawinput.c: where packets without a target window go
 static uint64_t activate(uint64_t h) {

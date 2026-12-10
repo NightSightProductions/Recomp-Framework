@@ -27,6 +27,8 @@ APP_DISPLAY ?= $(APP_NAME)
 BUNDLE_ID ?= com.example.game-recomp
 APP_CATEGORY ?= public.app-category.games
 APP_FLAGS ?=
+GAME_DATA ?=                # --game-data SRC[=name]: bundle a self-contained game folder into the app
+APP_SIGN  ?=                # --sign full|code|none (empty: make_app.py default, full)
 GAME_SRC  ?= game.c
 NATIVE    ?=
 PATCHES   ?=
@@ -69,6 +71,12 @@ TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(
 gen:
 	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
 
+# Imports the runtime does not implement (they would call unimpl_import): see tools/precheck.py.
+# Run `make gen` (and any gen-<module>) first so translated modules are counted. --strict fails the build.
+PRECHECK_FLAGS ?=
+precheck:
+	$(PYTHON) $(FW)/tools/precheck.py $(GAME_EXE) --framework $(FW) --project "$(CURDIR)" $(PRECHECK_FLAGS)
+
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
 $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(FW)/runtime/cpu.h $(FW)/runtime/tables.h
@@ -80,7 +88,8 @@ $(BUILD)/libgame.a: $(GEN_OBJ)
 # ---- runtime ----
 FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
           system.c dinput.c sockets.c wasapi.c fiber.c user32.c steam.c native.c spvfix.c setjmp.c xreverb.c \
-          ucrt.c ucrt_stdio.c vcruntime.c msvcp.c cxxeh.c schannel.c iocp.c rawinput.c apiset.c crypt32.c
+          ucrt.c ucrt_stdio.c vcruntime.c msvcp.c cxxeh.c schannel.c iocp.c rawinput.c apiset.c crypt32.c wbem.c \
+          gamepad_identity.c oleaut32.c d3dx11.c
 # OpenSSL (static, Homebrew's openssl@3) for crypt32.c's certificates and Schannel's DTLS; without it they report
 # "not supported"
 OPENSSL ?= $(firstword $(wildcard /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3))
@@ -106,14 +115,14 @@ $(BUILD)/game/%.o: %.c $(FW_HDR)
 
 # The guest image range is reserved inside the executable as zero-fill segments (rt.c): the exe at its
 # preferred base 0x140000000, translated DLLs at 0x160000000 (rebased: 0x180000000 is the arm64 shared cache's range).
-LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-segaddr,__GUESTDLL,0x160000000 \
+LDFLAGS ?= $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-segaddr,__GUESTDLL,0x160000000 \
            -framework CoreGraphics -framework CoreFoundation -framework AppKit -framework QuartzCore \
            -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics -framework Metal \
            -framework OpenGL -framework IOSurface -framework Security -framework IOKit
 
-$(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(FW)/runtime/boot-Info.plist
+$(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(FW)/runtime/boot-Info.plist $(VKD3D_SHADER_LIB)
 	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,$(FW)/runtime/boot-Info.plist $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
-	    $(BUILD)/libgame.a $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),-Wl,-force_load,$(l)) $(OPENSSL_LIBS) -o $@
+	    $(BUILD)/libgame.a $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),-Wl,-force_load,$(l)) $(OPENSSL_LIBS) $(VKD3D_SHADER_LIB) -o $@
 boot: $(BUILD)/boot
 # the runtime alone (no translated game): a quick compile check
 runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
@@ -122,7 +131,8 @@ runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
 app: $(BUILD)/boot
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/boot $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" \
-	    --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) $(APP_FLAGS)
+	    --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
+	    $(if $(GAME_DATA),--game-data "$(GAME_DATA)") $(if $(APP_SIGN),--sign $(APP_SIGN)) $(APP_FLAGS)
 
 # ---- Vulkan thunks (generated from the Vulkan headers) ----
 $(FW)/runtime/vk_thunks.h: $(FW)/tools/gen_vk.py $(FW)/third_party/vulkan/include/vulkan/vulkan_core.h
@@ -140,11 +150,15 @@ fuzz:
 	$(PYTHON) $(FW)/tests/insn_fuzz.py $(GAME_EXE) --trials 96
 
 include $(FW)/kosmickrisp.mk
+# HLSL -> D3D bytecode compiler (vkd3d-shader), for D3DX11CompileFromMemory (runtime/d3dx11.c)
+include $(FW)/win32/shader.mk
+$(BUILD)/fw/d3dx11.o: CFLAGS += -I$(VKD3D_SHADER_SRC)/include
+$(BUILD)/fw/d3dx11.o: $(VKD3D_SHADER_LIB)
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: gen boot runtime app fuzz kosmickrisp clean pgo-merge
+.PHONY: gen precheck boot runtime app fuzz kosmickrisp clean pgo-merge
 
 # ---- extra translated DLLs (game DLLs that contain code) ----
 # $(call MODULE_RULES,name,dll,dir,extra translator options,extra cflags) defines `gen-<name>` and

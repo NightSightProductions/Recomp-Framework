@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "handles.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <errno.h>
 #include <mach/mach_time.h>
@@ -374,13 +375,17 @@ void I_kernel32_dll_FlsGetValue(CPU *c) { I_kernel32_dll_TlsGetValue(c); }
 void I_kernel32_dll_FlsSetValue(CPU *c) { I_kernel32_dll_TlsSetValue(c); }
 void I_kernel32_dll_FlushProcessWriteBuffers(CPU *c) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 void I_kernel32_dll_GetCurrentProcessorNumber(CPU *c) { RET(0); }
+// GetCurrentProcessorNumberEx(PROCESSOR_NUMBER *{ WORD Group; BYTE Number; BYTE Reserved }): always processor 0
+void I_kernel32_dll_GetCurrentProcessorNumberEx(CPU *c) { if (A0) memset(PTR(A0), 0, 4); }
 
 // ---------------- threads ----------------
 typedef struct { CPU *cpu; uint64_t start, param; HObj *obj; uint64_t handle; } ThreadStart;
+static __thread HObj *t_thread_obj;   // this thread's object, marked exited by ExitThread
 static void *thread_main(void *p) {
     ThreadStart *ts = p;
     rt_thread_signals();
     rt_set_cur(ts->cpu);
+    t_thread_obj = ts->obj;          // ExitThread signals this object
     h_lock(); while (ts->obj->suspended) pthread_cond_wait(&hcv, &hmu); h_unlock();
     uint64_t a[1] = { ts->param };
     uint64_t r = guest_call(ts->cpu, ts->start, 1, a);
@@ -389,7 +394,7 @@ static void *thread_main(void *p) {
 }
 static __thread uint64_t self_handle;
 uint64_t thread_self_handle(void) {
-    if (!self_handle) { HObj *o = h_alloc(HT_THREAD); o->tid = rt_thread_id(); o->pt = pthread_self(); self_handle = h_new(o); }
+    if (!self_handle) { HObj *o = h_alloc(HT_THREAD); o->tid = rt_thread_id(); o->pt = pthread_self(); self_handle = h_new(o); if (!t_thread_obj) t_thread_obj = o; }
     return self_handle;
 }
 // A guest thread running start(param): its handle (0 on failure), and its id in *tid. Also std::thread (_Thrd_start).
@@ -419,6 +424,90 @@ void I_kernel32_dll_CreateThread(CPU *c) {
     if (h && ptid) wr32(ptid, tid);
     RET(h);
 }
+// CreateRemoteThreadEx(process, attrs, stack, start, param, flags, attrsList, *tid): in-process only
+void I_kernel32_dll_CreateRemoteThreadEx(CPU *c) {
+    uint32_t tid = 0; uint64_t ptid = AN(7);
+    uint64_t h = rt_create_thread(A2 ? A2 : (1u << 20), A3, AN(4), (uint32_t)AN(5), &tid);
+    if (h && ptid) wr32(ptid, tid);
+    RET(h);
+}
+// RegisterWaitForSingleObject(*newWait, handle, WAITORTIMERCALLBACK cb, ctx, ms, flags): a host thread waits
+// for the guest handle and runs cb(ctx, FALSE) on a fresh guest CPU (ConcRT's scheduler uses this to unblock).
+typedef struct { uint64_t obj, cb, ctx; } WaitReg;
+static void *waitreg_main(void *p) {
+    WaitReg *w = p;
+    if (w->obj) { uint64_t h = w->obj; h_wait(1, &h, 0, 0xFFFFFFFFu); }
+    CPU *c = cpu_new(1u << 20);
+    rt_thread_signals(); rt_set_cur(c);
+    uint64_t a[2] = { w->ctx, 0 };
+    guest_call(c, w->cb, 2, a);
+    free(w);
+    return NULL;
+}
+static uint64_t waitreg_next = 0x5741495400000000ull;
+void I_kernel32_dll_RegisterWaitForSingleObject(CPU *c) {
+    WaitReg *w = calloc(1, sizeof *w);
+    w->obj = A1; w->cb = A2; w->ctx = A3;
+    if (A0) wr64(A0, ++waitreg_next);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t t; pthread_create(&t, &at, waitreg_main, w);
+    RET(1);
+}
+void I_kernel32_dll_UnregisterWait(CPU *c) { RET(1); }
+void I_kernel32_dll_UnregisterWaitEx(CPU *c) { RET(1); }
+void I_kernel32_dll_RegisterWaitForSingleObjectEx(CPU *c) { I_kernel32_dll_RegisterWaitForSingleObject(c); }
+
+// ---------------- timer queue (CreateTimerQueueTimer) ----------------
+// ConcRT's resource manager arms a timer queue; each timer runs WAITORTIMERCALLBACK cb(ctx, TRUE) on its own
+// guest CPU. One-shot when period is 0, repeating otherwise.
+typedef struct { uint64_t cb, ctx; uint32_t due, period; _Atomic int stop; } TQTimer;
+static void *tqt_main(void *p) {
+    TQTimer *t = p;
+    struct timespec ts;
+    if (t->due) { ts.tv_sec = t->due / 1000; ts.tv_nsec = (long)(t->due % 1000) * 1000000L; nanosleep(&ts, NULL); }
+    for (;;) {
+        if (atomic_load(&t->stop)) break;
+        CPU *c = cpu_new(1u << 20);
+        rt_thread_signals(); rt_set_cur(c);
+        uint64_t a[2] = { t->ctx, 1 };
+        guest_call(c, t->cb, 2, a);
+        if (atomic_load(&t->stop) || !t->period) break;
+        ts.tv_sec = t->period / 1000; ts.tv_nsec = (long)(t->period % 1000) * 1000000L; nanosleep(&ts, NULL);
+    }
+    free(t);
+    return NULL;
+}
+static uint64_t tq_next = 0x54494D5100000000ull;
+void I_kernel32_dll_CreateTimerQueue(CPU *c) { RET(++tq_next); }
+void I_kernel32_dll_CreateTimerQueueTimer(CPU *c) {
+    TQTimer *t = calloc(1, sizeof *t);
+    t->cb = A2; t->ctx = A3; t->due = (uint32_t)AN(4); t->period = (uint32_t)AN(5);
+    if (A0) wr64(A0, ++tq_next);
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th; pthread_create(&th, &at, tqt_main, t);
+    RET(1);
+}
+void I_kernel32_dll_ChangeTimerQueueTimer(CPU *c) { RET(1); }
+void I_kernel32_dll_DeleteTimerQueueTimer(CPU *c) { RET(1); }
+void I_kernel32_dll_DeleteTimerQueueEx(CPU *c) { RET(1); }
+void I_kernel32_dll_DeleteTimerQueue(CPU *c) { RET(1); }
+// User-Mode Scheduling: the ConcRT runtime resolves these while initialising and throws
+// scheduler_resource_allocation_error if any is missing; it only uses UMS when a policy asks, so stubs suffice.
+static uint64_t ums_next = 0x554D530000000000ull;
+void I_kernel32_dll_CreateUmsCompletionList(CPU *c) { if (A0) wr64(A0, ++ums_next); RET(1); }
+void I_kernel32_dll_CreateUmsThreadContext(CPU *c) { if (A0) wr64(A0, ++ums_next); RET(1); }
+void I_kernel32_dll_DeleteUmsCompletionList(CPU *c) { RET(1); }
+void I_kernel32_dll_DeleteUmsThreadContext(CPU *c) { RET(1); }
+void I_kernel32_dll_DequeueUmsCompletionListItems(CPU *c) { if (A2) wr64(A2, 0); RET(0); }
+void I_kernel32_dll_EnterUmsSchedulingMode(CPU *c) { RET(1); }
+void I_kernel32_dll_ExecuteUmsThread(CPU *c) { RET(1); }
+void I_kernel32_dll_GetCurrentUmsThread(CPU *c) { RET(0); }
+void I_kernel32_dll_GetNextUmsListItem(CPU *c) { RET(0); }
+void I_kernel32_dll_GetUmsCompletionListEvent(CPU *c) { if (A1) { HObj *o = h_alloc(HT_EVENT); o->manual = 0; o->state = 0; wr64(A1, h_new(o)); } RET(1); }
+void I_kernel32_dll_QueryUmsThreadInformation(CPU *c) { RET(0); }
+void I_kernel32_dll_SetUmsThreadInformation(CPU *c) { RET(0); }
+void I_kernel32_dll_UmsThreadYield(CPU *c) { RET(1); }
+void I_kernel32_dll_ExitUmsThread(CPU *c) { RET(1); }
 void I_kernel32_dll_OpenThread(CPU *c) {
     uint32_t tid = (uint32_t)A2; uint64_t h = 0;
     h_lock();
@@ -448,6 +537,9 @@ void I_kernel32_dll_GetPriorityClass(CPU *c) { RET(0x20); }
 void I_kernel32_dll_GetProcessAffinityMask(CPU *c) { if (A1) wr64(A1, rt_cpu_mask()); if (A2) wr64(A2, rt_cpu_mask()); RET(1); }
 void I_kernel32_dll_ExitThread(CPU *c) {
     rt_log("[win32] ExitThread(%u)\n", (unsigned)A0);
+    HObj *o = t_thread_obj;
+    if (!o) { thread_self_handle(); o = t_thread_obj; }
+    if (o) { h_lock(); o->state = 1; o->exit_code = (uint32_t)A0; h_wake(o); h_unlock(); }
     pthread_exit(NULL);
 }
 

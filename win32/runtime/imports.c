@@ -36,6 +36,48 @@ gfn rt_import_by_name(const char *dll, const char *name) {
     return NULL;
 }
 
+// Synthetic module handles identify shim libraries, not host dlopen handles.
+static char modules[128][260];
+static unsigned nmodules;
+static pthread_mutex_t module_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t load_module(const char *path) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
+    pthread_mutex_lock(&module_mu);
+    for (unsigned i = 0; i < nmodules; i++) if (!strcasecmp(modules[i], name)) {
+        pthread_mutex_unlock(&module_mu); return 0x70000000u + i * 0x10000;
+    }
+    int known = 0;
+    for (int i = 0; i < ngimports; i++) if (dll_match(gimports[i].name, name)) known = 1;
+    for (int i = 0; i < nextras; i++) if (dll_match(extras[i].dll, name)) known = 1;
+    if (!known || nmodules == 128) { pthread_mutex_unlock(&module_mu); LAST_ERROR = 126; return 0; }
+    unsigned i = nmodules++; snprintf(modules[i], sizeof modules[i], "%s", name);
+    pthread_mutex_unlock(&module_mu); return 0x70000000u + i * 0x10000;
+}
+uint32_t rt_shim_module(const char *name) { return load_module(name); }
+SHIM(kernel32_LoadLibraryExW, 3) {
+    if (!ARG(0) || ARG(1)) { LAST_ERROR = 87; return 0; }
+    char name[1024]; w_to_utf8(WSTR(0), name, sizeof name); return load_module(name);
+}
+SHIM(kernel32_LoadLibraryW, 1) {
+    if (!ARG(0)) { LAST_ERROR = 87; return 0; }
+    char name[1024]; w_to_utf8(WSTR(0), name, sizeof name); return load_module(name);
+}
+SHIM(kernel32_LoadLibraryA, 1) {
+    if (!ARG(0)) { LAST_ERROR = 87; return 0; }
+    return load_module(STR(0));
+}
+SHIM(kernel32_GetProcAddress, 2) {
+    uint32_t h = ARG(0), i = (h - 0x70000000u) / 0x10000;
+    if (h < 0x70000000u || (h & 0xffff) || i >= nmodules || ARG(1) <= 0xffff) {
+        LAST_ERROR = 127; return 0;
+    }
+    gfn fn = rt_import_by_name(modules[i], STR(1));
+    if (getenv("RT_TRACE_IMPORTS")) rt_log("[imports] %s!%s -> %s", modules[i], STR(1), fn ? "found" : "missing");
+    if (!fn) { LAST_ERROR = 127; return 0; }
+    return rt_host_fn(fn, STR(1));
+}
+
 // ---- UTF-16 helpers ----
 size_t w_len(const uint16_t *s) { size_t n = 0; if (s) while (s[n]) n++; return n; }
 void w_to_utf8(const uint16_t *s, char *out, size_t n) {
@@ -64,7 +106,7 @@ void utf8_to_w(const char *s, uint16_t *out, size_t n) {
     if (n) out[o] = 0;
 }
 
-RtGame32 rt_game = {"Game", "game.exe", "C:\\Games\\Game", "C:\\Users\\Player\\Documents", "orig.exe", 0};
+RtGame32 rt_game = {"Game", "game.exe", "C:\\Games\\Game", "C:\\Users\\Player\\Documents", "orig.exe", 0, 0};
 
 // ---- paths ----
 // Windows paths are in the game's ANSI code page; macOS file names must be UTF-8. Valid UTF-8 (ASCII included) is

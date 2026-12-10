@@ -1,20 +1,17 @@
 // Game controllers and COM: XInput (imported by ordinal) on the GameController framework (gamepad.m);
 // ole32's CoCreateInstance hands out the audio objects and reports "class not registered" for the rest.
 #include "rt.h"
+#include "gamepad.h"
 
 #define ERROR_DEVICE_NOT_CONNECTED 1167
 #define ERROR_EMPTY 4306
-
-int gamepad_state(int user, uint8_t out[16], int guide);
-int gamepad_connected(int user);
-int gamepad_rumble(int user, uint16_t left, uint16_t right);
-void gamepad_battery(int user, uint8_t *type, uint8_t *level);
 
 // ---------------- xinput1_4.dll ----------------
 // XInputGetState(user, XINPUT_STATE*); #100 XInputGetStateEx also reports the Guide button
 static void get_state(CPU *c, int guide) {
     uint8_t st[16];
     static int logged_call, logged_ok;
+    { static int n; if (n < 8 || (n % 3000) == 0) rt_log("[xinput] XInputGetState(user %u) call #%d\n", (uint32_t)A0, n); n++; }
     if (!logged_call) { logged_call = 1; rt_log("[xinput] first XInputGetState(user %u)\n", (uint32_t)A0); }
     if (!gamepad_state((int)(uint32_t)A0, st, guide)) { RET(ERROR_DEVICE_NOT_CONNECTED); return; }
     if (!logged_ok) { logged_ok = 1; rt_log("[xinput] controller %u reported to the game\n", (uint32_t)A0); }
@@ -104,9 +101,12 @@ void I_ole32_dll_CoCreateGuid(CPU *c) {
 // CoCreateInstance(rclsid, outer, clsctx, riid, *ppv)
 uint32_t xaudio2_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv);   // xaudio2.c
 uint32_t wasapi_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv);    // wasapi.c
+uint32_t wbem_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv);      // wbem.c
+void I_ole32_dll_CoSetProxyBlanket(CPU *c) { RET(0); }
 void I_ole32_dll_CoCreateInstance(CPU *c) {
     if (A0 && AN(4)) { uint32_t hr = xaudio2_cocreate(A0, A3, AN(4)); if (hr != REGDB_E_CLASSNOTREG) { RET(hr); return; } }
     if (A0 && AN(4)) { uint32_t hr = wasapi_cocreate(A0, A3, AN(4)); if (hr != REGDB_E_CLASSNOTREG) { RET(hr); return; } }
+    if (A0 && AN(4)) { uint32_t hr = wbem_cocreate(A0, A3, AN(4)); if (hr != REGDB_E_CLASSNOTREG) { RET(hr); return; } }
     char cls[48], iid[48];
     guid_str(A0, cls, sizeof cls); guid_str(A3, iid, sizeof iid);
     static char seen[32][48]; static int nseen; int dup = 0;

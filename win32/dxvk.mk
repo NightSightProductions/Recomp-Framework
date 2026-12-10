@@ -14,9 +14,10 @@ $(DXVK_LIB): $(wildcard $(W32)/../patches/dxvk/*.patch)
 	    git -C $(DXVK_SRC) apply --reverse --check "$$p" 2>/dev/null && continue; \
 	    git -C $(DXVK_SRC) apply "$$p" && echo "applied $$(basename $$p)" || exit 1; \
 	done
-	@test -d $(DXVK_BUILD) || meson setup $(DXVK_BUILD) $(DXVK_SRC) --buildtype=release -Denable_d3d9=true -Denable_d3d8=false \
-	    -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false -Dnative_sdl3=disabled -Dnative_sdl2=disabled -Dnative_glfw=disabled
-	ninja -C $(DXVK_BUILD) src/d3d9/libdxvk_d3d9.0.dylib
+	@test -d $(DXVK_BUILD) || MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) meson setup $(DXVK_BUILD) $(DXVK_SRC) --buildtype=release -Denable_d3d9=true -Denable_d3d8=false \
+	    -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false -Dnative_sdl3=disabled -Dnative_sdl2=disabled -Dnative_glfw=disabled \
+	    -Dc_args=-mmacosx-version-min=$(MACOS_MIN) -Dcpp_args=-mmacosx-version-min=$(MACOS_MIN) -Dobjc_args=-mmacosx-version-min=$(MACOS_MIN)
+	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) ninja -C $(DXVK_BUILD) src/d3d9/libdxvk_d3d9.0.dylib
 	@mkdir -p $(DXVK_OUT)
 	cp $(DXVK_BUILD)/src/d3d9/libdxvk_d3d9.0.dylib $(DXVK_LIB)
 	install_name_tool -id @rpath/libdxvk_d3d9.dylib $(DXVK_LIB)

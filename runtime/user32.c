@@ -1,5 +1,6 @@
 // user32/gdi32: the parts the engine and its MFC startup query before any window exists.
 #include "rt.h"
+#include "ucrt.h"
 #include <CoreGraphics/CoreGraphics.h>
 
 #define PSEUDO_GDI 0x4744490000000000ull   // fake DC/brush/cursor handles
@@ -120,6 +121,23 @@ void I_user32_dll_DialogBoxParamW(CPU *c) { I_user32_dll_DialogBoxParamA(c); }
 void I_user32_dll_EndDialog(CPU *c) { RET(1); }
 void I_user32_dll_GetDlgItemTextA(CPU *c) { if (A2 && (uint32_t)A3) wr8(A2, 0); set_last_error(1421); RET(0); }   // ERROR_CONTROL_ID_NOT_FOUND
 void I_user32_dll_SetDlgItemTextA(CPU *c) { set_last_error(1421); RET(0); }
+// SendDlgItemMessageA/W: there is no child-control map (dialog templates are not rendered), so the message is
+// dropped. Burst reaches the same call and runs; log the first few to confirm the policy.
+void I_user32_dll_SendDlgItemMessageA(CPU *c) {
+    static int n; if (n++ < 3) rt_log("[user32] SendDlgItemMessageA(0x%llx, %d, 0x%x): no child controls\n",
+                                      (unsigned long long)A0, (int)A1, (unsigned)A2);
+    RET(0);
+}
+void I_user32_dll_SendDlgItemMessageW(CPU *c) { I_user32_dll_SendDlgItemMessageA(c); }
+// wvsprintfA(out, fmt, arglist): user32's varargs sprintf over a Win64 va_list (Microsoft format).
+// Some MFC startup/error paths use it instead of the CRT's vsprintf.
+void I_user32_dll_wvsprintfA(CPU *c) {
+    if (!A0 || !A1) { RET(0); return; }
+    size_t n; char *s = ucrt_format(0, 0, PTR(A1), A2, &n);
+    memcpy(PTR(A0), s, n + 1);
+    free(s);
+    RET(n);
+}
 
 // ---------------- GDI: objects, DIB sections, pixels ----------------
 // There is no GDI surface to draw on: drawing calls succeed without effect. DIB sections are real memory (games fill
@@ -209,6 +227,25 @@ void I_gdi32_dll_GetTextMetricsA(CPU *c) {
     wr8(tm + 44, 32); wr8(tm + 45, 255); wr8(tm + 46, '?'); wr8(tm + 47, ' ');   // first, last, default, break char
     wr8(tm + 51, 0x06);                                           // TMPF_VECTOR | TMPF_TRUETYPE (proportional)
     RET(1);
+}
+// GetTextMetricsW: TEXTMETRICW (fixed part 60 bytes + 32 WCHAR face name). The character cells are WCHARs.
+void I_gdi32_dll_GetTextMetricsW(CPU *c) {
+    uint64_t tm = A1; if (!tm) { RET(0); return; }
+    memset(PTR(tm), 0, 124);
+    wr32(tm + 0, 16); wr32(tm + 4, 13); wr32(tm + 8, 3);          // tmHeight, tmAscent, tmDescent
+    wr32(tm + 20, 7); wr32(tm + 24, 14); wr32(tm + 28, 400);      // tmAveCharWidth, tmMaxCharWidth, tmWeight
+    wr32(tm + 36, 96); wr32(tm + 40, 96);                         // tmDigitizedAspectX/Y
+    wr16(tm + 44, 32); wr16(tm + 46, 255); wr16(tm + 48, '?'); wr16(tm + 50, ' ');
+    wr8(tm + 55, 0x06);                                          // TMPF_VECTOR | TMPF_TRUETYPE
+    RET(1);
+}
+// GetGlyphOutlineW(hdc, uChar, fuFormat, GLYPHMETRICS*, cjBuffer, LPVOID pvBuffer, const MAT2*): there is no
+// font rasteriser, so an outline/bitmap request fails cleanly while a GGO_METRICS query is answered with a cell.
+void I_gdi32_dll_GetGlyphOutlineW(CPU *c) {
+    uint64_t gm = A3, buf = AN(5); uint32_t cj = (uint32_t)AN(4);
+    if (gm) { memset(PTR(gm), 0, 20); wr16(gm + 16, (uint16_t)A1); }   // gmCellIncX = the char's cell width
+    if (cj && buf) { RET(0xFFFFFFFFu); return; }                       // GDI_ERROR: no outline data
+    RET(20);                                                          // sizeof(GLYPHMETRICS)
 }
 // GetObjectA(h, size, buf): a DIB section's BITMAP (32 bytes) or DIBSECTION (104: + BITMAPINFOHEADER at +32), or a
 // font's LOGFONTA (60 bytes); with no buffer, the size it would write

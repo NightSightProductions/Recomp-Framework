@@ -29,6 +29,9 @@ void rt_thread_signals(void);
 void rt_reexec_fixed_layout(char **argv);
 void rt_load_image(const char *path);
 uint64_t rt_host_fn(gfn f, const char *name);
+// Data imports (a variable, not a function, exported by a DLL): a game defines this to return the host address
+// of the storage for "dll!name"; 0 means the slot is an ordinary function import. The weak default returns 0.
+uint64_t rt_import_data(const char *name);
 const char *rt_host_name(uint64_t a);
 gfn rt_find_func(uint64_t a);
 void rt_backtrace(CPU *c);

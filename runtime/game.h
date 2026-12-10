@@ -44,6 +44,9 @@ typedef struct {
     int offline_no_http;           // WinHttpCheckPlatform reports WinHTTP unavailable, so the game makes no web
                                    // requests (telemetry, online config). Needs the check to come after SteamAPI_Init,
                                    // unless offline is forced by <PREFIX>_STEAM_OFFLINE.
+    int bundle_data;               // self-contained port: the game folder is <app>/Contents/Resources/game, resolved
+                                   // relative to the executable, and read there instead of an external folder/env/
+                                   // remembered path (the game data ships inside the app bundle)
 } RtGame;
 
 extern const RtGame rt_game;

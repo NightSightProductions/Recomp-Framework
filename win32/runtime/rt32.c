@@ -10,6 +10,7 @@
 
 int rt_verbose;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
+void rt_dump_threads(void);   // every guest thread's state, for the watchdog and the crash handlers
 void rt_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     pthread_mutex_lock(&log_mu);
@@ -21,6 +22,7 @@ void rt_fatal(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     fprintf(stderr, "[rt] fatal: "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
     va_end(ap);
+    rt_dump_threads();
     abort();
 }
 
@@ -211,6 +213,7 @@ uint32_t gstrdup(const char *s) {
 static gfn hostfns[NHOSTFN];
 static void (*hostfns_ctx[NHOSTFN])(CPU *, uintptr_t);
 static uintptr_t hostctx[NHOSTFN];
+static uint32_t hostpop[NHOSTFN];   // stack bytes (beyond the return address) the thunk leaves for the dispatcher to pop
 static const char *hostnames[NHOSTFN];
 static int nhostfn;
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name) {
@@ -218,6 +221,14 @@ uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *
     if (i >= NHOSTFN) rt_fatal("too many host functions");
     hostfns_ctx[i] = f; hostctx[i] = ctx; hostnames[i] = name;
     return HOSTFN_BASE + 16u * (uint32_t)i;
+}
+// Like rt_host_fn_ctx, but the thunk represents a Win32 `__thiscall`/`__stdcall` method that does not pop its own
+// arguments: `pop` is the number of argument bytes the caller pushed, which the dispatcher pops after the return.
+// (COM trampolines in com32.c pop their own args, so they use rt_host_fn_ctx with pop 0.)
+uint32_t rt_host_fn_ctx_pop(void (*f)(CPU *, uintptr_t), uintptr_t ctx, uint32_t pop, const char *name) {
+    uint32_t a = rt_host_fn_ctx(f, ctx, name);
+    hostpop[(a - HOSTFN_BASE) / 16] = pop;
+    return a;
 }
 uint32_t rt_host_fn(gfn f, const char *name) {
     for (int i = 0; i < nhostfn; i++) if (hostfns[i] == f) return HOSTFN_BASE + 16u * (uint32_t)i;
@@ -241,26 +252,41 @@ static const char *func_name(uint32_t a, char *buf, size_t n) {
     else snprintf(buf, n, "F_%x+0x%x", gfuncs[best].addr, a - gfuncs[best].addr);
     return buf;
 }
+const char *rt_func_name(uint32_t a) { static __thread char b[96]; return func_name(a, b, sizeof b); }
 
 static void guest_backtrace(CPU *c) {
     char b[96];
     fprintf(stderr, "[rt]   in %s  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
             func_name(c->fn, b, sizeof b), c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
     fprintf(stderr, "[rt]   stack:");
-    for (int k = 0; k < 24; k++) {
+    for (int k = 0; k < 32; k++) {
         uint32_t a = c->esp + 4 * k;
         if (a < c->stack_lo || a + 4 > c->stack_hi) break;
         uint32_t v = rds32(a);
-        if ((v >= gimage_base && v < gimage_base + gimage_size)) fprintf(stderr, " [%d]%s", k, func_name(v, b, sizeof b));
+        if (v >= gimage_base && v < gimage_base + gimage_size) fprintf(stderr, " [%d]=%08x %s", k, v, func_name(v, b, sizeof b));
+        else fprintf(stderr, " [%d]=%08x", k, v);
     }
     fprintf(stderr, "\n");
+    // dump short strings at any heap-looking pointers on the stack (the arguments of the faulting call)
+    for (int k = 0; k < 32; k++) {
+        uint32_t a = c->esp + 4 * k;
+        if (a < c->stack_lo || a + 4 > c->stack_hi) break;
+        uint32_t p = rds32(a);
+        if (p < 0x01000000u || p >= VM_HI) continue;
+        uint32_t base, size, state, prot;
+        gvm_query(p, &base, &size, &state, &prot);
+        if (state != 0x1000) continue;
+        fprintf(stderr, "[rt]   @%08x = \"", p);
+        for (int i = 0; i < 40; i++) { uint8_t ch = rds8(p + i); if (ch >= 32 && ch < 127) fputc(ch, stderr); else fprintf(stderr, "\\x%02x", ch); if (!ch) break; }
+        fprintf(stderr, "\"\n");
+    }
 }
 
 void call_ind_slow(CPU *c, uint32_t t) {
     if (t >= HOSTFN_BASE && t < HOSTFN_BASE + 16u * NHOSTFN && (hostfns[(t - HOSTFN_BASE) / 16] || hostfns_ctx[(t - HOSTFN_BASE) / 16])) {
         uint32_t i = (t - HOSTFN_BASE) / 16;
         if (hostfns[i]) hostfns[i](c); else hostfns_ctx[i](c, hostctx[i]);
-        c->esp += 4;   // the guest `ret` of a native function: pop the return address the caller pushed
+        c->esp += 4 + hostpop[i];   // the guest `ret` of a native function: pop the return address (+ any thiscall args)
         return;
     }
     int lo = 0, hi = ngfuncs - 1;
@@ -297,8 +323,8 @@ void missing_func(CPU *c, uint32_t t, uint32_t from) {
     abort();
 }
 void cpu_int(CPU *c, uint32_t a, int n) {
-    if (n == 0x29) { fprintf(stderr, "[rt] __fastfail(%u) at 0x%x\n", c->ecx, a); guest_backtrace(c); abort(); }
-    fprintf(stderr, "[rt] int 0x%x at 0x%x\n", n, a); guest_backtrace(c); abort();
+    if (n == 0x29) { fprintf(stderr, "[rt] __fastfail(%u) at 0x%x\n", c->ecx, a); guest_backtrace(c); rt_dump_threads(); abort(); }
+    fprintf(stderr, "[rt] int 0x%x at 0x%x\n", n, a); guest_backtrace(c); rt_dump_threads(); abort();
 }
 
 static int lax = -1;
@@ -410,6 +436,7 @@ uint32_t rt_teb_alloc(RtThread *t, uint32_t stack_lo, uint32_t stack_hi) {
     return teb;
 }
 
+static void rt_thread_register(RtThread *t);
 RtThread *rt_thread_new(uint32_t stack_size) {
     RtThread *t = calloc(1, sizeof *t);
     CPU *c = calloc(1, sizeof *c);
@@ -424,9 +451,56 @@ RtThread *rt_thread_new(uint32_t stack_size) {
     t->cpu = c;
     t->tid = __atomic_fetch_add(&next_tid, 4, __ATOMIC_SEQ_CST);
     c->fsbase = rt_teb_alloc(t, c->stack_lo, c->stack_hi);
+    rt_thread_register(t);
     return t;
 }
 void rt_thread_attach(RtThread *t) { pthread_setspecific(thread_key, t); }
+
+// a registry of guest threads for the watchdog (RT_WATCHDOG=seconds), mirroring runtime/rt.c's all_cpus[]
+#define MAXRTT 512
+static RtThread *rt_threads[MAXRTT]; static int nrt_threads;
+static pthread_mutex_t rt_threads_mu = PTHREAD_MUTEX_INITIALIZER;
+static void rt_thread_register(RtThread *t) {
+    pthread_mutex_lock(&rt_threads_mu);
+    if (nrt_threads < MAXRTT) rt_threads[nrt_threads++] = t;
+    pthread_mutex_unlock(&rt_threads_mu);
+}
+// Dump every guest thread's current function, wait and stack (RT_WATCHDOG, and every crash handler). Reading other
+// threads' CPU state without stopping them is racy; it is for debugging only.
+void rt_dump_threads(void) {
+    pthread_mutex_lock(&rt_threads_mu);
+    int n = nrt_threads; RtThread *snap[MAXRTT];
+    for (int i = 0; i < n; i++) snap[i] = rt_threads[i];
+    pthread_mutex_unlock(&rt_threads_mu);
+    fprintf(stderr, "[rt] ---- %d guest threads ----\n", n);
+    for (int i = 0; i < n; i++) {
+        RtThread *t = snap[i]; if (!t || !t->cpu) continue;
+        CPU *c = t->cpu; char b[96];
+        fprintf(stderr, "[rt] tid %u fn %s wait h=0x%x ms=%u%s stack:", t->tid, func_name(c->fn, b, sizeof b),
+                t->wait_h, t->wait_ms, t->waiting ? " (blocked)" : "");
+        int k = 0;
+        for (uint32_t q = c->esp; q >= c->stack_lo && q < c->stack_hi && q < c->esp + 0x400u && k < 12; q += 4) {
+            uint32_t v = rds32(q);
+            if (v >= gimage_base && v < gimage_base + gimage_size) { fprintf(stderr, " [%d]%s", k, func_name(v, b, sizeof b)); k++; }
+        }
+        fprintf(stderr, "\n");
+    }
+}
+static void *watchdog(void *p) {
+    int secs = (int)(intptr_t)p;
+    for (;;) {
+        sleep(secs);
+        rt_dump_threads();
+        rt_dump_events();
+        rt_audio_describe();
+    }
+    return NULL;
+}
+__attribute__((constructor)) static void watchdog_start(void) {
+    const char *e = getenv("RT_WATCHDOG");
+    if (!e || atoi(e) <= 0) return;
+    pthread_t t; pthread_create(&t, NULL, watchdog, (void *)(intptr_t)atoi(e));
+}
 
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args) {
     uint32_t esp0 = c->esp;
@@ -544,6 +618,14 @@ void rt_init(const char *image_path) {
     build_dispatch();
     process_init();
     rt_bind_imports();
+}
+
+// Self-contained ports (rt_game.bundle_data): the game folder is the app's bundle resources, resolved relative to
+// the executable, so the app has no dependency on an external Windows install. game.c calls this before chdir().
+void rt_resolve_bundle_dir(void) {
+    char exe[1024]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) != 0) rt_fatal("can't locate the executable for the bundled game folder");
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s/../Resources/game", dirname(exe));
 }
 
 void rt_cocoa_run(void (*fn)(void));

@@ -4,6 +4,7 @@
 usage: make_app.py BINARY GAME_EXE OUT.app [--name NAME] [--display-name NAME] [--bundle-id ID] [--category UTI]
                    [--version V]
                    [--resource FILE[=NAME]]... [--lib DYLIB]... [--icon IMAGE] [--no-vulkan]
+                   [--game-data SRC[=NAME]]... [--sign full|code|none]
   BINARY    the linked runtime + recompiled game (build/boot)
   GAME_EXE  the original Windows executable, used only for its icon
   --name    executable name (default: OUT.app's name)
@@ -14,7 +15,15 @@ usage: make_app.py BINARY GAME_EXE OUT.app [--name NAME] [--display-name NAME] [
   --icon      the app icon from IMAGE (any format sips reads; center-cropped to a square) instead of the exe's,
               for games whose exe icon is tiny
   --no-vulkan an OpenGL game: no Vulkan driver in the bundle
-The app finds the game folder itself on launch (see runtime/boot.c), so no game data goes in the bundle.
+  --game-data SRC[=NAME]  materialize a self-contained game folder into Contents/Resources/<NAME> (default "game"),
+              which the runtime reads relative to the executable (rt_game.bundle_data). Uses an APFS copy-on-write
+              clone (`cp -c -R`, ~no extra disk on the same volume), falls back to a normal copy, and keeps an
+              already-bundled folder (so rebuilds do not copy 5-22 GB again).
+  --sign MODE  full (default): sign every dylib and the whole bundle; code: sign only the dlopened dylibs (the
+              executable stays linker-signed), fast for a multi-GB bundle; none: sign nothing (local,
+              non-distributed builds still run).
+The app finds its game folder itself on launch (see runtime/boot.c), so no game data goes in the bundle unless
+--game-data is given.
 """
 import os, plistlib, shutil, subprocess, sys, tempfile
 
@@ -28,12 +37,18 @@ display_name = opt("--display-name", None)
 bundle_id = opt("--bundle-id", None)
 category = opt("--category", "public.app-category.games")
 version = opt("--version", "0.1")
+sign_mode = opt("--sign", "full")
+if sign_mode not in ("full", "code", "none"):
+    raise SystemExit("--sign must be full, code or none (got %r)" % sign_mode)
 resources = []
 while "--resource" in args:
     resources.append(opt("--resource", None))
 libs = []
 while "--lib" in args:
     libs.append(opt("--lib", None))
+game_data = []
+while "--game-data" in args:
+    game_data.append(opt("--game-data", None))
 icon_image = opt("--icon", None)
 no_vulkan = "--no-vulkan" in args
 if no_vulkan: args.remove("--no-vulkan")
@@ -44,11 +59,52 @@ bundle_id = bundle_id or "com.example." + "".join(ch for ch in app_name.lower() 
 here = os.path.dirname(os.path.abspath(__file__))
 contents = os.path.join(app, "Contents")
 macos, res = os.path.join(contents, "MacOS"), os.path.join(contents, "Resources")
+
+# Keep any already-bundled game data across the fresh bundle: rebuilding must not re-clone 5-22 GB. Each folder is
+# moved next to the app (same volume, an instant rename), then moved back once Contents/ exists.
+side = app.rstrip("/") + ".gamekeep"
+shutil.rmtree(side, ignore_errors=True)
+kept = []
+for spec in game_data:
+    src, _, name = spec.partition("=")
+    name = name or "game"
+    dst = os.path.join(res, name)
+    if os.path.isdir(dst) and os.listdir(dst):
+        os.makedirs(side, exist_ok=True)
+        shutil.move(dst, os.path.join(side, name))
+        kept.append(name)
+
 if os.path.exists(app):
     shutil.rmtree(app)
 os.makedirs(macos); os.makedirs(res)
 
 shutil.copy2(binary, os.path.join(macos, app_name))
+
+
+def copy_tree(src, dst):
+    """Materialize src as dst with an APFS copy-on-write clone when possible, else a plain recursive copy."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    clone = subprocess.run(["cp", "-c", "-R", src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if clone.returncode != 0:
+        subprocess.run(["cp", "-R", src, dst], check=True)
+
+
+for name in kept:
+    dst = os.path.join(res, name)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(os.path.join(side, name), dst)
+    print("kept bundled game data", dst)
+shutil.rmtree(side, ignore_errors=True)
+for spec in game_data:
+    src, _, name = spec.partition("=")
+    name = name or "game"
+    dst = os.path.join(res, name)
+    if os.path.isdir(dst) and os.listdir(dst):
+        continue
+    if not os.path.isdir(src):
+        raise SystemExit("--game-data source is not a directory: " + src)
+    copy_tree(src, dst)
+    print("bundled game data", src, "->", dst)
 
 # the KosmicKrisp Vulkan driver built from Mesa source (make kosmickrisp): driver, ICD json, loader, driconf XML
 # code goes in Frameworks/kosmickrisp, data (ICD json, drirc.d, VERSION) in Resources/kosmickrisp (codesign
@@ -107,8 +163,8 @@ with tempfile.TemporaryDirectory() as tmp:
     if icon_image:
         subprocess.run(["sips", "-s", "format", "png", icon_image, "--out", png], check=True, capture_output=True)
         dims = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", png], check=True, capture_output=True, text=True).stdout.split()
-        side = min(int(dims[dims.index("pixelWidth:") + 1]), int(dims[dims.index("pixelHeight:") + 1]))
-        subprocess.run(["sips", "--cropToHeightWidth", str(side), str(side), png], check=True, capture_output=True)
+        side_px = min(int(dims[dims.index("pixelWidth:") + 1]), int(dims[dims.index("pixelHeight:") + 1]))
+        subprocess.run(["sips", "--cropToHeightWidth", str(side_px), str(side_px), png], check=True, capture_output=True)
     else:
         subprocess.run([sys.executable, os.path.join(here, "app_icon.py"), game_exe, png], check=True)
     iconset = os.path.join(tmp, app_name + ".iconset")
@@ -118,16 +174,27 @@ with tempfile.TemporaryDirectory() as tmp:
             px = size * scale
             name = "icon_%dx%d%s.png" % (size, size, "@2x" if scale == 2 else "")
             subprocess.run(["sips", "-z", str(px), str(px), png, "--out", os.path.join(iconset, name)], check=True, capture_output=True)
-    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", os.path.join(res, app_name + ".icns")], check=True)
+    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", os.path.join(res, app_name + ".icns")], check=True, capture_output=True)
     shutil.copy2(png, os.path.join(res, app_name + ".png"))   # e.g. for a Steam library shortcut
 
-# ad-hoc signatures: the bundled dylibs first, then the whole bundle (arm64 code must be signed to run)
-for lib in libs:
-    subprocess.run(["codesign", "--force", "--sign", "-", os.path.join(contents, "Frameworks", os.path.basename(lib))], check=True, capture_output=True)
-fw = os.path.join(contents, "Frameworks", "kosmickrisp")
-if os.path.isdir(fw):
-    for f in sorted(os.listdir(fw)):
-        if f.endswith(".dylib"):
-            subprocess.run(["codesign", "--force", "--sign", "-", os.path.join(fw, f)], check=True, capture_output=True)
-subprocess.run(["codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
+
+def sign(path):
+    subprocess.run(["codesign", "--force", "--sign", "-", path], check=True, capture_output=True)
+
+
+# Ad-hoc signatures. Signing the whole bundle hashes every resource, which is minutes for a multi-GB game-data
+# folder and is not needed for a local, non-distributed build; `--sign code` signs only the code the runtime
+# dlopens (the dylibs), `--sign none` skips signing entirely. The main executable needs no re-signing: the arm64
+# linker already ad-hoc signs it (ld marks it "linker-signed"), and signing a bundle's main executable would make
+# codesign seal the entire bundle again.
+if sign_mode in ("full", "code"):
+    for lib in libs:
+        sign(os.path.join(contents, "Frameworks", os.path.basename(lib)))
+    fw = os.path.join(contents, "Frameworks", "kosmickrisp")
+    if os.path.isdir(fw):
+        for f in sorted(os.listdir(fw)):
+            if f.endswith(".dylib"):
+                sign(os.path.join(fw, f))
+if sign_mode == "full":
+    sign(app)
 print("built", app)

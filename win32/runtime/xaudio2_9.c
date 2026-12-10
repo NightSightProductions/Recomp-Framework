@@ -18,6 +18,7 @@
 #define S_OK 0
 #define E_INVALIDARG 0x80070057u
 #define E_NOINTERFACE 0x80004002u
+#define REGDB_E_CLASSNOTREG 0x80040154u
 #define XAUDIO2_E_INVALID_CALL 0x88960001u
 #define XAUDIO2_END_OF_STREAM 0x40
 #define XAUDIO2_LOOP_INFINITE 255
@@ -53,7 +54,8 @@ static pthread_mutex_t xmu = PTHREAD_MUTEX_INITIALIZER;
 static Voice *voices[512]; static int nvoices;
 static Voice *master;
 static uint32_t engine_cbs[16]; static int nengine_cbs;
-static int engine_running = 1, audio_started;
+static int engine_running = 1, audio_started, g_have_out;
+static _Atomic unsigned long g_passes, g_callbacks;   // RT_WATCHDOG diagnostics
 
 // ---------------- format and buffers ----------------
 static double sample_at(const Voice *v, const Buf *b, uint64_t frame, uint32_t ch) {
@@ -173,7 +175,9 @@ static int out_open(void) {
     AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
     AURenderCallbackStruct cb = {out_cb, NULL};
     AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
-    return AudioUnitInitialize(unit) == noErr && AudioOutputUnitStart(unit) == noErr;
+    if (AudioUnitInitialize(unit) != noErr || AudioOutputUnitStart(unit) != noErr) return 0;
+    rt_log("[xaudio2] CoreAudio output opened: 48 kHz stereo (DefaultOutput)");
+    return 1;
 }
 
 // ---------------- MS ADPCM ----------------
@@ -218,9 +222,19 @@ static int16_t *adpcm_decode(const Voice *v, const uint8_t *src, uint32_t bytes,
 // ---------------- the audio thread ----------------
 RtThread *rt_thread_new(uint32_t stack_size);
 void rt_thread_attach(RtThread *t);
+// XAudio2 calls voice/engine callbacks on its own thread. These are COM interfaces: on Win32 their methods are
+// __stdcall with `this` as the first stack argument (the game's callbacks end in `ret 8` / `ret 4`, not the `ret n`
+// of __thiscall). Pass `this` first, then the declared arguments.
 static void callback(CPU *c, uint32_t obj, int slot, int nargs, uint32_t a1, uint32_t a2) {
-    uint32_t args[3] = {obj, a1, a2};
-    guest_call(c, rd32(rd32(obj) + 4u * (uint32_t)slot), nargs + 1, args);
+    uint32_t fn = rd32(rd32(obj) + 4u * (uint32_t)slot);
+    uint32_t args[3] = { obj, a1, a2 };
+    uint32_t save_ecx = c->ecx;
+    static int cbtr = -1; if (cbtr < 0) cbtr = getenv("RT_TRACE_CB") ? 1 : 0;
+    if (cbtr) rt_log("[xaudio2] callback slot=%d obj=%x fn=%x nargs=%d a1=%x a2=%x", slot, obj, fn, nargs, a1, a2);
+    c->ecx = obj;
+    g_callbacks++;
+    guest_call(c, fn, nargs + 1, args);
+    c->ecx = save_ecx;
 }
 static uint32_t bytes_needed(Voice *v) {   // what one pass will consume beyond the queued data
     if (!v->started || !pcm_ok(v)) return 0;
@@ -235,7 +249,7 @@ static void *audio_main(void *arg) {
     RtThread *t = rt_thread_new(0x100000);
     rt_thread_attach(t);
     CPU *c = t->cpu;
-    int have_out = out_open();
+    int have_out = g_have_out;
     if (!have_out) rt_log("[xaudio2] no CoreAudio output: mixing silently");
     static float tmp[PASS * MAXCH];
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), passes = 0;
@@ -244,6 +258,7 @@ static void *audio_main(void *arg) {
         if (have_out) { while (ring_w - ring_r > 6 * PASS) usleep(2000); }
         else { uint64_t due = t0 + passes * 10000000ull, now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (due > now) usleep((useconds_t)((due - now) / 1000)); }
         passes++;
+        g_passes = passes;
         if (!engine_running) { if (have_out) { for (int i = 0; i < PASS; i++, ring_w++) ring[(ring_w % RING) * 2] = ring[(ring_w % RING) * 2 + 1] = 0; } continue; }
         // pass start: engine callbacks, then each source voice's OnVoiceProcessingPassStart(bytes required)
         pthread_mutex_lock(&xmu);
@@ -251,8 +266,10 @@ static void *audio_main(void *arg) {
         uint32_t pcb[512], pneed[512]; int np = 0;
         for (int i = 0; i < nvoices; i++) { Voice *v = voices[i]; if (v->kind == V_SOURCE && !v->dead && v->callback && v->started) { pcb[np] = v->callback; pneed[np++] = bytes_needed(v); } }
         pthread_mutex_unlock(&xmu);
-        for (int i = 0; i < necb; i++) callback(c, ecb[i], 0, 0, 0, 0);          // OnProcessingPassStart
-        for (int i = 0; i < np; i++) callback(c, pcb[i], 0, 1, pneed[i], 0);     // OnVoiceProcessingPassStart
+        static int no_ecb = -1;
+        if (no_ecb < 0) no_ecb = getenv("RT_NO_ENGINE_CB") != NULL;
+        if (!no_ecb) for (int i = 0; i < necb; i++) callback(c, ecb[i], 0, 0, 0, 0);   // OnProcessingPassStart
+        if (!no_ecb) for (int i = 0; i < np; i++) callback(c, pcb[i], 0, 1, pneed[i], 0);   // OnVoiceProcessingPassStart
         // mix
         pthread_mutex_lock(&xmu);
         nev = 0;
@@ -298,8 +315,23 @@ static void *audio_main(void *arg) {
 }
 static void start_audio(void) {
     if (audio_started++) return;
+    g_have_out = out_open();   // open and log the CoreAudio device synchronously, before the mixing thread
+    if (getenv("RT_NO_AUDIO_THREAD")) return;   // debug: engine+voices without the mixing thread, to isolate crashes
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 16u << 20);
     pthread_create(&th, &a, audio_main, NULL);
+}
+
+// RT_WATCHDOG: report the mixer's progress so a stalled audio thread (and thus missing voice callbacks) is visible.
+void rt_audio_describe(void) {
+    if (!audio_started) return;
+    rt_log("[xaudio2] engine=%d out=%d passes=%lu callbacks=%lu ring=%llu/%llu voices=%d",
+           engine_running, g_have_out, g_passes, g_callbacks, (unsigned long long)ring_w, (unsigned long long)ring_r, nvoices);
+    for (int i = 0; i < nvoices && i < 32; i++) {
+        Voice *v = voices[i];
+        if (v->kind != V_SOURCE) continue;
+        rt_log("[xaudio2]   src %u ch %u Hz started=%d queued=%d played=%llu cb=0x%x", v->channels, v->rate, v->started, v->nq,
+               (unsigned long long)v->played, v->callback);
+    }
 }
 
 // ---------------- voices ----------------
@@ -319,7 +351,8 @@ static int send_index(Voice *v, uint32_t dest) {
     return !dest ? 0 : -1;
 }
 static uint32_t v_GetVoiceDetails(CPU *c, ComObj *s, const ComMethod *m) {
-    if (M(1)) { wr32(M(1), V->flags); wr32(M(1) + 4, V->flags); wr32(M(1) + 8, V->channels); wr32(M(1) + 12, V->rate); }
+    // XAUDIO2_VOICE_DETAILS is 12 bytes: CreationFlags, InputChannels, InputSampleRate
+    if (M(1)) { wr32(M(1), V->flags); wr32(M(1) + 4, V->channels); wr32(M(1) + 8, V->rate); }
     return S_OK;
 }
 static uint32_t v_SetOutputVoices(CPU *c, ComObj *s, const ComMethod *m) { pthread_mutex_lock(&xmu); parse_sends(V, M(1)); pthread_mutex_unlock(&xmu); return S_OK; }
@@ -374,8 +407,8 @@ static uint32_t v_DestroyVoice(CPU *c, ComObj *s, const ComMethod *m) {
     return S_OK;
 }
 // source voices
-static uint32_t s_Start(CPU *c, ComObj *s, const ComMethod *m) { V->started = 1; return S_OK; }
-static uint32_t s_Stop(CPU *c, ComObj *s, const ComMethod *m) { V->started = 0; return S_OK; }
+static uint32_t s_Start(CPU *c, ComObj *s, const ComMethod *m) { V->started = 1; if (getenv("RT_TRACE_AUDIO_CALLS")) rt_log("[xaudio2] Start voice=%p queued=%d from %s", (void *)V, V->nq, rt_func_name(rds32(c->esp))); return S_OK; }
+static uint32_t s_Stop(CPU *c, ComObj *s, const ComMethod *m) { V->started = 0; if (getenv("RT_TRACE_AUDIO_CALLS")) rt_log("[xaudio2] Stop voice=%p flags=0x%x queued=%d cur=%d from %s", (void *)V, M(1), V->nq, V->cur_started, rt_func_name(rds32(c->esp))); return S_OK; }
 // SubmitSourceBuffer(const XAUDIO2_BUFFER *, const XAUDIO2_BUFFER_WMA *)
 static uint32_t s_SubmitSourceBuffer(CPU *c, ComObj *s, const ComMethod *m) {
     uint32_t b = M(1);
@@ -393,29 +426,39 @@ static uint32_t s_SubmitSourceBuffer(CPU *c, ComObj *s, const ComMethod *m) {
         if (!tried) { tried = 1; const char *d = getenv("RT_AUDIO_DUMP"); if (d) dump = fopen(d, "wb"); }
         if (dump && v->tag == 1 && v->channels >= 6) fwrite(G2H(q->data), 1, q->bytes, dump);
     }
-    { static int n; if (getenv("RT_AUDIO_TRACE") && n++ < 12) rt_log("[xaudio2] submit #%d: flags 0x%x bytes %u data 0x%x play %u+%u loop %u+%u x%u ctx 0x%x (queued %d)", n, q->flags, q->bytes, q->data, q->play_begin, q->play_len, q->loop_begin, q->loop_len, q->loop_count, q->ctx, v->nq); }
+    { static long n; if (getenv("RT_AUDIO_TRACE") && (n < 12 || n % 500 == 0)) rt_log("[xaudio2] submit #%ld: flags 0x%x bytes %u data 0x%x play %u+%u loop %u+%u x%u ctx 0x%x (queued %d)", n + 1, q->flags, q->bytes, q->data, q->play_begin, q->play_len, q->loop_begin, q->loop_len, q->loop_count, q->ctx, v->nq); n++; }
     if (v->tag == 2 && v->adpcm_spb) q->pcm = adpcm_decode(v, G2H(q->data), q->bytes, &q->frames);
     if (!pcm_ok(v)) q->frames = (uint64_t)q->bytes * 8 / (v->bits ? v->bits : 4) / (v->channels ? v->channels : 1);   // approximate duration
+    if (getenv("RT_TRACE_AUDIO_CALLS")) rt_log("[xaudio2] Submit voice=%p flags=0x%x bytes=%u queued=%d from %s", (void *)v, q->flags, q->bytes, v->nq, rt_func_name(rds32(c->esp)));
     pthread_mutex_unlock(&xmu);
     return S_OK;
 }
 static uint32_t s_FlushSourceBuffers(CPU *c, ComObj *s, const ComMethod *m) {
     pthread_mutex_lock(&xmu);
     Voice *v = V;
-    int keep = v->cur_started ? 1 : 0;   // the playing buffer finishes; the queued ones end now (OnBufferEnd each)
+    // A buffer that is playing finishes naturally only while the voice is started; once the voice is stopped
+    // (the game does Stop() then FlushSourceBuffers() to end playback) it would never be consumed, its
+    // OnBufferEnd would never fire, and the CRI sound server would wait for that completion forever. This
+    // mirrors the 64-bit runtime (runtime/xaudio2.c s_FlushSourceBuffers: `v->cur_started && v->started`).
+    int keep = (v->cur_started && v->started) ? 1 : 0;
     for (int i = keep; i < v->nq; i++) { ev(v, 4, v->q[i].ctx); free(v->q[i].pcm); }
     v->nq = keep;
+    if (!keep) v->cur_started = 0;   // the next Submit starts a fresh buffer (OnBufferStart again)
+    if (getenv("RT_TRACE_AUDIO_CALLS")) rt_log("[xaudio2] Flush voice=%p started=%d keep=%d from %s", (void *)v, v->started, keep, rt_func_name(rds32(c->esp)));
     pthread_mutex_unlock(&xmu);
     return S_OK;
 }
 static uint32_t s_ExitLoop(CPU *c, ComObj *s, const ComMethod *m) { V->loops_left = 0; return S_OK; }
-// GetState(XAUDIO2_VOICE_STATE *, Flags): {pCurrentBufferContext, BuffersQueued, SamplesPlayed (u64)}
+// GetState(XAUDIO2_VOICE_STATE *): {pCurrentBufferContext +0, BuffersQueued +4, SamplesPlayed (u64) +8}.
+// XAudio2 2.7 has no Flags parameter here (it was added in 2.9); the CRIWARE sound renderer this game links calls
+// it with one explicit argument, exactly like the 64-bit runtime (runtime/xaudio2.c). Popping `this`+2 would take
+// one stack word too many and corrupt the caller.
 static uint32_t s_GetState(CPU *c, ComObj *s, const ComMethod *m) {
     if (!M(1)) return S_OK;
     pthread_mutex_lock(&xmu);
     Voice *v = V;
     wr32(M(1), v->nq ? v->q[0].ctx : 0); wr32(M(1) + 4, (uint32_t)v->nq);
-    wr64(M(1) + 8, (M(2) & XAUDIO2_VOICE_NOSAMPLESPLAYED) ? 0 : v->played);
+    wr64(M(1) + 8, v->played);
     pthread_mutex_unlock(&xmu);
     return S_OK;
 }
@@ -443,7 +486,7 @@ static uint32_t mv_GetChannelMask(CPU *c, ComObj *s, const ComMethod *m) { if (M
 static const ComMethod source_m[] = { VOICE_METHODS,
     {"Start", 3, s_Start, 0, 0, 0}, {"Stop", 3, s_Stop, 0, 0, 0}, {"SubmitSourceBuffer", 3, s_SubmitSourceBuffer, 0, 0, 0},
     {"FlushSourceBuffers", 1, s_FlushSourceBuffers, 0, 0, 0}, {"Discontinuity", 1, v_ok, 0, 0, 0}, {"ExitLoop", 2, s_ExitLoop, 0, 0, 0},
-    {"GetState", 3, s_GetState, 0, 0, 0}, {"SetFrequencyRatio", 3, s_SetFrequencyRatio, 0, 0, 0},
+    {"GetState", 2, s_GetState, 0, 0, 0}, {"SetFrequencyRatio", 3, s_SetFrequencyRatio, 0, 0, 0},
     {"GetFrequencyRatio", 2, s_GetFrequencyRatio, 0, 0, 0}, {"SetSourceSampleRate", 2, s_SetSourceSampleRate, 0, 0, 0} };
 static const ComMethod submix_m[] = { VOICE_METHODS };
 static const ComMethod master_m[] = { VOICE_METHODS, {"GetChannelMask", 2, mv_GetChannelMask, 0, 0, 0} };
@@ -466,6 +509,22 @@ static Voice *new_voice(int kind, uint32_t channels, uint32_t rate, uint32_t fla
 
 // ---------------- IXAudio2 ----------------
 static uint32_t e_QueryInterface(CPU *c, ComObj *s, const ComMethod *m) { com_addref(s); if (M(2)) wr32(M(2), s->guest); return S_OK; }
+static uint32_t e_GetDeviceCount(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) wr32(M(1), 1); return S_OK; }
+// GetDeviceDetails(index, XAUDIO2_DEVICE_DETAILS*): DeviceID[256] +0, DisplayName[256] +512, Role +1024,
+// OutputFormat (WAVEFORMATEX) +1028
+static uint32_t e_GetDeviceDetails(CPU *c, ComObj *s, const ComMethod *m) {
+    uint32_t d = M(2);
+    if (d) {
+        memset(G2H(d), 0, 1046);
+        const uint16_t nm[] = { 'M', 'a', 'c', ' ', 'O', 'u', 't', 'p', 'u', 't', 0 };
+        memcpy(G2H(d + 512), nm, sizeof nm);
+        wr32(d + 1024, 0);                                  // GlobalDefaultDevice
+        uint32_t f = d + 1028;                              // WAVEFORMATEX: IEEE float 48 kHz stereo
+        wr16(f, 3); wr16(f + 2, 2); wr32(f + 4, RATE); wr32(f + 8, RATE * 8); wr16(f + 12, 8); wr16(f + 14, 32); wr16(f + 16, 0);
+    }
+    return S_OK;
+}
+static uint32_t e_Initialize(CPU *c, ComObj *s, const ComMethod *m) { return S_OK; }
 static uint32_t e_RegisterForCallbacks(CPU *c, ComObj *s, const ComMethod *m) {
     pthread_mutex_lock(&xmu); if (nengine_cbs < 16 && M(1)) engine_cbs[nengine_cbs++] = M(1); pthread_mutex_unlock(&xmu); return S_OK;
 }
@@ -492,7 +551,7 @@ static uint32_t e_CreateSourceVoice(CPU *c, ComObj *s, const ComMethod *m) {
     float mr = MF(4); v->max_ratio = mr > 0 ? mr : 2;
     v->callback = M(5);
     parse_sends(v, M(6));
-    if (rt_verbose) rt_log("[xaudio2] source voice: tag 0x%x %u ch %u Hz %u bits%s", tag, ch, rate, bits, M(5) ? " (callback)" : "");
+    { static int n; if (n++ < 8) rt_log("[xaudio2] source voice: tag 0x%x %u ch %u Hz %u bits%s", tag, ch, rate, bits, M(5) ? " (callback)" : ""); }
     return S_OK;
 }
 // CreateSubmixVoice(IXAudio2SubmixVoice **, InputChannels, InputSampleRate, Flags, ProcessingStage, sends, effects)
@@ -508,6 +567,7 @@ static uint32_t e_CreateMasteringVoice(CPU *c, ComObj *s, const ComMethod *m) {
     if (!M(1)) return E_INVALIDARG;
     Voice *v = new_voice(V_MASTER, M(2) ? M(2) : 2, M(3) ? M(3) : RATE, M(4), &master_cls, M(1));
     master = v;
+    rt_log("[xaudio2] mastering voice: %u ch %u Hz (CoreAudio)", v->channels, v->rate);
     start_audio();
     return S_OK;
 }
@@ -516,6 +576,8 @@ static uint32_t e_StopEngine(CPU *c, ComObj *s, const ComMethod *m) { engine_run
 static uint32_t e_GetPerformanceData(CPU *c, ComObj *s, const ComMethod *m) { if (M(1)) memset(G2H(M(1)), 0, 64); return S_OK; }
 static const ComMethod engine_m[] = {
     {"QueryInterface", 3, e_QueryInterface, 0, 0, 0}, {"AddRef", 1, com_AddRef, 0, 0, 0}, {"Release", 1, com_Release, 0, 0, 0},
+    {"GetDeviceCount", 2, e_GetDeviceCount, 0, 0, 0}, {"GetDeviceDetails", 3, e_GetDeviceDetails, 0, 0, 0},
+    {"Initialize", 3, e_Initialize, 0, 0, 0},
     {"RegisterForCallbacks", 2, e_RegisterForCallbacks, 0, 0, 0}, {"UnregisterForCallbacks", 2, e_UnregisterForCallbacks, 0, 0, 0},
     {"CreateSourceVoice", 8, e_CreateSourceVoice, 0, 0, 0}, {"CreateSubmixVoice", 8, e_CreateSubmixVoice, 0, 0, 0},
     {"CreateMasteringVoice", 8, e_CreateMasteringVoice, 0, 0, 0}, {"StartEngine", 1, e_StartEngine, 0, 0, 0},
@@ -541,5 +603,24 @@ SHIM(xaudio2_9_ord2, 1) {
     if (!ARG(0)) return E_INVALIDARG;
     ComObj *o = calloc(1, sizeof *o);
     wr32(ARG(0), com_wrap(o, &fx_cls));
+    return S_OK;
+}
+
+// CoCreateInstance(CLSID_XAudio2, ..., IID_IXAudio2/IUnknown, ppv): the CRIWARE audio layer creates the engine
+// through COM, not through the XAudio2Create export. Mirrors runtime/xaudio2.c's xaudio2_cocreate (64-bit).
+uint32_t xaudio2_cocreate(uint32_t clsid, uint32_t iid, uint32_t ppv) {
+    uint32_t d1 = clsid ? rd32(clsid) : 0;
+    // CLSID_XAudio2 {5A508685-A254-4FBA-9B82-9A24B00306AF}; 2.7 debug variant {DB05EA35-...}
+    if (d1 != 0x5A508685u && d1 != 0xDB05EA35u) return REGDB_E_CLASSNOTREG;
+    if (!ppv) return E_INVALIDARG;
+    static const uint8_t iunk[8] = { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };   // IID_IUnknown Data4
+    int ok = !iid || rd32(iid) == 0x8BCF1F58u ||   // IID_IXAudio2 {8BCF1F58-9F7E-4583-8EC6-3FFBE9C4B3C5}
+             (rd32(iid) == 0 && rd16(iid + 4) == 0 && rd16(iid + 6) == 0 && !memcmp(G2H(iid + 8), iunk, 8));
+    if (!ok) { rt_log("[xaudio2] CoCreateInstance: unsupported IID"); return E_NOINTERFACE; }
+    Engine *e = calloc(1, sizeof *e);
+    uint32_t g = com_wrap(&e->base, &engine_cls);
+    if (!g) { free(e); return 0x8007000Eu; }   // E_OUTOFMEMORY
+    wr32(ppv, g);
+    rt_log("[xaudio2] CoCreateInstance(CLSID_XAudio2) -> IXAudio2 0x%x", g);
     return S_OK;
 }

@@ -12,7 +12,7 @@ codegen are carried over, with the i386 differences:
   - imports are called through IAT slots: stdcall shims pop their own arguments (see win32/runtime/rt32.h);
   - x87 compares set the status word (C.fsw) for the fnstsw ax / sahf / test ah idioms of 32-bit MSVC code.
 
-usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--only ADDR,...]
+usage: recomp_w32.py ORIG.exe OUTDIR [--native FILE] [--patches FILE] [--probes FILE] [--starts FILE] [--only ADDR,...]
   --patches FILE: lines "ADDR C code" replace the instruction at ADDR with C; "ADDR @call N_name" turns it into a
   call to the host native N_name (which reads ARG(i) and pops its own arguments, like an import shim)
                                      [--no-abi-trim] [--jobs N]
@@ -212,6 +212,14 @@ class FuncGen:
             except (KeyError, StopIteration): break
             n += 1
             if not self.pe.is_code(t):
+                if bound: continue   # guarded tables can contain unreachable/null slots
+                if t == 0:
+                    # Sparse enum dispatch tables may reserve a null slot.
+                    # A following in-function code pointer is positive evidence
+                    # that the table continues rather than ending at this hole.
+                    try:
+                        if self.in_region(self.pe.u32(ta + 4 * n)): continue
+                    except (KeyError, StopIteration): pass
                 break
             if not self.in_region(t):
                 if bound: continue   # a case that leaves the function (tail call): not a label
@@ -228,7 +236,15 @@ class FuncGen:
             if mm.base or not mm.index or mm.scale != 4 or self.iat_slot(op) is not None: return None
             ta = mm.disp & 0xFFFFFFFF
             bound = self.table_limit(prev, len(prev), mm.index)
-            return self.read_table(ta, bound or 4096, bound) or None
+            targets = self.read_table(ta, bound or 4096, bound)
+            # CRT copies also use negative indices into a table whose nominal
+            # base is its end (e.g. count-4). Include contiguous preceding entries.
+            for n in range(1, 17):
+                try: t = self.pe.u32(ta - 4 * n)
+                except (KeyError, StopIteration): break
+                if not self.in_region(t): break
+                targets.append(t)
+            return targets or None
         r = op.reg
         for k in range(len(prev) - 1, -1, -1):
             x = prev[k]; ops = x.operands
@@ -247,6 +263,10 @@ class FuncGen:
         for j in range(k - 1, max(-1, k - 12), -1):
             p = prev[j]
             po = p.operands
+            if p.mnemonic == "and" and len(po) == 2 and po[0].type == X.X86_OP_REG \
+                    and self.same_gpr(po[0].reg, idx) and po[1].type == X.X86_OP_IMM:
+                mask = po[1].imm & 0xFFFFFFFF
+                if mask < 4096: return mask + 1
             if p.mnemonic in ("mov", "movzx", "movsx") and len(po) == 2 and po[0].type == X.X86_OP_REG \
                     and po[1].type == X.X86_OP_REG and self.same_gpr(po[0].reg, idx):
                 idx = po[1].reg; continue
@@ -922,6 +942,10 @@ class FuncGen:
         if m in ("movq2dq",): e("{ XMM x = {0}; x.q[0] = %s; %s = x; }" % (mm(ops[1]), self.xmm(d))); return True
         if not self.ismm(d): raise Unsupported("mmx dest " + m)
         D = mm(d)
+        if m in ("cvtps2pi", "cvttps2pi"):
+            value = "s_.f[k]" if m == "cvttps2pi" else "sse_round(c, s_.f[k])"
+            e("{ XMM s_ = {0}; s_.q[0] = %s; MM64 r_; for (int k = 0; k < 2; k++) r_.i[k] = cvt_i32(%s); %s = r_.q[0]; }"
+              % (rd64(ops[1]), value, D)); return True
         src = rd64(ops[1]) if len(ops) > 1 else None
         imm = ops[-1].imm if ops[-1].type == X.X86_OP_IMM else None
         bit = {"pand": "a & b", "por": "a | b", "pxor": "a ^ b", "pandn": "~a & b"}
@@ -1190,8 +1214,9 @@ class Translator:
 
     def discover(self):
         """Function starts: the entry point, every direct call target reachable from known code, code addresses
-        in instruction immediates, and code pointers in the data sections (vtables, callback tables) that sit on a
-        16-byte boundary after int3/ret padding -- MSVC's function alignment, which data never mimics by chance."""
+        in instruction immediates, and code pointers in the data sections (vtables, callback tables). A data code
+        pointer is a start when it sits on a 16-byte boundary after int3/ret padding, or when it has another code
+        pointer beside it (a vtable/function-pointer table entry, which includes non-aligned this-adjusting thunks)."""
         pe = self.pe
         lite = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
         codes = {va: pe.read(va, vs) for _, va, vs, _, _, _ in pe.code}
@@ -1202,7 +1227,7 @@ class Translator:
         weak = set()
         def ends_flow(a):
             """the instruction that ends exactly at a is a ret / jmp (any form) / int3: a can start new code"""
-            for k in range(2, 8):
+            for k in range(1, 8):
                 try: blob = pe.read(a - k, k)
                 except (KeyError, StopIteration): continue
                 ins = next(lite.disasm_lite(blob, a - k, 1), None)
@@ -1224,21 +1249,29 @@ class Translator:
                 weak.add(a); return True
             return False
         starts = {pe.entry}
+        for s in EXTRA_STARTS:   # explicit seeds (--starts): function starts the heuristics missed
+            if pe.is_code(s): starts.add(s)
         # code pointers in data
-        aligned = []   # 16-byte aligned code pointers that failed the boundary test: (table index, value)
         words = []
+        isptr = []     # words[i] is a pointer into the code section
+        candidates = []
         for name, va, vs, fo, fs, ch in pe.sections:
             if ch & 0x20000000 or name in (".rsrc", ".reloc", ".bind"): continue
             blob = pe.read(va, min(vs, fs) if fs else 0)
             for o in range(0, len(blob) - 3, 4):
                 v = struct.unpack_from("<I", blob, o)[0]
                 words.append(v)
-                if pe.text_lo <= v < pe.text_hi and boundary(v): starts.add(v)
-                elif pe.text_lo <= v < pe.text_hi and v % 16 == 0 and pe.is_code(v): aligned.append((len(words) - 1, v))
-        # an aligned code pointer next to known function pointers in the same table is a vtable entry too, even when
-        # no padding precedes the function (it can follow the previous function's inline switch table)
-        for i, v in aligned:
-            if (i > 0 and words[i - 1] in starts) or (i + 1 < len(words) and words[i + 1] in starts): starts.add(v)
+                isp = pe.text_lo <= v < pe.text_hi and pe.is_code(v)
+                isptr.append(isp)
+                if isp and boundary(v): starts.add(v)
+                elif isp: candidates.append(len(words) - 1)
+        # A code pointer next to known function pointers in the same table is a vtable/function-pointer entry too,
+        # even when no padding precedes the function (it can follow the previous function's inline switch table), and
+        # even when it is not 16-byte aligned: MSVC emits multiple-inheritance this-adjusting thunks packed against
+        # the vtable (`sub ecx, [ecx-4]; jmp real`), whose address is only 4-byte aligned. Such a pointer sits right
+        # beside other code pointers, so a code-pointer neighbour on either side is the evidence.
+        for i in candidates:
+            if (i > 0 and isptr[i - 1]) or (i + 1 < len(isptr) and isptr[i + 1]): starts.add(words[i])
         n_data = len(starts)
         # closure over direct calls / tail jumps / immediates, following each function's flow
         IMM = re.compile(r"0x([0-9a-f]{6,8})\b")
@@ -1280,7 +1313,12 @@ class Translator:
                                 for k in range(1024):
                                     try: v = pe.u32(ta + 4 * k)
                                     except (KeyError, StopIteration): break
-                                    if not pe.is_code(v) or abs(v - ia) > 0x40000: break
+                                    if not pe.is_code(v) or abs(v - ia) > 0x40000:
+                                        if v == 0:
+                                            try: following = pe.u32(ta + 4 * (k + 1))
+                                            except (KeyError, StopIteration): break
+                                            if pe.is_code(following) and abs(following - ia) <= 0x40000: continue
+                                        break
                                     stack.append(v)
                     else:
                         for m_ in IMM.finditer(opst):
@@ -1303,6 +1341,7 @@ class Translator:
 
 TR = None
 NATIVE, PROBES, PATCHES = {}, {}, {}
+EXTRA_STARTS = set()   # --starts FILE: extra function entry points (hex), for dispatch code the heuristics miss
 
 
 def _work(chunk):
@@ -1353,6 +1392,10 @@ def main():
         for line in open(opt("--probes")):
             line = line.strip()
             if line and not line.startswith("#"): a, code = line.split(None, 1); PROBES.setdefault(int(a, 16), []).append(code)
+    if opt("--starts"):
+        for line in open(opt("--starts")):
+            line = line.split("#")[0].strip()
+            if line: EXTRA_STARTS.add(int(line, 16))
     if opt("--native"):
         for line in open(opt("--native")):
             line = line.split("#")[0].split()

@@ -787,8 +787,13 @@ void I_kernel32_dll_GetProcAddress(CPU *c) {
     char sym[256], m2[64]; snprintf(m2, sizeof m2, "%s", mod);
     for (char *p = m2; *p; p++) if (*p == '-') *p = '_';
     if (!strcmp(m2, "kernelbase")) snprintf(m2, sizeof m2, "kernel32");
+    if (!strcmp(m2, "combase")) snprintf(m2, sizeof m2, "kernel32");   // WinRT basics live with kernel32 here
     snprintf(sym, sizeof sym, "I_%s_dll_%s", m2, (const char *)PTR(A1));
     void *f = dlsym(RTLD_DEFAULT, sym);
+    if (!f) {   // a few APIs are provided under another module's name (ETW under kernel32, ...)
+        snprintf(sym, sizeof sym, "I_kernel32_dll_%s", (const char *)PTR(A1));
+        f = dlsym(RTLD_DEFAULT, sym);
+    }
     if (!f && !strcmp(m2, "cchromaeditorlibrary")) { RET(rt_host_fn(chroma_stub, "CChromaEditorLibrary.dll!*")); return; }
     if (!f) {
         rt_log("[win32] GetProcAddress(%s, %s) -> not implemented\n", mod, (const char *)PTR(A1));
@@ -796,6 +801,138 @@ void I_kernel32_dll_GetProcAddress(CPU *c) {
     }
     RET(rt_host_fn((gfn)f, strdup(sym)));
 }
+
+// ---------------- thread pool (minimal: valid handles, callbacks never fire) ----------------
+// The ConcRT/PPL runtime in msvcr110/msvcp110 resolves these through GetProcAddress while setting up its
+// scheduler; returning NULL makes scheduler creation fail, which throws scheduler_resource_allocation_error
+// during startup. Dummy handles are accepted but never schedule anything.
+static uint64_t tp_next_handle = 0x74504F4F4C000000ull;
+void I_kernel32_dll_CreateThreadpool(CPU *c) { RET(++tp_next_handle); }
+void I_kernel32_dll_CloseThreadpool(CPU *c) { }
+void I_kernel32_dll_SetThreadpoolThreadMaximum(CPU *c) { }
+void I_kernel32_dll_CreateThreadpoolTimer(CPU *c) { RET(++tp_next_handle); }
+void I_kernel32_dll_SetThreadpoolTimer(CPU *c) { }
+void I_kernel32_dll_WaitForThreadpoolTimerCallbacks(CPU *c) { }
+void I_kernel32_dll_CloseThreadpoolTimer(CPU *c) { }
+void I_kernel32_dll_IsThreadpoolTimerSet(CPU *c) { RET(0); }
+void I_kernel32_dll_CreateThreadpoolWait(CPU *c) { RET(++tp_next_handle); }
+void I_kernel32_dll_SetThreadpoolWait(CPU *c) { }
+void I_kernel32_dll_WaitForThreadpoolWaitCallbacks(CPU *c) { }
+void I_kernel32_dll_CloseThreadpoolWait(CPU *c) { }
+void I_kernel32_dll_CreateThreadpoolWork(CPU *c) { RET(++tp_next_handle); }
+void I_kernel32_dll_SubmitThreadpoolWork(CPU *c) { }
+void I_kernel32_dll_WaitForThreadpoolWorkCallbacks(CPU *c) { }
+void I_kernel32_dll_CloseThreadpoolWork(CPU *c) { }
+void I_kernel32_dll_SetThreadpoolCallbackPriority(CPU *c) { }
+void I_kernel32_dll_FreeLibraryWhenCallbackReturns(CPU *c) { I_kernel32_dll_FreeLibrary(c); }
+void I_kernel32_dll_SetThreadStackGuarantee(CPU *c) { RET(1); }
+// GetThreadGroupAffinity(thread, GROUP_AFFINITY *): one group, this machine's CPUs
+void I_kernel32_dll_GetThreadGroupAffinity(CPU *c) { if (A1) { wr64(A1, rt_cpu_mask()); wr16(A1 + 8, 0); } RET(1); }
+void I_kernel32_dll_SetDefaultDllDirectories(CPU *c) { RET(1); }
+void I_kernel32_dll_CreateSymbolicLinkW(CPU *c) { set_last_error(1); RET(0); }
+
+// ---------------- more APIs the ConcRT runtime resolves at startup and treats as required ----------------
+void I_kernel32_dll_CorExitProcess(CPU *c) { exit((int)A0); }
+uint64_t I_kernel32_dll_CreateFile2(CPU *c) { RET(0xFFFFFFFFFFFFFFFFull); }   // INVALID_HANDLE_VALUE
+// CompareStringEx(locale, flags, s1, c1, s2, c2, version, reserved, lparam): 1 less, 2 equal, 3 greater
+void I_kernel32_dll_CompareStringEx(CPU *c) {
+    const uint16_t *a = A2 ? PTR(A2) : (const uint16_t *)u"", *b = AN(4) ? PTR(AN(4)) : (const uint16_t *)u"";
+    int ca = (int32_t)A3, cb = (int32_t)AN(5), ic = (A1 & 1) != 0, i = 0;
+    for (;;) {
+        int x = a[i], y = b[i], end = 0;
+        if (ca >= 0 && i >= ca) { x = 0; end = 1; }
+        if (cb >= 0 && i >= cb) { y = 0; end = 1; }
+        if (ic) { x = x < 128 ? tolower(x) : x; y = y < 128 ? tolower(y) : y; }
+        if (x != y) RET(x < y ? 1 : 3);
+        if (!x && end) break;
+        if (!x && a[i] == 0 && b[i] == 0) break;
+        if (!x && x == y) break;
+        i++;
+    }
+    RET(2);
+}
+void I_kernel32_dll_GetUserDefaultLocaleName(CPU *c) {   // buf, size
+    const uint16_t en[] = { 'e', 'n', '-', 'U', 'S', 0 };
+    if (A0 && A1 >= 6) memcpy(PTR(A0), en, sizeof en);
+    RET(6);
+}
+void I_kernel32_dll_IsValidLocaleName(CPU *c) { RET(1); }
+void I_kernel32_dll_EnumSystemLocalesEx(CPU *c) { RET(0); }
+void I_kernel32_dll_GetDateFormatEx(CPU *c) { RET(0); }
+void I_kernel32_dll_GetTimeFormatEx(CPU *c) { RET(0); }
+// GetCurrentPackageId(*len, buf): the game is unpackaged
+void I_kernel32_dll_GetCurrentPackageId(CPU *c) { if (A0) wr32(A0, 0); set_last_error(15700); RET(15700); }
+// thread creation attributes (used to bind ConcRT threads to a processor group)
+void I_kernel32_dll_InitializeProcThreadAttributeList(CPU *c) {
+    if (!A0) { if (A3) wr64(A3, 0x98); set_last_error(122); RET(0); return; }
+    if (A3) memset(PTR(A0), 0, rd64(A3));
+    RET(1);
+}
+void I_kernel32_dll_UpdateProcThreadAttribute(CPU *c) { RET(1); }
+void I_kernel32_dll_DeleteProcThreadAttributeList(CPU *c) { }
+// extended processor state (AVX): report XMM|YMM present, no context state
+void I_kernel32_dll_GetEnabledXStateFeatures(CPU *c) { RET(3); }
+void I_kernel32_dll_GetXStateFeaturesMask(CPU *c) { if (A1) wr64(A1, 0); RET(1); }
+void I_kernel32_dll_LocateXStateFeature(CPU *c) { if (A2) wr32(A2, 0); RET(0); }
+void I_kernel32_dll_SystemFunction036(CPU *c) {   // RtlGenRandom(buf, len)
+    if (A0 && A1) for (uint64_t i = 0; i < A1; i++) ((uint8_t *)PTR(A0))[i] = (uint8_t)arc4random();
+    RET(1);
+}
+// ETW: registration succeeds, nothing is written
+void I_kernel32_dll_RegisterTraceGuidsW(CPU *c) { if (AN(4)) wr64(AN(4), 0x4554570000000000ull); RET(0); }
+void I_kernel32_dll_UnregisterTraceGuids(CPU *c) { RET(0); }
+void I_kernel32_dll_TraceEvent(CPU *c) { RET(0); }
+void I_kernel32_dll_GetTraceEnableFlags(CPU *c) { RET(0); }
+void I_kernel32_dll_GetTraceEnableLevel(CPU *c) { RET(0); }
+void I_kernel32_dll_GetTraceLoggerHandle(CPU *c) { RET(0); }
+// WinRT: no classes are registered
+void I_kernel32_dll_RoInitialize(CPU *c) { RET(0); }
+void I_kernel32_dll_RoUninitialize(CPU *c) { }
+// window-station / message box: minimal
+void I_kernel32_dll_GetProcessWindowStation(CPU *c) { RET(0x5753544100000000ull); }
+void I_kernel32_dll_GetUserObjectInformationA(CPU *c) { RET(0); }
+void I_kernel32_dll_GetUserObjectInformationW(CPU *c) { RET(0); }
+void I_kernel32_dll_GetActiveWindow(CPU *c) { RET(0); }
+void I_kernel32_dll_GetLastActivePopup(CPU *c) { RET(0); }
+void I_kernel32_dll_MessageBoxA(CPU *c) { rt_log("[user32] MessageBoxA: %s\n", A1 ? (const char *)PTR(A1) : ""); RET(1); }
+void I_kernel32_dll_MessageBoxW(CPU *c) { RET(1); }   // IDOK
+void I_kernel32_dll_GetNumaHighestNodeNumber(CPU *c) { if (A0) wr32(A0, 0); RET(1); }
+void I_kernel32_dll_AllocateLocallyUniqueId(CPU *c) {   // LUID * : 64-bit monotonic id
+    static uint64_t next = 1; if (A0) wr64(A0, __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED));
+    RET(1);
+}
+void I_kernel32_dll_AreFileApisANSI(CPU *c) { RET(1); }
+// GetModuleHandleExA(flags, name, HMODULE *): the game exe for a NULL name, else 0 (only the exe/base is known)
+void I_kernel32_dll_GetModuleHandleExA(CPU *c) {
+    uint32_t flags = (uint32_t)A0;
+    if (!A1) { if (A2) wr64(A2, gimage_base); RET(1); }
+    uint64_t h = module_handle(c, PTR(A1));
+    if (h) { if ((flags & 1) && A2) wr64(A2, h); RET(1); }
+    set_last_error(126); RET(0);
+}
+// GetPrivateProfileIntA(section, key, default, file): a small INI reader over the mapped path
+void I_kernel32_dll_GetPrivateProfileIntA(CPU *c) {
+    const char *sec = PTR(A0), *key = PTR(A1); int def = (int)A2;
+    char *path = A3 ? rt_host_path(PTR(A3)) : NULL;
+    if (!path) { RET((uint32_t)def); return; }
+    FILE *f = fopen(path, "rb"); free(path);
+    if (!f) { RET((uint32_t)def); return; }
+    char line[1024]; int in = 0, val = def;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line; while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') { char *e = strchr(p, ']'); if (e) { *e = 0; in = !strcasecmp(p + 1, sec); } continue; }
+        if (!in) continue;
+        char *eq = strchr(p, '='); if (!eq) continue;
+        *eq = 0; char *k = p; size_t kl = strlen(k); while (kl && (k[kl-1]==' '||k[kl-1]=='\t')) k[--kl]=0;
+        char *ks = k; while (*ks==' '||*ks=='\t') ks++;
+        if (strcasecmp(ks, key)) continue;
+        val = atoi(eq + 1); break;
+    }
+    fclose(f); RET((uint32_t)val);
+}
+void I_kernel32_dll_WritePrivateProfileStringA(CPU *c) { (void)c; RET(1); }
+// WritePrivateProfileSectionA(section, string, file): the INI writer is a no-op, like WritePrivateProfileStringA.
+void I_kernel32_dll_WritePrivateProfileSectionA(CPU *c) { (void)c; RET(1); }
 
 // ---------------- interlocked singly-linked lists / misc ----------------
 void I_kernel32_dll_EncodePointer(CPU *c) { RET(A0); }
@@ -831,6 +968,17 @@ void I_kernel32_dll_RaiseException(CPU *c) {
         }
         return;   // handled: the game's __except block would ignore it
     }
+    void rt_cxx_throw(CPU *c, uint64_t obj, uint64_t ti);
+    // An MSVC C++ exception raised by translated CRT code (msvcr110!_CxxThrowException calls
+    // RaiseException(0xE06D7363, 1, {magic, pExceptionObject, pThrowInfo, imageBase})):
+    // dispatch it through the runtime's own unwinder instead of aborting here
+    if ((uint32_t)A0 == 0xE06D7363u && (uint32_t)A2 == 4 && A3 && rd64(A3) == 0x19930520u) {
+        uint64_t obj = rd64(A3 + 8), ti = rd64(A3 + 16);
+        rt_cxx_throw(c, obj, ti);   // returns only if no catch takes it
+        rt_log("[win32] uncaught C++ exception thrown at 0x%llx\n", (unsigned long long)rd64(c->rsp));
+        rt_backtrace(c);
+        abort();
+    }
     rt_log("[win32] RaiseException(code 0x%x, flags %u, %u args) from 0x%llx\n", (unsigned)A0, (unsigned)A1, (unsigned)A2, (unsigned long long)rd64(c->rsp));
     rt_backtrace(c);
     abort();
@@ -861,6 +1009,26 @@ void I_kernel32_dll_InterlockedFlushSList(CPU *c) {
 void I_kernel32_dll_RtlCaptureContext(CPU *c) { memset(PTR(A0), 0, 0x4d0); }
 void I_kernel32_dll_RtlLookupFunctionEntry(CPU *c) { if (A1) wr64(A1, gimage_base); RET(0); }
 void I_kernel32_dll_RtlVirtualUnwind(CPU *c) { RET(0); }
+// RtlUnwindEx: reached only when a translated module tries to unwind through the OS (MinGW GCC's SEH unwinder).
+// Log what it wants to unwind to before stopping: the exception record says what was thrown and where.
+void I_kernel32_dll_RtlUnwindEx(CPU *c) {
+    rt_log("[win32] RtlUnwindEx(target 0x%llx, ip 0x%llx, exc 0x%llx, ret 0x%llx, ctx 0x%llx)\n",
+           (unsigned long long)A0, (unsigned long long)A1, (unsigned long long)A2,
+           (unsigned long long)A3, (unsigned long long)AN(5));
+    if (A2) {
+        uint32_t code = rd32(A2), n = rd32(A2 + 0x18);
+        rt_log("[win32]   exception code 0x%x at 0x%llx, %u params:", code,
+               (unsigned long long)rd64(A2 + 0x10), n);
+        for (uint32_t i = 0; i < n && i < 15; i++) rt_log(" 0x%llx", (unsigned long long)rd64(A2 + 0x20 + 8 * i));
+        rt_log("\n");
+    }
+    if (AN(5)) {   // CONTEXT: Rip at +0xF8
+        rt_log("[win32]   context rip 0x%llx, rsp 0x%llx\n",
+               (unsigned long long)rd64(AN(5) + 0xF8), (unsigned long long)rd64(AN(5) + 0x98));
+    }
+    rt_backtrace(c);
+    abort();
+}
 
 void I_kernel32_dll_GetFileType(CPU *c) {
     uint64_t h = A0;

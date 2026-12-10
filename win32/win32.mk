@@ -29,10 +29,17 @@ CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
 GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
 TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES))
+TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(PROBES),--probes $(PROBES)) $(if $(STARTS),--starts $(STARTS))
+STARTS   ?=
+PROBES   ?=
 
 gen:
 	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
+
+# Imports the runtime does not implement (they would call unimpl_import): see tools/precheck.py.
+PRECHECK_FLAGS ?=
+precheck:
+	$(PYTHON) $(FW)/tools/precheck.py $(GAME_EXE) --framework $(FW) --project "$(CURDIR)" $(PRECHECK_FLAGS)
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
@@ -43,7 +50,7 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 $(BUILD)/libgame.a: $(GEN_OBJ)
 	rm -f $@; ar rcs $@ $^
 
-W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c wmvcore.c xaudio2_9.c
+W32_RT_C ?= rt32.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c galaxy32.c wmvcore.c xaudio2_9.c sockets32.c input_script.c
 W32_RT_M ?= cocoa32.m mtl_render.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping; none for a game with its own native renderer (no bridge, no DXVK or Vulkan in the build or the app)
@@ -60,10 +67,15 @@ include $(W32)/dxvk.mk
 include $(W32)/ffmpeg.mk
 include $(W32)/sm3msl.mk
 include $(FW)/kosmickrisp.mk
+include $(W32)/shader.mk
 RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/w32/%.o,$(W32_RT_M)) \
            $(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
-RT_OBJ  += $(BUILD)/w32/gamepad.o
+RT_OBJ  += $(BUILD)/w32/gamepad.o $(BUILD)/w32/gamepad_identity.o
+RT_OBJ  += $(BUILD)/w32/d3dx9_shader.o
+$(BUILD)/w32/gamepad_identity.o: $(FW)/runtime/gamepad_identity.c $(FW)/runtime/gamepad.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I$(FW)/runtime -c $< -o $@
 $(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
@@ -89,8 +101,8 @@ $(BUILD)/game/%.o: %.c $(W32_HDR)
 
 FRAMEWORKS ?= -framework CoreFoundation -framework AppKit -framework QuartzCore -framework Metal -framework MetalKit \
               -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics
-$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
+$(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(VKD3D_SHADER_LIB)
+	$(CC) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(SM3MSL_RT) $(VKD3D_SHADER_LIB) $(FFMPEG_LIBS) $(FRAMEWORKS) -lc++ -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 
@@ -106,6 +118,8 @@ APP_IMAGE      ?= $(GAME_EXE)
 APP_IMAGE_NAME ?= orig.exe
 APP_ICON       ?=
 APP_FLAGS      ?=
+GAME_DATA      ?=            # --game-data SRC[=name]: bundle a self-contained game folder into the app
+APP_SIGN       ?=            # --sign full|code|none (empty: make_app.py default, full)
 #   APP_RESOURCES            more files for Contents/Resources (FILE[=NAME] ...), e.g. a native renderer's metallib
 APP_RESOURCES  ?=
 app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
@@ -113,9 +127,10 @@ app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/$(APP_NAME) $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
 	    --resource "$(APP_IMAGE)=$(APP_IMAGE_NAME)" $(foreach r,$(APP_RESOURCES),--resource "$(r)") \
-	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
+	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(APP_ICON),--icon "$(APP_ICON)") \
+	    $(if $(GAME_DATA),--game-data "$(GAME_DATA)") $(if $(APP_SIGN),--sign $(APP_SIGN)) $(APP_FLAGS)
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: gen boot runtime app clean
+.PHONY: gen precheck boot runtime app clean

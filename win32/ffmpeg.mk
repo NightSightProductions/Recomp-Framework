@@ -3,7 +3,7 @@
 # swresample. Included by win32.mk; `make ffmpeg` builds $(FFMPEG_OUT)/lib/*.a.
 FFMPEG_SRC   = $(W32)/../third_party/ffmpeg
 FFMPEG_BUILD = $(BUILD)/ffmpeg-build
-FFMPEG_OUT   = $(abspath $(BUILD))/ffmpeg
+FFMPEG_OUT   ?= $(abspath $(BUILD))/ffmpeg
 FFMPEG_LIBS  = $(FFMPEG_OUT)/lib/libavformat.a $(FFMPEG_OUT)/lib/libavcodec.a $(FFMPEG_OUT)/lib/libswscale.a \
                $(FFMPEG_OUT)/lib/libswresample.a $(FFMPEG_OUT)/lib/libavutil.a
 FFMPEG_INC   = -I$(FFMPEG_OUT)/include

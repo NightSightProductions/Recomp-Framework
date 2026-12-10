@@ -17,6 +17,7 @@
 #include <mach/mach_vm.h>
 #include <crt_externs.h>
 #include <unistd.h>
+#include <string.h>
 
 int rt_strict;   // RT_STRICT=1: abort on unimplemented imports
 
@@ -38,6 +39,46 @@ void rt_log(const char *fmt, ...) {
 static struct { gfn fn; const char *name; } hostfns[NHOST];
 static int nhost;
 static pthread_mutex_t host_mu = PTHREAD_MUTEX_INITIALIZER;
+__attribute__((weak)) uint64_t rt_import_data(const char *name) {
+    const char *n = name ? strrchr(name, '!') : NULL; n = n ? n + 1 : name;
+    if (!n) return 0;
+    // CRT data exports are variables, not functions: an IAT slot for one must point at real storage. Otherwise the
+    // guest reads or writes through the slot's host-function address and faults (Estival crashed in msvcr110's
+    // startup on _fmode). A game may still override this weak definition in its own game.c.
+    static int fmode, commode;
+    static char cmdline[260];
+    static char *acmdln, *pgmptr;
+    static uint16_t wcmdline[260];
+    static uint16_t *wcmdln, *wpgmptr;
+    static int argc = 1;
+    static char *argv[2];
+    static uint16_t *wargv[2];
+    static char *envp[1];
+    static char **environ_p = envp;
+    static uint16_t *wenvp[1];
+    static uint16_t **wenviron_p = wenvp;
+    if (!acmdln) {   // one-time: the process is the game's executable, with no extra arguments
+        snprintf(cmdline, sizeof cmdline, "%s", rt_game.exe ? rt_game.exe : "game.exe");
+        acmdln = pgmptr = argv[0] = cmdline;
+        size_t k = 0; for (; cmdline[k] && k < 259; k++) wcmdline[k] = (unsigned char)cmdline[k];
+        wcmdline[k] = 0; wcmdln = wpgmptr = wargv[0] = wcmdline;
+    }
+    if (!strcmp(n, "_fmode")) return (uint64_t)(uintptr_t)&fmode;
+    if (!strcmp(n, "_commode")) return (uint64_t)(uintptr_t)&commode;
+    if (!strcmp(n, "_acmdln")) return (uint64_t)(uintptr_t)&acmdln;
+    if (!strcmp(n, "_wcmdln")) return (uint64_t)(uintptr_t)&wcmdln;
+    if (!strcmp(n, "_pgmptr")) return (uint64_t)(uintptr_t)&pgmptr;
+    if (!strcmp(n, "_wpgmptr")) return (uint64_t)(uintptr_t)&wpgmptr;
+    if (!strcmp(n, "__argc")) return (uint64_t)(uintptr_t)&argc;
+    if (!strcmp(n, "__argv")) return (uint64_t)(uintptr_t)&argv;
+    if (!strcmp(n, "__wargv")) return (uint64_t)(uintptr_t)&wargv;
+    if (!strcmp(n, "_environ")) return (uint64_t)(uintptr_t)&environ_p;
+    if (!strcmp(n, "_wenviron")) return (uint64_t)(uintptr_t)&wenviron_p;
+    if (!strcmp(n, "__initenv")) return (uint64_t)(uintptr_t)&environ_p;
+    if (!strcmp(n, "__winitenv")) return (uint64_t)(uintptr_t)&wenviron_p;
+    return 0;
+}
+
 uint64_t rt_host_fn(gfn f, const char *name) {
     pthread_mutex_lock(&host_mu);
     for (int i = 0; i < nhost; i++) if (hostfns[i].fn == f) { pthread_mutex_unlock(&host_mu); return HOSTFN_BASE + 16ull * i; }
@@ -143,10 +184,14 @@ void unimpl_import(CPU *c, const char *name) {
 void rt_backtrace(CPU *c) {
     rt_log("  in function 0x%llx; stack:", (unsigned long long)c->fn);
     int n = 0;
-    for (uint64_t p = c->rsp; p < c->stack_hi && p < c->rsp + 0x2000 && n < 16; p += 8) {
+    for (uint64_t p = c->rsp; p < c->stack_hi && p < c->rsp + 0x2000 && n < 24; p += 8) {
         uint64_t v = rd64(p);
-        // inside the exe's .text (its range from the fast lookup table; DOOM 2016's size was hard-coded here before)
-        if (v >= rt_fast_lo && v < rt_fast_lo + 16 * rt_fast_n) { rt_log(" %llx", (unsigned long long)v); n++; }
+        // any address inside the exe's .text, a loaded translated DLL, or a host function
+        int code = (v >= rt_fast_lo && v < rt_fast_lo + 16 * rt_fast_n) ||
+                   (v >= HOSTFN_BASE && v < HOSTFN_BASE + 16ull * nhost);
+        for (int i = 0; !code && i < nmodules; i++)
+            if (module_loaded[i] && v >= modules[i]->base && v < modules[i]->base + modules[i]->size) code = 1;
+        if (code) { rt_log(" %llx", (unsigned long long)v); n++; }
     }
     rt_log("\n");
 }
@@ -263,8 +308,12 @@ void rt_load_image(const char *path) {
         if (n && fread((void *)(uintptr_t)s->va, 1, n, f) != n) { rt_log("short read: %s\n", s->name); exit(1); }
     }
     fclose(f);
-    // imports: every IAT slot points at the native implementation (or its "unimplemented" stub)
-    for (int i = 0; i < ngimports; i++) wr64(gimports[i].slot, rt_host_fn(gimports[i].fn, gimports[i].name));
+    // imports: every IAT slot points at the native implementation (or its "unimplemented" stub), or at the
+    // game's storage when the import is a data export (rt_import_data)
+    for (int i = 0; i < ngimports; i++) {
+        uint64_t dv = rt_import_data(gimports[i].name);
+        wr64(gimports[i].slot, dv ? dv : rt_host_fn(gimports[i].fn, gimports[i].name));
+    }
 }
 
 // ---------------- translated DLLs ----------------
@@ -305,7 +354,10 @@ int rt_load_module(const GModule *m, const char *host_path) {
     }
     fclose(f);
     for (int i = 0; i < m->nrelocs; i++) wr64(m->relocs[i], rd64(m->relocs[i]) + (uint64_t)m->delta);   // rebased image
-    for (int i = 0; i < m->nimports; i++) wr64(m->imports[i].slot, rt_host_fn(m->imports[i].fn, m->imports[i].name));
+    for (int i = 0; i < m->nimports; i++) {
+        uint64_t dv = rt_import_data(m->imports[i].name);
+        wr64(m->imports[i].slot, dv ? dv : rt_host_fn(m->imports[i].fn, m->imports[i].name));
+    }
     rt_module_tls_attach(m);   // static TLS slot in every thread, before DllMain runs
     module_loaded[idx] = 1;
     rt_log("[rt] loaded %s at 0x%llx (%d functions)\n", m->name, (unsigned long long)m->base, m->nfuncs);
@@ -323,6 +375,17 @@ char *rt_module_file(const GModule *m, const char *win) {
     if (dir && *dir) {
         char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s.dll", dir, m->name);
         if (access(p, R_OK) == 0) return strdup(p);
+    }
+    // inside an app bundle, translated modules sit next to the executable (Contents/Resources/modules)
+    extern int _NSGetExecutablePath(char *, uint32_t *);
+    char exe[PATH_MAX]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) == 0) {
+        char *slash = strrchr(exe, '/'); if (slash) *slash = 0;
+        const char *sub[] = { "/../Resources/modules", "/modules" };
+        for (int i = 0; i < 2; i++) {
+            char p[PATH_MAX]; snprintf(p, sizeof p, "%s%s/%s.dll", exe, sub[i], m->name);
+            if (access(p, R_OK) == 0) return strdup(p);
+        }
     }
     return win ? rt_host_path(win) : NULL;
 }
@@ -416,6 +479,10 @@ static void crash(int sig, siginfo_t *si, void *uc) {
     if (dladdr((void *)pc, &di) && di.dli_sname) rt_log("[rt] native pc in %s+0x%llx\n", di.dli_sname, (unsigned long long)(pc - (uint64_t)di.dli_saddr));
     if (dladdr((void *)lr, &di) && di.dli_sname) rt_log("[rt] native lr in %s+0x%llx\n", di.dli_sname, (unsigned long long)(lr - (uint64_t)di.dli_saddr));
     rt_log("[rt] signal %d at address %p (guest function 0x%llx)\n", sig, si->si_addr, c ? (unsigned long long)c->fn : 0ull);
+    if (si->si_addr) {
+        const char *hn = rt_host_name((uint64_t)(uintptr_t)si->si_addr);
+        if (hn) rt_log("[rt] fault address is host function %s (a data import with no storage)\n", hn);
+    }
     if (c) {
         rt_log("  rax=%llx rcx=%llx rdx=%llx rbx=%llx rsp=%llx rbp=%llx rsi=%llx rdi=%llx\n  r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n",
                (unsigned long long)c->rax, (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->rbx,

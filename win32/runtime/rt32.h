@@ -43,6 +43,7 @@ void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noretur
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args);   // any convention: esp restored
 uint32_t rt_host_fn(gfn f, const char *name);   // native function -> guest-callable address (stdcall/cdecl as f does)
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name);   // same, with a context value
+uint32_t rt_host_fn_ctx_pop(void (*f)(CPU *, uintptr_t), uintptr_t ctx, uint32_t pop, const char *name);   // thunk leaves `pop` arg bytes for the dispatcher
 gfn rt_import_by_name(const char *dll, const char *name);   // shim for GetProcAddress
 CPU *rt_cpu(void);                              // the calling thread's CPU
 
@@ -62,6 +63,9 @@ uint32_t gstrdup(const char *s);
 extern uint32_t rt_watch_addr;
 void rt_watch_bulk(uint32_t dst, uint32_t n, const char *who);
 #define WATCH_BULK(dst, n, who) do { if (__builtin_expect(rt_watch_addr != 0, 0)) rt_watch_bulk((dst), (n), (who)); } while (0)
+const char *rt_func_name(uint32_t a);   // nearest translated function of a guest address (debug)
+void rt_dump_events(void);              // kernel32.c: log every event handle's state (RT_WATCHDOG)
+void rt_audio_describe(void);           // xaudio2_9.c: log the mixer's progress (RT_WATCHDOG)
 
 // per-thread state
 typedef struct RtThread {
@@ -70,6 +74,9 @@ typedef struct RtThread {
     uint32_t last_error;
     pthread_t pt;
     uint32_t handle;
+    // debugging (RT_WATCHDOG): what a synchronization wait is currently blocked on
+    uint32_t wait_h, wait_ms;
+    int waiting;
 } RtThread;
 RtThread *rt_thread(void);
 #define LAST_ERROR (rt_thread()->last_error)
@@ -85,12 +92,16 @@ typedef struct {
     const char *image;       // the executable image to load, e.g. a DRM-free copy made at build time ("orig.exe"):
                              // found in the app's Resources, next to the binary, or one folder up (dev builds)
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
+    int bundle_data;         // self-contained port: the game folder is <app>/Contents/Resources/game, resolved
+                             // relative to the executable by rt_resolve_bundle_dir (no external folder)
 } RtGame32;
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
 const char *rt_host_path(const char *win, char *out, size_t n);
 extern char rt_game_dir[1024], rt_data_dir[1024], rt_exe_dir[1024];
+// bundle_data: set rt_game_dir to <exe dir>/../Resources/game (the self-contained app's bundled game folder)
+void rt_resolve_bundle_dir(void);
 void rt_log_to_file(const char *name);   // not on a terminal: log to ~/Library/Logs/<name>.log (keeps 4 old ones)
 // set before rt_init: called once with the whole guest window while it is still mapped read/write and before anything
 // is protected (a GPU API can wrap it then, e.g. Metal's newBufferWithBytesNoCopy, which refuses PROT_NONE pages)

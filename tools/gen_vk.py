@@ -19,7 +19,7 @@ MANUAL = {
     "vkGetPhysicalDeviceSurfacePresentModesKHR", "vkAcquireNextImageKHR", "vkCreateImage", "vkCreateSampler", "vkCreateImageView",
     "vkCreateShaderModule", "vkCreateGraphicsPipelines", "vkCmdBindPipeline", "vkCmdDrawIndexed", "vkCmdDraw",
     "vkCmdDrawIndexedIndirect", "vkCmdDrawIndirect", "vkCmdDispatch", "vkCmdDispatchIndirect", "vkCreateComputePipelines",
-    "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT",
     "vkCreateDebugUtilsMessengerEXT", "vkDestroyDebugUtilsMessengerEXT",
     "vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties2", "vkGetPhysicalDeviceMemoryProperties2KHR",

@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 #include "native/wsi/native_host.h"
 extern "C" {
 #include "com32.h"
@@ -126,6 +127,44 @@ void pp_out(const D3DPRESENT_PARAMETERS *h, uint32_t g) {
 }
 
 int g_trace = -1;
+int g_scene_trace = -1;
+int rt_scene_trace(void) { if (g_scene_trace < 0) g_scene_trace = getenv("RT_TRACE_SCENE") != NULL; return g_scene_trace; }
+extern "C" const char *rt_func_name(uint32_t a);
+
+// Per-frame state for RT_TRACE_SCENE: how many draws happened and to which target. One line per distinct
+// configuration (render target, depth, viewport, shaders) makes a blank 3D scene obvious: either no draws, or
+// draws to an offscreen target, or a depth/viewport that rejects geometry.
+struct SceneInfo {
+    uint32_t draws = 0, rt_fmt = 0, rt_w = 0, rt_h = 0, ds_fmt = 0, ds_w = 0, ds_h = 0;
+    uint32_t vp[4] = {0, 0, 0, 0}, vs = 0, ps = 0, fvf = 0;
+};
+static SceneInfo g_scene, g_scene_last;
+static void surf_desc(uint32_t g, uint32_t *fmt, uint32_t *w, uint32_t *h) {
+    *fmt = *w = *h = 0;
+    Wrap *wr = unwrap_w(g);
+    if (!wr) return;
+    D3DSURFACE_DESC d;
+    if (wr->cls == 'S') static_cast<IDirect3DSurface9 *>(wr->host)->GetDesc(&d);
+    else if (wr->cls == 'T') static_cast<IDirect3DTexture9 *>(wr->host)->GetLevelDesc(0, &d);
+    else return;
+    *fmt = (uint32_t)d.Format; *w = d.Width; *h = d.Height;
+}
+
+// Why a SetRenderTarget/SetDepthStencilSurface call failed: the wrapper kind, the exact surface (format/size/
+// usage) and whether the host surface belongs to this device (DXVK rejects a foreign surface).
+static void log_target_failure(CPU *c, const char *what, uint32_t idx, uint32_t g, IUnknown *dev) {
+    Wrap *wr = unwrap_w(g);
+    if (!wr) { rt_log("[d3d9]   %s(%u) surface=0x%x (not our object) global_rt0=0x%x from %s",
+                      what, idx, g, rd32(0x103a0f0), rt_func_name(rd32(c->esp))); return; }
+    uint32_t fmt = 0, w = 0, h = 0, usage = 0; const char *cls = "?";
+    if (wr->cls == 'S') { D3DSURFACE_DESC d; static_cast<IDirect3DSurface9 *>(wr->host)->GetDesc(&d); cls = "surface"; fmt = d.Format; w = d.Width; h = d.Height; usage = d.Usage; }
+    else if (wr->cls == 'T') { D3DSURFACE_DESC d; static_cast<IDirect3DTexture9 *>(wr->host)->GetLevelDesc(0, &d); cls = "texture"; fmt = d.Format; w = d.Width; h = d.Height; usage = d.Usage; }
+    IDirect3DDevice9 *owner = nullptr;
+    if (wr->host) static_cast<IDirect3DResource9 *>(wr->host)->GetDevice(&owner);
+    int owned = owner && static_cast<IUnknown *>(owner) == dev;
+    rt_log("[d3d9]   %s(%u) wrapper=%s host=%p fmt=%u %ux%u usage=0x%x owned=%d from %s",
+           what, idx, cls, wr->host, fmt, w, h, usage, owned, rt_func_name(rd32(c->esp)));
+}
 
 // RT_DUMP_SHADERS=1: write every shader's bytecode (up to the end token) to <data dir>/shaders/{vs,ps}_<fnv>.bin
 void dump_shader(const char *kind, uint32_t g) {
@@ -148,7 +187,82 @@ void dump_shader(const char *kind, uint32_t g) {
     if (FILE *o = fopen(f, "wb")) { fwrite(t, 4, n, o); fclose(o); }
 }
 
+// A programmatic capture request (RT_INPUT_SCRIPT `shot=` steps, or any caller): the next presented frame is
+// written to this path. Overrides the RT_CAPTURE_FRAME time schedule for one frame.
+static std::mutex g_cap_mu;
+static char g_cap_req[1300];
+extern "C" void rt_capture_request(const char *path) {
+    std::lock_guard<std::mutex> l(g_cap_mu);
+    snprintf(g_cap_req, sizeof g_cap_req, "%s", path ? path : "");
+}
+
+static void capture_frame(Wrap *w) {
+    char out[1300] = {0};
+    {
+        std::lock_guard<std::mutex> l(g_cap_mu);
+        if (g_cap_req[0]) { snprintf(out, sizeof out, "%s", g_cap_req); g_cap_req[0] = 0; }
+    }
+    if (!out[0]) {
+    const char *path = getenv("RT_CAPTURE_FRAME");
+    if (!path) return;
+    static auto start = std::chrono::steady_clock::now();
+    // RT_CAPTURE_AFTER may be a comma-separated list of seconds; with more than one time each frame is written to
+    // <path> with "_<seconds>" before the extension ("out.bmp" -> "out_30.bmp"), so one run samples many points.
+    static double times[32]; static int ntimes = -1, next;
+    if (ntimes < 0) {
+        ntimes = 0; next = 0;
+        const char *e = getenv("RT_CAPTURE_AFTER");
+        if (!e || !*e) times[ntimes++] = 10;
+        else { const char *p = e; while (*p && ntimes < 32) { times[ntimes++] = atof(p); while (*p && *p != ',') p++; if (*p == ',') p++; } }
+    }
+    if (next >= ntimes) return;
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (elapsed < times[next]) return;
+    if (ntimes == 1) snprintf(out, sizeof out, "%s", path);
+    else {
+        const char *dot = strrchr(path, '.'); size_t stem = dot ? (size_t)(dot - path) : strlen(path);
+        snprintf(out, sizeof out, "%.*s_%g%s", (int)stem, path, times[next], dot ? dot : "");
+    }
+    next++;
+    }
+    auto *dev = static_cast<IDirect3DDevice9 *>(w->host);
+    IDirect3DSurface9 *back = nullptr, *readback = nullptr;
+    HRESULT hr = dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+    if (FAILED(hr)) return;
+    D3DSURFACE_DESC desc; back->GetDesc(&desc);
+    hr = dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &readback, nullptr);
+    if (SUCCEEDED(hr)) hr = dev->GetRenderTargetData(back, readback);
+    D3DLOCKED_RECT lock;
+    if (SUCCEEDED(hr)) hr = readback->LockRect(&lock, nullptr, D3DLOCK_READONLY);
+    if (SUCCEEDED(hr)) {
+        FILE *f = fopen(out, "wb");
+        if (f) {
+            uint8_t header[54] = {'B', 'M'};
+            auto put = [&](unsigned at, uint32_t value) { memcpy(header + at, &value, 4); };
+            put(2, 54 + desc.Width * desc.Height * 4); put(10, 54); put(14, 40);
+            put(18, desc.Width); put(22, -desc.Height); header[26] = 1; header[28] = 32;
+            fwrite(header, 1, 54, f);
+            for (uint32_t y = 0; y < desc.Height; y++) fwrite(static_cast<uint8_t *>(lock.pBits) + y * lock.Pitch, 4, desc.Width, f);
+            fclose(f); rt_log("[d3d9] captured %ux%u frame to %s", desc.Width, desc.Height, out);
+        }
+        readback->UnlockRect();
+    } else rt_log("[d3d9] frame capture failed: %08x", (unsigned)hr);
+    if (readback) readback->Release();
+    back->Release();
+}
+// DXVK has no D3DFMT_R8G8B8 (24-bit, 3 bytes/pixel) format at all (d3d9_format.cpp returns "Unsupported"),
+// while real Windows drivers accept it, usually by promoting it to a 32-bit format. For a render target or a
+// depth-stencil surface there is no CPU-visible layout to preserve, so promoting R8G8B8 to X8R8G8B8 (identical
+// RGB, alpha forced to 1) is exactly what a native driver does -- and lets a game that sizes its 3D target this
+// way create it. (A lockable, non-RT R8G8B8 texture would need 3-byte packing, so it is left alone.)
+static D3DFORMAT promote_unsupported(D3DFORMAT f, DWORD usage) {
+    if (f == D3DFMT_R8G8B8 && (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)))
+        return D3DFMT_X8R8G8B8;
+    return f;
+}
+
 uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
+    if (reinterpret_cast<Wrap *>(self)->cls == 'd' && m->vidx == 17) capture_frame(reinterpret_cast<Wrap *>(self));
     Wrap *w = reinterpret_cast<Wrap *>(self);
     U a[12] = {0};
     void *outs[4] = {0}; uint32_t out_guest[4]; char out_cls[4]; int nout = 0;
@@ -175,11 +289,18 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
         default: rt_fatal("d3d9 bridge: bad signature %s", m->sig);
         }
     }
+    // Promote an unsupported R8G8B8 *render target* to X8R8G8B8 before the host call (see promote_unsupported).
+    if (!strcmp(m->name, "CreateTexture") && a[4] == D3DFMT_R8G8B8 && (a[3] & 1u))
+        a[4] = D3DFMT_X8R8G8B8;
+    else if (!strcmp(m->name, "CreateRenderTarget") && a[2] == D3DFMT_R8G8B8)
+        a[2] = D3DFMT_X8R8G8B8;
     uint32_t r = reinterpret_cast<Fn12>(vfn(w->host, m->vidx))(w->host, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
     for (int k = 0; k < nout; k++) wr32(out_guest[k], wrap(outs[k], out_cls[k]));
     // failures are always worth a line (queries' "not ready" S_FALSE and D3DERR_NOTAVAILABLE probes are not failures)
     if ((int32_t)r < 0 && r != 0x8876086Au && strcmp(m->name, "GetData") && strcmp(m->name, "TestCooperativeLevel")) {
         rt_log("[d3d9] %s failed: 0x%08x", m->name, r);
+        if (rt_scene_trace() && !strcmp(m->name, "SetRenderTarget")) log_target_failure(c, "SetRenderTarget", M(1), M(2), w->host);
+        if (rt_scene_trace() && !strcmp(m->name, "SetDepthStencilSurface")) log_target_failure(c, "SetDepthStencilSurface", 0, M(1), w->host);
         for (int k = 0; k < npp; k++) {
             const D3DPRESENT_PARAMETERS &q = pps[k];
             rt_log("[d3d9]   present params: %ux%u fmt %u x%u ms %u swap %u hwnd %p windowed %d depth %d/%u flags 0x%x refresh %u interval 0x%x",
@@ -189,6 +310,63 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
         }
     }
     for (int k = 0; k < npp; k++) pp_out(&pps[k], pp_guest[k]);
+    if (rt_scene_trace() && (!strcmp(m->name, "BeginScene") || !strcmp(m->name, "EndScene") || !strcmp(m->name, "Clear") || !strcmp(m->name, "Present")))
+        rt_log("[scene] %-12s dev=%p -> 0x%08x from %s", m->name, (void *)w->host, r, rt_func_name(rd32(c->esp)));
+    if (rt_scene_trace()) {
+        const char *nm = m->name;
+        if (!strcmp(nm, "DrawIndexedPrimitive") || !strcmp(nm, "DrawPrimitive") ||
+            !strcmp(nm, "DrawPrimitiveUP") || !strcmp(nm, "DrawIndexedPrimitiveUP")) g_scene.draws++;
+        else if (!strcmp(nm, "SetRenderTarget")) {
+            if (M(1) == 0) surf_desc(M(2), &g_scene.rt_fmt, &g_scene.rt_w, &g_scene.rt_h);
+            static uint32_t last_rt0 = 0xdeadbeefu;
+            if (M(1) == 0 && M(2) != last_rt0) { rt_log("[scene] SetRenderTarget(0, 0x%x) hr=0x%08x", M(2), r); last_rt0 = M(2); }
+        }
+        else if (!strcmp(nm, "SetDepthStencilSurface")) {
+            surf_desc(M(1), &g_scene.ds_fmt, &g_scene.ds_w, &g_scene.ds_h);
+            static uint32_t last_ds = 0xdeadbeefu;
+            if (M(1) != last_ds) { rt_log("[scene] SetDepthStencilSurface(0x%x) hr=0x%08x", M(1), r); last_ds = M(1); }
+        }
+        else if (!strcmp(nm, "CreateRenderTarget") || !strcmp(nm, "CreateDepthStencilSurface") ||
+                 !strcmp(nm, "GetBackBuffer")) {
+            rt_log("[scene] %s -> hr=0x%08x out=0x%x", nm, r, nout ? rd32(out_guest[0]) : 0);
+        }
+        else if (!strcmp(nm, "CreateTexture") && (M(4) & 1u)) {   // D3DUSAGE_RENDERTARGET
+            rt_log("[scene] CreateTexture(RT) %ux%u lv=%u fmt=%u pool=%u -> hr=0x%08x out=0x%x",
+                   M(1), M(2), M(3), M(5), M(6), r, nout ? rd32(out_guest[0]) : 0);
+        }
+        else if (!strcmp(nm, "GetSurfaceLevel")) {
+            rt_log("[scene] GetSurfaceLevel lv=%u -> hr=0x%08x out=0x%x", M(1), r, nout ? rd32(out_guest[0]) : 0);
+        }
+        else if (!strcmp(nm, "Reset")) {
+            rt_log("[scene] Reset -> hr=0x%08x", r);
+        }
+        else if (!strcmp(nm, "SetViewport") && M(1)) {
+            uint32_t v = M(1);
+            g_scene.vp[0] = rd32(v); g_scene.vp[1] = rd32(v + 4); g_scene.vp[2] = rd32(v + 8); g_scene.vp[3] = rd32(v + 12);
+        }
+        else if (!strcmp(nm, "SetVertexShader")) g_scene.vs = M(1);
+        else if (!strcmp(nm, "SetPixelShader")) g_scene.ps = M(1);
+        else if (!strcmp(nm, "SetFVF")) g_scene.fvf = M(1);
+        else if (!strcmp(nm, "Present")) {
+            static uint32_t lg[3] = {~0u, ~0u, ~0u};
+            uint32_t g0 = rd32(0x103a0f0), g1 = rd32(0x103a0c8), g2 = rd32(0x103a0bf);
+            if (g0 != lg[0] || g1 != lg[1] || g2 != lg[2]) {
+                rt_log("[scene] engine globals rt0=0x%x depth=0x%x flag=%u  createFn[7463bc]=0x%x (%s)",
+                       g0, g1, g2, rd32(0x7463bc), rt_func_name(rd32(0x7463bc)));
+                lg[0] = g0; lg[1] = g1; lg[2] = g2;
+            }
+        }
+        else if (!strcmp(nm, "EndScene") && r == 0) {
+            SceneInfo cmp = g_scene, last = g_scene_last; cmp.draws = 0; last.draws = 0;
+            if (g_scene.draws && memcmp(&cmp, &last, sizeof cmp)) {
+                rt_log("[scene] frame draws=%u rt0=%ux%u fmt=%u ds=%ux%u fmt=%u vp=%u,%u,%u,%u vs=%x ps=%x fvf=%x",
+                       g_scene.draws, g_scene.rt_w, g_scene.rt_h, g_scene.rt_fmt, g_scene.ds_w, g_scene.ds_h, g_scene.ds_fmt,
+                       g_scene.vp[0], g_scene.vp[1], g_scene.vp[2], g_scene.vp[3], g_scene.vs, g_scene.ps, g_scene.fvf);
+                g_scene_last = g_scene;
+            }
+            g_scene.draws = 0;
+        }
+    }
     if (g_trace < 0) g_trace = getenv("RT_D3D9_TRACE") != NULL;
     if (g_trace) rt_log("[d3d9] %s(%s) -> 0x%x", m->name, m->sig, r);
     return r;
@@ -487,9 +665,20 @@ int rt_cocoa_refresh_hz(void);
 int rt_cocoa_set_fullscreen(uint32_t hwnd, int on);
 void *rt_window_layer(uint32_t hwnd);
 void rt_window_size(uint32_t hwnd, int *w, int *h);
+void rt_cocoa_surface_size(uint32_t hwnd, uint32_t *w, uint32_t *h);
 void rt_cocoa_screen_size(int *w, int *h);
 }
-void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) { int a = 0, b = 0; rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b); *w = (uint32_t)a; *h = (uint32_t)b; }
+void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) {
+    rt_cocoa_surface_size((uint32_t)(uintptr_t)hwnd, w, h);
+    if (getenv("RT_TRACE_PRESENT")) {
+        static uint32_t last_w, last_h;
+        if (*w != last_w || *h != last_h) {
+            int guest_w, guest_h; rt_window_size((uint32_t)(uintptr_t)hwnd, &guest_w, &guest_h);
+            rt_log("[d3d9] presentation extent %ux%u (guest client %dx%d)", *w, *h, guest_w, guest_h);
+            last_w = *w; last_h = *h;
+        }
+    }
+}
 void *wsi_layer(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd); }
 int wsi_is_window(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd) != nullptr; }
 int wsi_fullscreen(void *hwnd, int on) { return rt_cocoa_set_fullscreen((uint32_t)(uintptr_t)hwnd, on); }
@@ -564,5 +753,92 @@ SHIM(d3d9_Direct3DCreate9, 1) {
     return wrap(d, '3');
 }
 SHIM(d3d9_D3DPERF_GetStatus, 0) { return 0; }
+SHIM(d3dx9_43_D3DXCreateTexture, 8) {
+    auto *dev = static_cast<IDirect3DDevice9 *>(unwrap(ARG(0)));
+    if (!dev || !ARG(7)) return D3DERR_INVALIDCALL;
+    uint32_t w = ARG(1), h = ARG(2), levels = ARG(3);
+    if (!w || w == 0xffffffffu) w = 256;
+    if (!h || h == 0xffffffffu) h = 256;
+    if (levels == 0xffffffffu) levels = 0;
+    D3DFORMAT fmt = static_cast<D3DFORMAT>(ARG(5));
+    if (fmt == D3DFMT_UNKNOWN || ARG(5) == 0xffffffffu) fmt = D3DFMT_A8R8G8B8;
+    D3DFORMAT want = fmt;
+    fmt = promote_unsupported(fmt, ARG(4));
+    IDirect3DTexture9 *texture = nullptr;
+    HRESULT hr = dev->CreateTexture(w, h, levels, ARG(4), fmt, static_cast<D3DPOOL>(ARG(6)), &texture, nullptr);
+    if (FAILED(hr) && fmt == D3DFMT_X8R8G8B8)   // a driver that lacks X8R8G8B8 RTs: A8R8G8B8 is the same memory
+        hr = dev->CreateTexture(w, h, levels, ARG(4), D3DFMT_A8R8G8B8, static_cast<D3DPOOL>(ARG(6)), &texture, nullptr);
+    if (rt_scene_trace())
+        rt_log("[scene] D3DXCreateTexture %ux%u lv=%u usage=0x%x fmt=%u%s -> hr=0x%08x tex=%p", w, h, levels, ARG(4), want,
+               fmt != want ? " (promoted)" : "", hr, (void *)texture);
+    wr32(ARG(7), SUCCEEDED(hr) ? wrap(texture, 'T') : 0);
+    return hr;
+}
+SHIM(d3dx9_43_D3DXCreateFontA, 12) {
+    if (ARG(11)) wr32(ARG(11), 0);
+    return E_NOTIMPL;
+}
+struct DdsInfo {
+    uint32_t width, height, levels, format, block, bytes;
+};
+static bool dds_info(uint32_t src, uint32_t size, DdsInfo &d) {
+    if (size < 128 || rd32(src) != 0x20534444 || rd32(src + 4) != 124) return false;
+    d.width = rd32(src + 16); d.height = rd32(src + 12);
+    d.levels = std::max(1u, rd32(src + 28)); d.block = 0; d.bytes = 0;
+    uint32_t flags = rd32(src + 80);
+    if (flags & 4) {
+        d.format = rd32(src + 84);
+        if (d.format == D3DFMT_DXT1) d.block = 8;
+        else if (d.format == D3DFMT_DXT2 || d.format == D3DFMT_DXT3 || d.format == D3DFMT_DXT4 || d.format == D3DFMT_DXT5) d.block = 16;
+        else return false;
+    } else if ((flags & 0x40) && rd32(src + 88) == 32 && rd32(src + 92) == 0xff0000 && rd32(src + 100) == 0xff) {
+        d.format = (flags & 1) ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8; d.bytes = 4;
+    } else if ((flags & 0x20000) && rd32(src + 88) == 8) { d.format = D3DFMT_L8; d.bytes = 1; }
+    else return false;
+    return d.width && d.height && d.width <= 16384 && d.height <= 16384 && d.levels <= 15;
+}
+static void dds_write_info(uint32_t out, const DdsInfo &d) {
+    if (!out) return;
+    wr32(out, d.width); wr32(out + 4, d.height); wr32(out + 8, 1); wr32(out + 12, d.levels);
+    wr32(out + 16, d.format); wr32(out + 20, D3DRTYPE_TEXTURE); wr32(out + 24, 4); // D3DXIFF_DDS
+}
+SHIM(d3dx9_43_D3DXGetImageInfoFromFileInMemory, 3) {
+    DdsInfo d;
+    if (!dds_info(ARG(0), ARG(1), d)) { rt_log("[d3dx9] unsupported image magic=%08x size=%u", rd32(ARG(0)), ARG(1)); return 0x88760b59u; }
+    dds_write_info(ARG(2), d); return 0;
+}
+SHIM(d3dx9_43_D3DXCreateTextureFromFileInMemoryEx, 15) {
+    auto *dev = static_cast<IDirect3DDevice9 *>(unwrap(ARG(0)));
+    DdsInfo d; uint32_t src = ARG(1), size = ARG(2);
+    if (!dev || !ARG(14) || !dds_info(src, size, d)) return 0x88760b59u;
+    wr32(ARG(14), 0);
+    uint32_t width = ARG(3), height = ARG(4), levels = ARG(5), fmt = ARG(7);
+    if (!width || width >= 0xfffffffdu) width = d.width;
+    if (!height || height >= 0xfffffffdu) height = d.height;
+    if (!levels || levels == 0xffffffffu) levels = d.levels;
+    if (!fmt || fmt >= 0xfffffffdu) fmt = d.format;
+    if (width != d.width || height != d.height || fmt != d.format || levels > d.levels || ARG(11)) {
+        rt_log("[d3dx9] DDS conversion required: %ux%u fmt=%x -> %ux%u fmt=%x levels=%u/%u key=%x",
+               d.width, d.height, d.format, width, height, fmt, levels, d.levels, ARG(11));
+        return E_NOTIMPL;
+    }
+    IDirect3DTexture9 *texture = nullptr;
+    HRESULT hr = dev->CreateTexture(width, height, levels, ARG(6), static_cast<D3DFORMAT>(fmt), static_cast<D3DPOOL>(ARG(8)), &texture, nullptr);
+    if (FAILED(hr)) return hr;
+    uint32_t offset = 128;
+    for (uint32_t level = 0; level < levels; level++) {
+        uint32_t rows = d.block ? (height + 3) / 4 : height;
+        uint32_t rowbytes = d.block ? ((width + 3) / 4) * d.block : width * d.bytes;
+        if ((uint64_t)offset + (uint64_t)rows * rowbytes > size) { texture->Release(); return 0x88760b59u; }
+        D3DLOCKED_RECT lock;
+        hr = texture->LockRect(level, &lock, nullptr, 0);
+        if (FAILED(hr)) { texture->Release(); return hr; }
+        for (uint32_t row = 0; row < rows; row++)
+            memcpy(static_cast<uint8_t *>(lock.pBits) + row * lock.Pitch, G2H(src + offset + row * rowbytes), rowbytes);
+        texture->UnlockRect(level); offset += rows * rowbytes;
+        width = std::max(1u, width / 2); height = std::max(1u, height / 2);
+    }
+    dds_write_info(ARG(12), d); wr32(ARG(14), wrap(texture, 'T')); return 0;
+}
 SHIM(d3d9_D3DPERF_SetOptions, 1) { return 0; }
 }

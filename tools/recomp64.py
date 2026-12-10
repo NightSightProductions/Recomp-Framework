@@ -142,8 +142,8 @@ class FuncGen:
 
     def decode(self, a):
         if not self.in_region(a): return None
-        hi = next(h for l, h in self.ranges if l <= a < h)
-        for i in self.tr.md.disasm(self.pe.read(a, min(16, hi - a)), a, 1):
+        # read a full instruction window (an instruction may straddle a region end that a bogus start cut short)
+        for i in self.tr.md.disasm(self.pe.read(a, 16), a, 1):
             return i
         return None
 
@@ -402,7 +402,7 @@ class FuncGen:
         # setjmp must run in this function's own native frame (it returns again when longjmp comes back), so the call
         # becomes an inline site (see funcs.h); the barrier around it reloads every register afterwards
         if (op.type == X.X86_OP_IMM and op.imm in self.tr.setjmp_thunks) or (op.type == X.X86_OP_MEM and op.mem.base == X.X86_REG_RIP
-                and self.pe.iat.get(i.address + i.size + op.mem.disp, "").split("!")[-1] in ("__intrinsic_setjmp", "_setjmp", "setjmp")):
+                and self.pe.iat.get(i.address + i.size + op.mem.disp, "").split("!")[-1] in ("__intrinsic_setjmp", "__intrinsic_setjmpex", "_setjmp", "setjmp")):
             e("PUSH(c, 0x%xull); rt_setjmp_site(c); C.rsp += 8;" % nxt)
             return
         if op.type == X.X86_OP_IMM:
@@ -438,6 +438,12 @@ class FuncGen:
         f.append("    uint64_t cf = 0, zf = 0, sf = 0, of = 0, pr = 0; (void)cf; (void)zf; (void)sf; (void)of; (void)pr;")
         f.append("    c->fn = 0x%xull;" % self.addr)
         if self.addr in getattr(self.tr, "eh_sites", ()): f.append("    rt_eh_site(c);")
+        # A function entered mid-function (a setjmp/catch continuation, or a branch into a shared block) has code
+        # below its entry in the sorted emission; without this jump it would start executing there instead
+        if self.ins and self.ins[0].address != self.addr:
+            self.labels.add(self.addr)
+            self.tr.midentry = getattr(self.tr, "midentry", 0) + 1
+            f.append("    goto L_%x;" % self.addr)
         last = None
         for i in self.ins:
             if last is not None and not self.ends_block(last) and i.address != last.address + last.size:
@@ -1297,6 +1303,7 @@ class Translator:
         """Function set: .pdata primaries + direct call targets + code pointers found through relocations."""
         pe = self.pe
         self.setjmp_conts = set(); self.setjmp_thunks = set()
+        self.eh_sites = set(); self.eh_conts = set()
         starts = set(pe.func_starts) | {pe.entry} | {v for v in pe.exports.values() if pe.is_code(v)}
         lite = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
         code = pe.read_code()
@@ -1306,7 +1313,7 @@ class Translator:
         def inside(a):
             k = bisect.bisect_right(cov_lo, a) - 1
             return k >= 0 and covered[k][0] <= a < covered[k][1]
-        calls = set()
+        calls = set(); jumps = set()
         for s, (e, u) in pe.pdata.items():
             o = s - pe.text_lo
             for (a, sz, mn, opst) in lite.disasm_lite(code[o:e - pe.text_lo], s):
@@ -1318,13 +1325,19 @@ class Translator:
                     t = int(opst, 16)
                     if mn == "call" or not (s <= t < e):   # tail jumps leaving the function
                         calls.add(t)
+                    if mn[0] == "j" and not (s <= t < e):
+                        jumps.add(t)
         for t in calls:
             if pe.is_code(t) and (t in pe.pdata or not inside(t)):
                 starts.add(t)
+            elif pe.is_code(t) and t in jumps and inside(t) and t not in pe.pdata:
+                # a branch into the middle of another function (identical-code folding, shared cold blocks):
+                # enter there, with the containing function's whole range, like a catch continuation
+                starts.add(t); self.eh_conts.add(t)
         # setjmp continuations: longjmp (runtime) re-enters the guest at the instruction after `call setjmp`, so each
         # such return address becomes a function of its own (the containing function also keeps that code inline).
         # Byte scan: the import thunks (jmp [slot]) have no .pdata, so a per-function sweep would not see them.
-        sj_slots = {a for a, n in pe.iat.items() if n.split("!")[-1] in ("__intrinsic_setjmp", "_setjmp", "setjmp")}
+        sj_slots = {a for a, n in pe.iat.items() if n.split("!")[-1] in ("__intrinsic_setjmp", "__intrinsic_setjmpex", "_setjmp", "setjmp")}
         sj_targets = self.setjmp_thunks
         for i in range(len(code) - 6):
             if code[i] == 0xFF and code[i + 1] == 0x25:   # jmp qword ptr [rip+disp32]
@@ -1339,7 +1352,6 @@ class Translator:
         # C++ catch: a function with a __CxxFrameHandler3 try block keeps a host jmp_buf for its frame (rt_eh_site),
         # and the address each catch block (a funclet) returns, where the function goes on after the catch, becomes a
         # function of its own that the runtime enters there (runtime/cxxeh.c)
-        self.eh_sites = set(); self.eh_conts = set()
         def u32s(fmt, a): return struct.unpack(fmt, pe.read(a, struct.calcsize(fmt)))
         for s, (h, hd) in pe.handler.items():
             try:
@@ -1370,48 +1382,94 @@ class Translator:
         # start found later cuts its region shorter: branches that were inside it may now leave it (a shared
         # "add rax, 0x40; ret" tail found from elsewhere splits a function whose jne still targets its own end)
         scanned = {}
-        while True:
-            srt = sorted(starts)
-            new = set()
-            for k, s0 in enumerate(srt):
-                if s0 in pe.pdata or not pe.is_code(s0): continue
-                nxt = srt[k + 1] if k + 1 < len(srt) else pe.text_hi
-                k2 = bisect.bisect_right(cov_lo, s0)
-                hi = min(nxt, cov_lo[k2] if k2 < len(cov_lo) else pe.text_hi, pe.code_end(s0))
-                if scanned.get(s0) == hi: continue
-                scanned[s0] = hi
-                o = s0 - pe.text_lo
-                end = hi; jumps = []
-                for (a, sz, mn, opst) in lite.disasm_lite(code[o:hi - pe.text_lo], s0):
-                    if mn == "lea":
-                        t = lea_target(a, sz, opst)
-                        # hi is only the next *known* start, so a target inside [s0, hi) may still be
-                        # another function: take it when it sits on a boundary (after int3 padding or a ret)
-                        boundary = t is not None and s0 < t < hi and code[t - pe.text_lo - 1] in (0xCC, 0xC3)
-                        if t is not None and (not (s0 <= t < hi) or boundary) and pe.is_code(t) and t not in starts \
-                                and (t in pe.pdata or not inside(t)):
-                            new.add(t)
-                        continue
-                    if opst.startswith("0x") and (mn == "call" or mn[0] == "j"):
-                        t = int(opst, 16)
-                        if (mn == "call" or not (s0 <= t < hi)) and pe.is_code(t) and t not in starts \
-                                and (t in pe.pdata or not inside(t)):
-                            new.add(t)
-                        elif mn[0] == "j" and not (s0 <= t < hi) and pe.is_code(t) and t not in starts and inside(t) \
-                                and t not in pe.pdata:
-                            # a jump into the middle of another function (hand-written code sharing blocks, Oodle):
-                            # entered there, with the containing function's whole range, like a catch continuation
-                            new.add(t); self.eh_conts.add(t)
-                        elif mn == "jmp": jumps.append(t)
-                    if mn in ("ret", "int3") or (mn == "jmp" and opst.startswith("0x")): 
-                        if mn == "int3": end = a; break
-                # a jump past the int3 padding that ends this function is a tail call into the next one (thunks
-                # that adjust an argument and jump to a neighbour), not a branch inside it
-                for t in jumps:
-                    if end <= t < hi and pe.is_code(t) and t not in starts and not inside(t): new.add(t)
-            if not new: break
-            starts |= new
+        def scan_leaves():
+            nonlocal starts
+            while True:
+                srt = sorted(starts)
+                new = set()
+                for k, s0 in enumerate(srt):
+                    if s0 in pe.pdata or not pe.is_code(s0): continue
+                    nxt = srt[k + 1] if k + 1 < len(srt) else pe.text_hi
+                    k2 = bisect.bisect_right(cov_lo, s0)
+                    hi = min(nxt, cov_lo[k2] if k2 < len(cov_lo) else pe.text_hi, pe.code_end(s0))
+                    if scanned.get(s0) == hi: continue
+                    scanned[s0] = hi
+                    o = s0 - pe.text_lo
+                    end = hi; jumps = []
+                    for (a, sz, mn, opst) in lite.disasm_lite(code[o:hi - pe.text_lo], s0):
+                        if mn == "lea":
+                            t = lea_target(a, sz, opst)
+                            # hi is only the next *known* start, so a target inside [s0, hi) may still be
+                            # another function: take it when it sits on a boundary (after int3 padding or a ret)
+                            boundary = t is not None and s0 < t < hi and code[t - pe.text_lo - 1] in (0xCC, 0xC3)
+                            if t is not None and (not (s0 <= t < hi) or boundary) and pe.is_code(t) and t not in starts \
+                                    and (t in pe.pdata or not inside(t)):
+                                new.add(t)
+                            continue
+                        if opst.startswith("0x") and (mn == "call" or mn[0] == "j"):
+                            t = int(opst, 16)
+                            if (mn == "call" or not (s0 <= t < hi)) and pe.is_code(t) and t not in starts \
+                                    and (t in pe.pdata or not inside(t)):
+                                new.add(t)
+                            elif mn[0] == "j" and not (s0 <= t < hi) and pe.is_code(t) and t not in starts and inside(t) \
+                                    and t not in pe.pdata:
+                                # a jump into the middle of another function (hand-written code sharing blocks, Oodle):
+                                # entered there, with the containing function's whole range, like a catch continuation
+                                new.add(t); self.eh_conts.add(t)
+                            elif mn == "jmp": jumps.append(t)
+                        if mn in ("ret", "int3") or (mn == "jmp" and opst.startswith("0x")): 
+                            if mn == "int3": end = a; break
+                    # a jump past the int3 padding that ends this function is a tail call into the next one (thunks
+                    # that adjust an argument and jump to a neighbour), not a branch inside it
+                    for t in jumps:
+                        if end <= t < hi and pe.is_code(t) and t not in starts and not inside(t): new.add(t)
+                if not new: break
+                starts |= new
+        scan_leaves()
+
         starts = {s for s in starts if s not in pe.chain_parent}
+        # Cold code that .pdata does not cover (MSVC adjustor thunks, switch cases, catch funclets) is still
+        # reachable: jump tables, vtables and exception-handler tables hold its RVA as a 4-byte entry. Take any
+        # such entry that lands on code no function covers, so an indirect call reaches translated code.
+        text = next((s for s in pe.sections if s[0] == ".text"), None)
+        if TABLE_TARGETS and text:
+            tlo, thi = text[1], text[1] + text[2]
+            hits = set()
+            for sec in pe.sections:
+                if sec[0] not in (".rdata", ".data", ".text"): continue
+                try: data = pe.read(sec[1], sec[4])
+                except KeyError: continue
+                for off in range(0, len(data) - 4, 4):
+                    v = struct.unpack_from("<I", data, off)[0]
+                    a = pe.base + v
+                    if tlo <= a < thi and a not in starts and not inside(a) and a not in pe.pdata and pe.is_code(a):
+                        hits.add(a)
+            # A table entry is a function of its own only if it is cold code: not reachable by fall-through from an
+            # enclosing function (drop: it is an internal block) and not landing mid-instruction. Cold code sits
+            # after a terminator (ret/jmp/int3), so the fall-through sweep stops there and keeps it.
+            if hits:
+                def cold_prev(mn, op):
+                    if mn in ("ret", "int3", "ud2", "hlt") or mn.startswith("ret") or mn.endswith(" ret"): return True
+                    # a direct jmp ends a block; an indirect jmp is a jump-table dispatch whose following block
+                    # belongs to the dispatching function (it is a case, not a function of its own)
+                    return mn == "jmp" and bool(op) and op[:2].lower() == "0x"
+                srt = sorted(starts)
+                kept = set()
+                for h in hits:
+                    k3 = bisect.bisect_right(srt, h) - 1
+                    s0 = srt[k3] if k3 >= 0 else h
+                    a, pmn, pop, mid = s0, None, None, False
+                    while a < h:
+                        ins = next(lite.disasm_lite(code[a - pe.text_lo:a - pe.text_lo + 16], a, 1), None)
+                        if not ins: break
+                        if ins[0] < h < ins[0] + ins[1]: mid = True; break
+                        pmn, pop, a = ins[2], ins[3], ins[0] + ins[1]
+                    if not mid and not (a == h and a != s0 and pmn is not None and not cold_prev(pmn, pop)):
+                        kept.add(h)
+                print("table targets: %d (dropped %d inside functions)" % (len(kept), len(hits) - len(kept)))
+                hits = kept
+            starts |= hits
+            scan_leaves()   # a thunk's tail jump may lead to another cold function
         # Scanning junk (padding, embedded data) can yield "starts" in the middle of a real instruction.
         # Such a start would cut the previous function's region short (even to nothing), so drop any
         # non-.pdata start that the previous start's straight-line code runs across.
@@ -1484,6 +1542,7 @@ TR = None
 NATIVE = {}   # guest function address -> native C replacement (from --native FILE: "addr name" lines)
 PROBES = {}   # guest instruction address -> [C run before it] (from --probes FILE: "addr C code" lines; debugging)
 PATCHES = {}  # guest instruction address -> C replacing its translation (from --patches FILE: "addr C code" lines)
+TABLE_TARGETS = False   # --table-targets: add cold code reachable only through RVA tables (adjustor thunks...)
 def _work(chunk):
     TR.unsupported = collections.Counter(); TR.imports_used = set()
     out = []
@@ -1553,10 +1612,11 @@ def write_module_tables(outdir, module, pe, allimp):
 
 
 def main():
-    global TR
+    global TR, TABLE_TARGETS
     path, outdir = sys.argv[1], sys.argv[2]
     jobs = os.cpu_count()
     only = None
+    TABLE_TARGETS = "--table-targets" in sys.argv
     module = sys.argv[sys.argv.index("--module") + 1] if "--module" in sys.argv else None
     if "--only" in sys.argv:
         only = [int(x, 16) for x in sys.argv[sys.argv.index("--only") + 1].split(",")]

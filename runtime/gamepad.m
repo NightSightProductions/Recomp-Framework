@@ -4,6 +4,7 @@
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
 #include "rt.h"
+#include "gamepad.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -117,6 +118,49 @@ int gamepad_connected(int user) {
     int r = pads[user].gc.extendedGamepad != nil;
     pthread_mutex_unlock(&pmu);
     return r;
+}
+
+int gamepad_snapshot(GamepadInfo out[GAMEPAD_SLOTS]) {
+    pthread_once(&once, init);
+    int n = 0; pthread_mutex_lock(&pmu);
+    for (int i = 0; i < GAMEPAD_SLOTS; i++) if (pads[i].gc.extendedGamepad)
+        gamepad_identity(i, pads[i].gc.vendorName.UTF8String, &out[n++]);
+    pthread_mutex_unlock(&pmu);
+    return n;
+}
+// DirectInput state of a pad: axes[6] = {LX, LY, RX, RY, LT(0..32767), RT(0..32767)} (Y negative = up),
+// *pov in centidegrees or -1 centered, *buttons = Xbox-order bitfield. Returns 1 if connected.
+int gamepad_di_state(int slot, int32_t axes[6], int32_t *pov, uint32_t *buttons) {
+    pthread_once(&once, init);
+    if (slot < 0 || slot > 3) return 0;
+    pthread_mutex_lock(&pmu);
+    GCExtendedGamepad *g = pads[slot].gc.extendedGamepad;
+    if (!g) { pthread_mutex_unlock(&pmu); return 0; }
+    axes[0] = axis(g.leftThumbstick.xAxis.value);  axes[1] = axis(-g.leftThumbstick.yAxis.value);
+    axes[2] = axis(g.rightThumbstick.xAxis.value); axes[3] = axis(-g.rightThumbstick.yAxis.value);
+    axes[4] = (int32_t)(g.leftTrigger.value * 32767.0f + 0.5f);
+    axes[5] = (int32_t)(g.rightTrigger.value * 32767.0f + 0.5f);
+    uint32_t b = 0;
+    if (g.buttonA.pressed) b |= 1u << 0;
+    if (g.buttonB.pressed) b |= 1u << 1;
+    if (g.buttonX.pressed) b |= 1u << 2;
+    if (g.buttonY.pressed) b |= 1u << 3;
+    if (g.leftShoulder.pressed) b |= 1u << 4;
+    if (g.rightShoulder.pressed) b |= 1u << 5;
+    if (g.buttonOptions.pressed) b |= 1u << 6;    // Back / Share
+    if (g.buttonMenu.pressed) b |= 1u << 7;       // Start / Options
+    if (g.leftThumbstickButton.pressed) b |= 1u << 8;
+    if (g.rightThumbstickButton.pressed) b |= 1u << 9;
+    if (g.buttonHome.pressed) b |= 1u << 10;
+    if (g.leftTrigger.value > 0.5f) b |= 1u << 11;
+    if (g.rightTrigger.value > 0.5f) b |= 1u << 12;
+    *buttons = b;
+    int up = g.dpad.up.pressed, dn = g.dpad.down.pressed, lf = g.dpad.left.pressed, rt = g.dpad.right.pressed;
+    if (up && rt) *pov = 4500; else if (dn && rt) *pov = 13500; else if (dn && lf) *pov = 22500;
+    else if (up && lf) *pov = 31500; else if (up) *pov = 0; else if (rt) *pov = 9000;
+    else if (dn) *pov = 18000; else if (lf) *pov = 27000; else *pov = -1;
+    pthread_mutex_unlock(&pmu);
+    return 1;
 }
 
 // XInputSetState: the two motors (0-65535) become one haptic intensity, played as a continuous event whose

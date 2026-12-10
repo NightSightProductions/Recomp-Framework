@@ -229,8 +229,10 @@ void rt_cxx_throw(CPU *c, uint64_t obj, uint64_t ti) {
     x.pc = rd64(x.gpr[4]); x.gpr[4] += 8;
     int nf = 0, found = -1, outer_used = 0;
     uint64_t try_e = 0, ht = 0, ct = 0;
+    int dbg = getenv("RT_EH_DEBUG") != NULL;
     while (nf < MAX_FRAMES) {
         uint64_t base = module_base(x.pc), beg, end, ui;
+        if (dbg) rt_log("[eh-dbg] frame pc=0x%llx base=0x%llx\n", (unsigned long long)x.pc, (unsigned long long)base);
         if (!base) {
             // left the guest code this catch funclet runs in: a rethrow (or a new throw) from inside a catch block
             // continues in the frames above the function whose catch is running
@@ -243,9 +245,11 @@ void rt_cxx_throw(CPU *c, uint64_t obj, uint64_t ti) {
         Frame *f = &fr[nf++];
         f->x = x; f->base = base; f->beg = beg; f->ui = ui; f->est = establisher(&x, ui);
         f->fi = fh3_funcinfo(base, ui); f->state = f->fi ? fh3_state(base, f->fi, x.pc) : -1;
+        if (dbg) rt_log("[eh-dbg]   fn 0x%llx fi=0x%llx state=%d\n", (unsigned long long)beg, (unsigned long long)f->fi, f->state);
         if (f->fi && fh3_match(base, f->fi, f->state, tbase, ti, &try_e, &ht, &ct)) { found = nf - 1; break; }
         if (!vunwind(base, beg, ui, &x)) break;
     }
+    if (dbg) rt_log("[eh-dbg] rethrow end: nf=%d found=%d outer_used=%d\n", nf, found, outer_used);
     if (found < 0) { log_type(rethrow ? "uncaught rethrow of" : "uncaught exception", tbase, ti); return; }
 
     Frame *cf = &fr[found];

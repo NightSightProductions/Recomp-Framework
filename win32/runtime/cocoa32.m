@@ -182,6 +182,22 @@ void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
     });
 }
 
+// Match Vulkan's Metal WSI extent: layer bounds in points times contentsScale.
+// The guest's requested client size can differ after AppKit constrains a large
+// window to the visible screen; drawableSize is owned by the Vulkan swapchain.
+void rt_cocoa_surface_size(uint32_t hwnd, uint32_t *width, uint32_t *height) {
+    __block CGSize size = CGSizeZero;
+    void (^get)(void) = ^{
+        CAMetalLayer *layer = (CAMetalLayer *)windows[@(hwnd)].contentView.layer;
+        if (layer) {
+            size = layer.bounds.size;
+            size.width *= layer.contentsScale; size.height *= layer.contentsScale;
+        }
+    };
+    if (NSThread.isMainThread) get(); else dispatch_sync(dispatch_get_main_queue(), get);
+    *width = (uint32_t)size.width; *height = (uint32_t)size.height;
+}
+
 // fullscreen on/off (macOS fullscreen space; the layer scales the game's back buffer to the screen)
 int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -335,6 +351,13 @@ static void autokeys_schedule(const char *e) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((at + hold) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ autokey(code, 0); });
     }
     free(list);
+}
+
+// Scripted input (input_script.c: RT_INPUT_SCRIPT): a key through the same path a real one takes. AppKit state
+// (focus, the window) is main-thread-only, so hop to the main queue; a menu key has seconds between steps anyway.
+void rt_input_key(unsigned short code, int down) {
+    if ([NSThread isMainThread]) { autokey_internal(code, down); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ autokey_internal(code, down); });
 }
 
 // ---- app ----

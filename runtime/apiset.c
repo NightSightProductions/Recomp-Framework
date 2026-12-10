@@ -8,9 +8,12 @@
 //   kernel32, rpcrt4, vcruntime140, winhttp: small gaps
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "rt.h"
 
 #define CORE(set, name) void I_api_ms_win_core_##set##_dll_##name(CPU *c)
@@ -100,6 +103,113 @@ CRT(math, lrintf) { RET((uint64_t)(int64_t)(int32_t)lrintf(AF(0))); }
 // The DLL's onexit table: _register_onexit_function adds to the process-wide list (ucrt.c), run at exit
 CRT(runtime, _execute_onexit_table) { RET(0); }
 CRT(runtime, _seh_filter_dll) { RET(0); }   // EXCEPTION_CONTINUE_SEARCH
+
+// ---------------- api-ms-win-crt-*: functions taken through the API sets by MinGW-built DLLs ----------------
+// Games import these from vcruntime140/MSVCR110, which the runtime models; MinGW-w64 binaries (DXVK's d3d11/dxgi)
+// take the same small functions through their api-ms-win-crt-* names instead, and the sets split names differently
+// (memcpy under "private", memset under "string", ...), so the handful they use are repeated here.
+CRT(private, memcpy) { memcpy(PTR(A0), PTR(A1), A2); RET(A0); }
+CRT(private, memmove) { memmove(PTR(A0), PTR(A1), A2); RET(A0); }
+CRT(private, memcmp) { RET((uint32_t)memcmp(PTR(A0), PTR(A1), A2)); }
+CRT(private, memchr) { RET(G(memchr(PTR(A0), (int)A1, A2))); }
+CRT(private, strchr) { RET(G(strchr(PTR(A0), (int)A1))); }
+CRT(private, longjmp) { rt_longjmp(c, A0, (uint32_t)A1); }
+CRT(private, __intrinsic_setjmpex) { rt_log("[apiset] setjmpex called outside a translated setjmp site\n"); RET(0); }
+
+CRT(string, memset) { memset(PTR(A0), (int)A1, A2); RET(A0); }
+CRT(string, strcoll) { RET((uint32_t)strcmp(PTR(A0), PTR(A1))); }
+CRT(string, strxfrm) {
+    char *d = PTR(A0); const char *s = PTR(A1); size_t n = strlen(s);
+    if (A2) { size_t k = n < A2 - 1 ? n : A2 - 1; memcpy(d, s, k); d[k] = 0; }
+    RET(n);
+}
+CRT(string, wcscoll) {
+    const uint16_t *a = PTR(A0), *b = PTR(A1);
+    for (; *a && *a == *b; a++, b++) {}
+    RET((uint32_t)(*a - *b));
+}
+CRT(string, wcsxfrm) {
+    uint16_t *d = PTR(A0); const uint16_t *s = PTR(A1); size_t n = 0;
+    while (s[n]) n++;
+    if (A2) { size_t k = n < A2 - 1 ? n : A2 - 1; memcpy(d, s, k * 2); d[k] = 0; }
+    RET(n);
+}
+
+// btowc/wctob and the UTF-8 forms of wcrtomb/mbsrtowcs
+CRT(convert, btowc) { int ch = (int)A0; RET(ch == -1 ? 0xFFFF : (uint32_t)(uint8_t)ch); }
+CRT(convert, wctob) { uint32_t ch = (uint32_t)A0; RET(ch < 0x80 ? ch : (uint64_t)(int64_t)-1); }
+CRT(convert, wcrtomb) {   // wcrtomb(char *s, wchar_t wc, mbstate_t *ps): UTF-8 bytes written, or -1
+    char *s = PTR(A0); uint32_t ch = (uint32_t)A1;
+    if (!s) { RET(1); return; }
+    if (ch < 0x80) { s[0] = (char)ch; RET(1); }
+    if (ch < 0x800) { s[0] = (char)(0xC0 | (ch >> 6)); s[1] = (char)(0x80 | (ch & 0x3F)); RET(2); }
+    s[0] = (char)(0xE0 | (ch >> 12)); s[1] = (char)(0x80 | ((ch >> 6) & 0x3F)); s[2] = (char)(0x80 | (ch & 0x3F)); RET(3);
+}
+CRT(convert, mbsrtowcs) {   // mbsrtowcs(dst, *src, len, state): characters converted (not counting the null), or -1
+    uint64_t sp = rd64(A1); const uint8_t *s = PTR(sp); uint16_t *d = PTR(A0); size_t len = A2, i = 0, b = 0;
+    for (;;) {
+        uint32_t ch = s[b];
+        if (!ch) break;
+        size_t n = ch < 0x80 ? 1 : (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : 0;
+        if (!n || (i + 1 >= len && d)) break;
+        if (n == 1) ch = s[b];
+        else if (n == 2) ch = ((uint32_t)(s[b] & 0x1F) << 6) | (s[b + 1] & 0x3F);
+        else ch = ((uint32_t)(s[b] & 0x0F) << 12) | ((uint32_t)(s[b + 1] & 0x3F) << 6) | (s[b + 2] & 0x3F);
+        if (d) d[i] = (uint16_t)ch;
+        i++; b += n;
+    }
+    if (d) { d[i] = 0; wr64(A1, s[b] ? sp + b : 0); }
+    RET(i);
+}
+
+// _fstat64(fd, struct _stat64 *): same layout as _stat64 (ucrt_stdio.c), from the host fd
+CRT(filesystem, _fstat64) {
+    struct stat st; uint64_t b = A1;
+    if (fstat((int)A0, &st)) { RET((uint64_t)(int64_t)-1); return; }
+    memset(PTR(b), 0, 56);
+    wr16(b + 6, (uint16_t)(S_ISDIR(st.st_mode) ? 0040000 : 0100000) | (uint16_t)(st.st_mode & 0777));
+    wr16(b + 8, (uint16_t)st.st_nlink);
+    wr64(b + 24, (uint64_t)st.st_size);
+    wr64(b + 32, (uint64_t)st.st_atimespec.tv_sec);
+    wr64(b + 40, (uint64_t)st.st_mtimespec.tv_sec);
+    wr64(b + 48, (uint64_t)st.st_ctimespec.tv_sec);
+    RET(0);
+}
+// _lock_file/_unlock_file serialize stdio on one stream; ucrt_stdio's FILE objects are host FILEs but the
+// library is already per-stream locked around each call, so these only need to match the interface.
+CRT(filesystem, _lock_file) { (void)c; }
+CRT(filesystem, _unlock_file) { (void)c; }
+
+// _assert(expr, file, line): the char* form of _wassert
+CRT(runtime, _assert) {
+    rt_log("[ucrt] assertion failed: %s, %s line %u\n", A0 ? (const char *)PTR(A0) : "?",
+           A1 ? (const char *)PTR(A1) : "?", (uint32_t)A2);
+    rt_backtrace(c); abort();
+}
+// _beginthreadex(security, stack, start, arg, flags, *tid): a guest thread, like CreateThread
+uint64_t rt_create_thread(uint64_t stack, uint64_t start, uint64_t param, uint32_t flags, uint32_t *tid);
+CRT(runtime, _beginthreadex) {
+    uint32_t tid = 0;
+    uint64_t h = rt_create_thread(A1 ? A1 : (1u << 20), A2, A3, (uint32_t)AN(4), &tid);
+    if (h && AN(5)) wr32(AN(5), tid);
+    RET(h);
+}
+CRT(runtime, _endthreadex) { (void)c; pthread_exit(NULL); }
+
+// wcsftime(buf, max, format, tm): format through the host's strftime, widened back
+CRT(time, wcsftime) {
+    uint16_t *out = PTR(A0); size_t max = A1;
+    char *fmt = A2 ? w16_to_utf8(PTR(A2)) : NULL;
+    char tmp[1024]; size_t n = 0;
+    if (fmt) n = strftime(tmp, sizeof tmp, fmt, PTR(A3));
+    free(fmt);
+    if (n && n < max) { uint16_t *w = utf8_to_w16(tmp); size_t i = 0; while (w[i] && i + 1 < max) { out[i] = w[i]; i++; } out[i] = 0; free(w); RET(i); }
+    if (out && max) out[0] = 0;
+    RET(0);
+}
+
+// rand_s(unsigned int *): a full 32-bit random value, 0 returned
+CRT(utility, rand_s) { uint32_t r = (uint32_t)arc4random(); if (A0) wr32(A0, r); RET(0); }
 
 // ---------------- kernel32 ----------------
 // GetSystemTime(SYSTEMTIME *): UTC { year, month, weekday, day, hour, minute, second, ms } as WORDs

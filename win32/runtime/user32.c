@@ -14,6 +14,28 @@ typedef struct { int used; void *layer; uint32_t wndproc, style, exstyle; int x,
                  struct { char k[32]; uint32_t v; } props[16]; uint32_t userdata; } Wnd;
 static WClass classes[64]; static int nclasses;
 static Wnd wnds[64];
+SHIM(user32_GetActiveWindow, 0) {
+    for (unsigned i = 1; i < 64; i++) if (wnds[i].used && wnds[i].visible) return 0x10000u + 0x10u * i;
+    return 0;
+}
+SHIM(user32_LoadCursorFromFileA, 1) { LAST_ERROR = 2; return 0; }
+SHIM(user32_FindWindowA, 2) {
+    // This runtime owns only this process's windows.
+    for (unsigned i = 0; i < 64; i++) if (wnds[i].used &&
+        (!ARG(1) || !strcasecmp(wnds[i].title, STR(1))) && !ARG(0))
+        return 0x10000u + i * 0x10;
+    return 0;
+}
+SHIM(user32_EnumDisplayDevicesA, 4) {
+    if (ARG(0) || ARG(1) || !ARG(2)) return 0;
+    uint32_t p = ARG(2);
+    if (rd32(p) < 424) return 0;
+    memset(G2H(p + 4), 0, 420);
+    strcpy(G2H(p + 4), "\\\\.\\DISPLAY1");
+    strcpy(G2H(p + 36), "Native Display");
+    wr32(p + 164, 5); // attached to desktop, primary
+    return 1;
+}
 #define HWND_OF(i) (0x00010000u + 0x10u * (uint32_t)(i))
 static Wnd *wget(uint32_t h) { uint32_t i = (h - 0x10000u) / 0x10; return (h >= 0x10000u && i < 64 && wnds[i].used) ? &wnds[i] : NULL; }
 void *rt_window_layer(uint32_t h) { Wnd *w = wget(h); return w ? w->layer : NULL; }
@@ -51,6 +73,11 @@ static uint32_t register_class(CPU *c, uint32_t wc, int wide) {
 }
 SHIM(user32_RegisterClassExA, 1) { return register_class(c, ARG(0), 0); }
 SHIM(user32_RegisterClassExW, 1) { return register_class(c, ARG(0), 1); }
+SHIM(user32_RegisterClassA, 1) {
+    uint32_t wc = ARG(0), tmp = gcalloc(1, 48);
+    wr32(tmp, 48); memcpy(G2H(tmp + 4), G2H(wc), 40);
+    uint32_t result = register_class(c, tmp, 0); gfree(tmp); return result;
+}
 
 static uint32_t create_window(CPU *c, int wide) {
     uint32_t exst = ARG(0), cls = ARG(1), title = ARG(2), style = ARG(3);
@@ -150,6 +177,7 @@ SHIM(user32_PeekMessageA, 5) {
 }
 SHIM(user32_TranslateMessage, 1) { return 0; }
 SHIM(user32_DispatchMessageW, 1) { uint32_t m = ARG(0); return send(c, rd32(m), rd32(m + 4), rd32(m + 8), rd32(m + 12)); }
+RAWSHIM(user32_DispatchMessageA) { I_user32_DispatchMessageW(c); }
 SHIM(user32_SendMessageA, 4) { if (trace_msg > 0) rt_log("[user32] SendMessageA(0x%x) from 0x%x", ARG(1), rd32(c->esp)); return send(c, ARG(0), ARG(1), ARG(2), ARG(3)); }
 SHIM(user32_SendMessageW, 4) { if (trace_msg > 0) rt_log("[user32] SendMessageW(0x%x) from 0x%x", ARG(1), rd32(c->esp)); return send(c, ARG(0), ARG(1), ARG(2), ARG(3)); }
 volatile int rt_quitting;   // the game asked to quit (rt32.c: lenient about its teardown)
@@ -189,6 +217,20 @@ SHIM(user32_EnableMenuItem, 3) { return 0; }
 SHIM(user32_BeginPaint, 2) { memset(G2H(ARG(1)), 0, 64); return 0x40001; }
 SHIM(user32_EndPaint, 2) { return 1; }
 SHIM(user32_MessageBoxA, 4) { rt_log("[user32] MessageBox \"%s\": %s", STR(2) ? STR(2) : "", STR(1) ? STR(1) : ""); return 1; }
+SHIM(user32_MessageBoxW, 4) { char t[512], m[512]; w_to_utf8(WSTR(1), t, sizeof t); w_to_utf8(WSTR(2), m, sizeof m); rt_log("[user32] MessageBox \"%s\": %s", t, m); return 1; }
 SHIM(user32_EmptyClipboard, 0) { return 1; }
 SHIM(user32_SetClipboardData, 2) { return ARG(1); }
 SHIM(user32_CloseClipboard, 0) { return 1; }
+
+// ---------------- dialog boxes: no templates, no child controls ----------------
+// Dialog resources are not rendered, so a dialog fails the way it would without its template, and message
+// helpers aimed at child controls do nothing. The game takes its no-dialog path (mirrors the 64-bit runtime).
+SHIM(user32_DestroyCursor, 1) { return 1; }
+SHIM(user32_DialogBoxParamA, 5) { LAST_ERROR = 1813; return 0xFFFFFFFFu; }   // -1, ERROR_RESOURCE_TYPE_NOT_FOUND
+SHIM(user32_EndDialog, 2) { return 1; }
+SHIM(user32_GetDlgItem, 2) { return 0; }
+SHIM(user32_GetDlgItemTextA, 3) { if (ARG(2) && ARG(3)) wr8(ARG(2), 0); LAST_ERROR = 1421; return 0; }
+SHIM(user32_PostMessageA, 4) { rt_post_message(ARG(0), ARG(1), ARG(2), ARG(3)); return 1; }
+SHIM(user32_SendDlgItemMessageA, 5) { return 0; }
+SHIM(user32_SetDlgItemTextA, 3) { LAST_ERROR = 1421; return 0; }
+SHIM(user32_SetFocus, 1) { static uint32_t f; uint32_t old = f; if (ARG(0)) f = ARG(0); return old; }

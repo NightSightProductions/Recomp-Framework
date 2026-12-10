@@ -129,6 +129,16 @@ static int bundled_image(const char *argv0, char *out, size_t n) {
     return 1;
 }
 
+// bundle_data (a self-contained port): the game folder is <app>/Contents/Resources/game, resolved relative to the
+// executable; the exe and every game file are read from there, with no external folder/env/remembered path.
+static int bundle_data_dir(const char *argv0, char *out, size_t n) {
+    char self[PATH_MAX];
+    if (!realpath(argv0, self)) return 0;
+    char *slash = strrchr(self, '/'); if (slash) *slash = 0;
+    snprintf(out, n, "%s/../Resources/game", self);
+    return 1;
+}
+
 int main(int argc, char **argv) {
 #ifdef __LLVM_INSTR_PROFILE_GENERATE
     pgo_output();
@@ -157,6 +167,7 @@ int main(int argc, char **argv) {
     rt_init();
 
     char exe[PATH_MAX]; const char *dir;
+    char bundle[PATH_MAX];
     int gargc; char **gargv;
     // absolute paths: the game chdirs into its folder before it ever relaunches
     boot_nprefix = dev ? 3 : 1;
@@ -171,11 +182,16 @@ int main(int argc, char **argv) {
         dir = argv[2];
         gargc = argc - 2; gargv = argv + 2;
     } else {
-        char *d = find_game_dir();
-        if (!d) return 0;   // picker cancelled
-        dir = d;
-        snprintf(exe, sizeof exe, "%s/%s", d, rt_game.exe);
-        bundled_image(argv[0], exe, sizeof exe);
+        if (rt_game.bundle_data) {
+            if (!bundle_data_dir(argv[0], bundle, sizeof bundle)) { rt_log("[boot] cannot resolve the bundled game folder\n"); return 1; }
+            dir = bundle;
+        } else {
+            char *d = find_game_dir();
+            if (!d) return 0;   // picker cancelled
+            dir = d;
+        }
+        snprintf(exe, sizeof exe, "%s/%s", dir, rt_game.exe);
+        if (!rt_game.bundle_data) bundled_image(argv[0], exe, sizeof exe);
         // game arguments: everything except macOS launch noise (-psn_..., -NSDocumentRevisionsDebugMode ...)
         gargv = calloc((size_t)argc + 1, sizeof *gargv); gargc = 0;
         gargv[gargc++] = argv[0];

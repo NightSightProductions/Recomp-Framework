@@ -30,10 +30,53 @@ SHIM(shell32_SHGetFolderPathA, 5) {
 }
 SHIM(shell32_DragAcceptFiles, 2) { return 0; }
 
+// ---- shlwapi: path existence checks (the launcher probes for its assets before loading them) ----
+static int host_stat_w(const uint16_t *w, struct stat *st) {
+    char u[1024], p[1024];
+    w_to_utf8(w, u, sizeof u);
+    return stat(rt_host_path(u, p, sizeof p), st);
+}
+SHIM(shlwapi_PathFileExistsW, 1) { struct stat st; return WSTR(0) && host_stat_w(WSTR(0), &st) == 0; }
+SHIM(shlwapi_PathIsDirectoryW, 1) { struct stat st; return WSTR(0) && host_stat_w(WSTR(0), &st) == 0 && S_ISDIR(st.st_mode); }
+
+
 // ---- ole32 / oleaut32 ----
 SHIM(ole32_CoInitialize, 1) { return 0; }
+SHIM(ole32_CoInitializeEx, 2) { return 0; }
 SHIM(ole32_CoUninitialize, 0) { return 0; }
-SHIM(ole32_CoCreateInstance, 5) {   // no COM servers: REGDB_E_CLASSNOTREG
+static _Thread_local unsigned ro_refs;
+SHIM(advapi32_RegisterTraceGuidsW, 8) {
+    if (!ARG(7)) return 87;
+    wr64(ARG(7), 1); return 0; // registered, no tracing sessions enabled
+}
+SHIM(advapi32_UnregisterTraceGuids, 2) { return 0; }
+SHIM(advapi32_TraceEvent, 3) { return 0; }
+RAWSHIM(advapi32_GetTraceLoggerHandle) { c->eax = 0xffffffffu; c->edx = 0xffffffffu; c->esp += 4; }
+SHIM(advapi32_GetTraceEnableLevel, 2) { return 0; }
+SHIM(advapi32_GetTraceEnableFlags, 2) { return 0; }
+static _Thread_local uint32_t ro_mode;
+SHIM(combase_RoInitialize, 1) {
+    if (ARG(0) > 1) return 0x80070057u;
+    if (ro_refs && ro_mode != ARG(0)) return 0x80010106u;
+    ro_mode = ARG(0); return ro_refs++ ? 1 : 0;
+}
+SHIM(combase_RoUninitialize, 0) { if (ro_refs) ro_refs--; return 0; }
+__attribute__((constructor)) static void combase_exports(void) {
+    extern void rt_register_export(const char *, const char *, gfn);
+    rt_register_export("combase", "RoInitialize", I_combase_RoInitialize);
+    rt_register_export("combase", "RoUninitialize", I_combase_RoUninitialize);
+    rt_register_export("advapi32", "RegisterTraceGuidsW", I_advapi32_RegisterTraceGuidsW);
+    rt_register_export("advapi32", "UnregisterTraceGuids", I_advapi32_UnregisterTraceGuids);
+    rt_register_export("advapi32", "TraceEvent", I_advapi32_TraceEvent);
+    rt_register_export("advapi32", "GetTraceLoggerHandle", I_advapi32_GetTraceLoggerHandle);
+    rt_register_export("advapi32", "GetTraceEnableLevel", I_advapi32_GetTraceEnableLevel);
+    rt_register_export("advapi32", "GetTraceEnableFlags", I_advapi32_GetTraceEnableFlags);
+}
+SHIM(ole32_CoCreateInstance, 5) {   // no COM servers except the audio engine: REGDB_E_CLASSNOTREG
+    // The CRIWARE audio layer creates XAudio2 through CoCreateInstance (CLSID_XAudio2), not XAudio2Create.
+    extern uint32_t xaudio2_cocreate(uint32_t clsid, uint32_t iid, uint32_t ppv);
+    uint32_t hr = xaudio2_cocreate(ARG(0), ARG(3), ARG(4));
+    if (hr != 0x80040154u) return hr;   // REGDB_E_CLASSNOTREG: not an audio class, keep looking
     const uint8_t *g = gp(ARG(0));
     if (g) rt_log("[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
                   *(uint32_t *)g, *(uint16_t *)(g + 4), *(uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], rd32(c->esp));
@@ -69,17 +112,24 @@ SHIM(iphlpapi_GetIfEntry, 1) { return 50; }   // ERROR_NOT_SUPPORTED
 int gamepad_state(int user, uint8_t out[16], int guide);
 int gamepad_connected(int user);
 int gamepad_rumble(int user, uint16_t left, uint16_t right);
-// scripted runs (RT_AUTOKEYS pad keys, cocoa32.m): a controller in slot 0 whose buttons are rt_auto_pad, merged with a
-// real one if connected
+// scripted runs (RT_AUTOKEYS pad keys / RT_INPUT_SCRIPT, cocoa32.m + input_script.c): a controller in slot 0
+// whose state is the script overlay, merged with a real one if connected
 volatile uint16_t rt_auto_pad; int rt_auto_pad_on;
+extern volatile uint16_t rt_script_buttons; extern int rt_script_pad_on;
+extern volatile uint8_t rt_script_lt, rt_script_rt;
+extern volatile int16_t rt_script_lx, rt_script_ly, rt_script_rx, rt_script_ry;
 SHIM(xinput1_4_ord2, 2) {   // XInputGetState(user, XINPUT_STATE *)
     uint8_t st[16];
     int real = gamepad_state((int)ARG(0), st, 0);
-    if (ARG(0) == 0 && rt_auto_pad_on) {
-        static uint32_t pkt; static uint16_t last;
+    if (ARG(0) == 0 && (rt_auto_pad_on || rt_script_pad_on)) {
+        static uint32_t pkt; static uint8_t last[16]; static int have;
         if (!real) memset(st, 0, 16);
-        uint16_t b; memcpy(&b, st + 4, 2); b |= rt_auto_pad; memcpy(st + 4, &b, 2);
-        if (b != last) { last = b; pkt++; }
+        uint16_t b; memcpy(&b, st + 4, 2); b |= rt_auto_pad | rt_script_buttons; memcpy(st + 4, &b, 2);
+        if (rt_script_lt) st[6] = rt_script_lt;
+        if (rt_script_rt) st[7] = rt_script_rt;
+        if (rt_script_lx || rt_script_ly) { memcpy(st + 8, (const void *)&rt_script_lx, 2); memcpy(st + 10, (const void *)&rt_script_ly, 2); }
+        if (rt_script_rx || rt_script_ry) { memcpy(st + 12, (const void *)&rt_script_rx, 2); memcpy(st + 14, (const void *)&rt_script_ry, 2); }
+        if (!have || memcmp(st, last, 16)) { memcpy(last, st, 16); have = 1; pkt++; }
         uint32_t pk; memcpy(&pk, st, 4); pk += pkt; memcpy(st, &pk, 4);
         real = 1;
     }
@@ -92,7 +142,7 @@ SHIM(xinput1_4_ord3, 2) {   // XInputSetState(user, XINPUT_VIBRATION * {left, ri
     return gamepad_rumble((int)ARG(0), v ? rd16(v) : 0, v ? rd16(v + 2) : 0) ? 0 : 1167;
 }
 SHIM(xinput1_4_ord4, 3) {   // XInputGetCapabilities(user, flags, XINPUT_CAPABILITIES *): a full standard gamepad
-    if (!gamepad_connected((int)ARG(0)) && !(ARG(0) == 0 && rt_auto_pad_on)) return 1167;
+    if (!gamepad_connected((int)ARG(0)) && !(ARG(0) == 0 && (rt_auto_pad_on || rt_script_pad_on))) return 1167;
     uint32_t p = ARG(2);
     if (p) {
         memset(G2H(p), 0, 20);
@@ -104,6 +154,10 @@ SHIM(xinput1_4_ord4, 3) {   // XInputGetCapabilities(user, flags, XINPUT_CAPABIL
     return 0;
 }
 SHIM(xinput1_4_ord5, 1) { return 0; }      // XInputEnable
+RAWSHIM(xinput1_3_ord2) { I_xinput1_4_ord2(c); }
+RAWSHIM(xinput1_3_ord3) { I_xinput1_4_ord3(c); }
+RAWSHIM(xinput1_3_ord4) { I_xinput1_4_ord4(c); }
+RAWSHIM(xinput1_3_ord5) { I_xinput1_4_ord5(c); }
 // gamepad.m's hooks: the game window gets WM_DEVICECHANGE on connects/disconnects
 uint64_t rt_last_surface_hwnd;
 void win_from_cocoa(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp) {
