@@ -392,6 +392,7 @@ static inline __attribute__((always_inline)) void PUSH(CPU *c, uint64_t v) {
 }
 // register-cached functions (tools/recomp64.py cache_registers) keep rsp in the local R_rsp; the value is evaluated
 // before rsp moves, as PUSH's argument is (push rsp, push [rsp+8])
+//this shit kept breaking DOOM 1+2
 #define PUSHL(v)                                                                                                       \
     do {                                                                                                               \
         uint64_t pushl_v_ = (uint64_t)(v);                                                                             \
