@@ -54,7 +54,7 @@ Shaders built by an older `sm3msl` must be rebuilt (`make shaders`): the vertex 
 | Video, music | `dshow.m`: DirectShow graphs played through AVFoundation (music); Bink through the game's own `binkw32.dll`, translated as a module |
 | Memory | `gheap.c`: the guest heap on mimalloc with `RT_F_GUEST_MIMALLOC` (`RT_HEAP_MB`, default 1536) |
 | Controllers | `win64/runtime/gamepad.m`: GameController as XInput, shared with the 64-bit runtime |
-| Scripted input | `dinput8.c`: `rt_dinput_key_control` (hold, tap or disable a key), `rt_dinput_key_state` and `rt_dinput_key_down` (a key's state as the game, the user or a script set it), for a game's own script layer |
+| Scripted input | `dinput8.c`: `rt_game.dinput_filter` (`RtDinputFilter`, `rt32.h`) lets a game change the keyboard and mouse state DirectInput reports and drop buffered key events (keys a script holds, taps or disables); `rt_dinput_key_down` (the user's key) and `rt_dinput_queue_key_event` for the game's own code |
 | Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
 
 ## Settings of the Metal renderer

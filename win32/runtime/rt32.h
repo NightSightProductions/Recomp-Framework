@@ -96,6 +96,15 @@ RtThread *rt_thread(void);
 uint32_t rt_teb_alloc(RtThread *t, uint32_t stack_lo, uint32_t stack_hi);
 extern uint32_t rt_peb, rt_process_heap;
 
+// rt_game.dinput_filter: a game's own changes to what DirectInput reports (dinput8.c), e.g. keys a script holds or
+// disables. Each function may be 0. They run with dinput8's lock held, on the thread reading the device, so they must
+// not call back into dinput8 (rt_dinput_queue_key_event takes the same lock).
+typedef struct {
+    void (*keyboard_state)(uint8_t keys[256]);            // the state GetDeviceState returns, after the user's keys
+    uint8_t (*mouse_button)(int button, uint8_t state);   // a mouse button's state byte (0 or 0x80), button 0..7
+    int (*key_event_visible)(uint8_t dik);                // 0: a buffered key event the game never sees
+} RtDinputFilter;
+
 // per-game settings: the game project fills rt_game before rt_init (see src/game.c)
 typedef struct {
     const char *name;   // display name (window titles, logs)
@@ -106,7 +115,13 @@ typedef struct {
     // found in the app's Resources, next to the binary, or one folder up (dev builds)
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
     uint32_t features;       // RT_F_* opt-in runtime behaviours (0: the runtime behaves as it always has)
+    const RtDinputFilter *dinput_filter;   // 0: DirectInput reports the user's input as it is
 } RtGame32;
+
+// dinput8.c, for a game's own code: the user's key (a DIK scan code), and a buffered key event that changes no key's
+// state (a scripted tap)
+int rt_dinput_key_down(int dik);
+void rt_dinput_queue_key_event(uint8_t dik, int down);
 
 // rt_game.features: behaviours a game opts into. Each was added for a particular port (FNV, BLR) and changes what an
 // existing game would see, so none is on unless the game's game.c sets it before rt_init.

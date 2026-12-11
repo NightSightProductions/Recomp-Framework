@@ -53,29 +53,17 @@ static int key_events_head;
 static int key_events_tail;
 static uint32_t key_sequence;
 static pthread_mutex_t key_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void queue_key_event(uint8_t dik, int down);
 void rt_dinput_key(uint8_t dik, int down) {
     pthread_mutex_lock(&key_mutex);
-    dik_state[dik] = down ? 0x80 : 0;
-    int next_tail = (key_events_tail + 1) & 255;
-    if (next_tail != key_events_head) {
-        key_events[key_events_tail] = (KeyEvent){ dik, (uint8_t)(down ? 0x80 : 0), 0, key_sequence++ };
-        key_events_tail = next_tail;
-    }
+    dik_state[dik] = down ? KEY_DOWN : 0;
+    queue_key_event(dik, down);
     pthread_mutex_unlock(&key_mutex);
 }
-// for game code (FNV-Mac-Extension)
+// the user's key, for a game's own code (rt32.h)
 int rt_dinput_key_down(int dik) {
     return dik >= 0 && dik < 256 && (dik_state[dik] & KEY_DOWN);
 }
-// Script control of input (FNV-Mac-Extension's TapKey/HoldKey/DisableKey): keys 0-255 are DIK scan codes, 256-263
-// mouse buttons. Held keys read as down, a tap reads as down for the next two state reads (and queues a press and a
-// release), a disabled key reads as up and its events are dropped.
-#define SCRIPT_KEYS 264
-#define SCRIPT_MOUSE_BUTTON0 256
-static uint8_t key_hold[SCRIPT_KEYS];
-static uint8_t key_tap[SCRIPT_KEYS];
-static uint8_t key_off[SCRIPT_KEYS];
-enum { KEY_CONTROL_HOLD = 0, KEY_CONTROL_TAP = 1, KEY_CONTROL_DISABLE = 2 };
 // queues a key event; the caller holds key_mutex
 static void queue_key_event(uint8_t dik, int down) {
     int next_tail = (key_events_tail + 1) & 255;
@@ -84,38 +72,11 @@ static void queue_key_event(uint8_t dik, int down) {
         key_events_tail = next_tail;
     }
 }
-void rt_dinput_key_control(int key, int what, int on) {   // what: KEY_CONTROL_*
-    if (key < 0 || key >= SCRIPT_KEYS)
-        return;
+// a buffered key event that changes no key's state, for a game's own code (rt32.h): a scripted tap
+void rt_dinput_queue_key_event(uint8_t dik, int down) {
     pthread_mutex_lock(&key_mutex);
-    if (what == KEY_CONTROL_HOLD)
-        key_hold[key] = on ? KEY_DOWN : 0;
-    else if (what == KEY_CONTROL_TAP) {
-        key_tap[key] = 2;
-        if (key < 256) {
-            queue_key_event((uint8_t)key, 1);
-            queue_key_event((uint8_t)key, 0);
-        }
-    } else
-        key_off[key] = on != 0;
+    queue_key_event(dik, down);
     pthread_mutex_unlock(&key_mutex);
-}
-int rt_dinput_key_disabled(int key) {
-    return key >= 0 && key < SCRIPT_KEYS && key_off[key];
-}
-// a key's state as scripts ask for it (NVSE's IsKeyPressed flags): 1 what the game sees (the user's keys and the
-// script's held and tapped ones, less the disabled), 2 the user's own, 4 the script's held and tapped ones; 8 and 16
-// count a disabled key as it would be if it weren't (user, script disabled: one switch here)
-int rt_dinput_key_state(int key, int flags) {
-    if (key < 0 || key >= SCRIPT_KEYS)
-        return 0;
-    static const int mouse_button_vk[] = { 1, 2, 4, 3, 5, 6, 7, 8 };   // rt_keys index of mouse button 0..7
-    int user = key < 256 ? (dik_state[key] & KEY_DOWN) != 0 : rt_keys[mouse_button_vk[key - SCRIPT_MOUSE_BUTTON0]] != 0;
-    int script = key_hold[key] || key_tap[key];
-    int off = key_off[key] && !(flags & 0x18);
-    if (!flags)
-        flags = 1;
-    return ((flags & 1) && (user || script) && !off) || ((flags & 2) && user) || ((flags & 4) && script);
 }
 
 // ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
@@ -242,10 +203,13 @@ static uint32_t dev_Unacquire(CPU *c, ComObj *self, const ComMethod *m) {
 #define VK_LBUTTON 1
 #define VK_RBUTTON 2
 #define VK_MBUTTON 4
-// a mouse button for GetDeviceState: the user's, or held by a script, unless a script disabled it
+// a mouse button for GetDeviceState: the user's, as the game's input filter changes it
 static uint8_t mouse_button_state(int vk, int button) {
-    int key = SCRIPT_MOUSE_BUTTON0 + button;
-    return (rt_keys[vk] || key_hold[key]) && !key_off[key] ? KEY_DOWN : 0;
+    uint8_t state = rt_keys[vk] ? KEY_DOWN : 0;
+    const RtDinputFilter *filter = rt_game.dinput_filter;
+    if (filter && filter->mouse_button)
+        state = filter->mouse_button(button, state);
+    return state;
 }
 static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
     DiDev *device = (DiDev *)self;
@@ -256,14 +220,13 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
     memset(G2H(state), 0, size);
     if (device->kind == DEV_KEYBOARD) {
         pthread_mutex_lock(&key_mutex);
-        uint8_t *keys = G2H(state);
-        for (uint32_t k = 0; k < size && k < 256; k++) {
-            uint8_t value = dik_state[k] | key_hold[k] | (key_tap[k] ? KEY_DOWN : 0);
-            if (key_tap[k])
-                key_tap[k]--;
-            keys[k] = key_off[k] ? 0 : value;
-        }
+        uint8_t keys[256];
+        memcpy(keys, dik_state, sizeof keys);
+        const RtDinputFilter *filter = rt_game.dinput_filter;
+        if (filter && filter->keyboard_state)
+            filter->keyboard_state(keys);
         pthread_mutex_unlock(&key_mutex);
+        memcpy(G2H(state), keys, size < 256 ? size : 256);
     } else {
         // DIMOUSESTATE / DIMOUSESTATE2: relative axes since the last read, then buttons
         int dx = __atomic_exchange_n(&rt_mouse_dx, 0, __ATOMIC_RELAXED);
@@ -339,10 +302,11 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *self, const ComMethod *m) {
         wr32(count_addr, 0);
         return DI_OK;
     }
+    const RtDinputFilter *filter = rt_game.dinput_filter;
     pthread_mutex_lock(&key_mutex);
     int index = key_events_head;
     while (index != key_events_tail && got < want) {
-        if (key_off[key_events[index].dik]) {   // a disabled key: never seen
+        if (filter && filter->key_event_visible && !filter->key_event_visible(key_events[index].dik)) {
             index = (index + 1) & 255;
             continue;
         }
