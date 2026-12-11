@@ -50,15 +50,23 @@ usage:
                  (for a game that ships several exes where the port supports one)
 
 games.conf has one game per line, tab separated: appid, app executable, exe glob, force exe, pass-paths (yes/no),
-name, and optionally environment (space-separated NAME=value). The launcher writes what each launch did to ~/Library/Logs/<tool id>.log.
+name, and optionally environment (space-separated NAME=value). The launcher writes what each launch did to
+~/Library/Logs/<tool id>.log.
 Set NSR_TOOLS_DIR / NSR_STEAM_ROOT to use another compatibilitytools.d / Steam folder (for testing).
 Based on a community contributor's multi-game version of the earlier one-tool-per-game Steam Play script, which
 NSR replaces.
 """
-import os, plistlib, shutil, subprocess, sys, tempfile
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
 
-TOOLS = os.environ.get("NSR_TOOLS_DIR") or os.path.expanduser("~/Library/Application Support/Steam/compatibilitytools.d")
-DEFAULT_ID, DEFAULT_DISPLAY = "nsr_proton", "NightSight Recomp (NSR)"
+TOOLS = (os.environ.get("NSR_TOOLS_DIR")
+         or os.path.expanduser("~/Library/Application Support/Steam/compatibilitytools.d"))
+DEFAULT_ID = "nsr_proton"
+DEFAULT_DISPLAY = "NightSight Recomp (NSR)"
 LEGACY_ID = "nsr"   # the tool's ID before it had to contain "proton" (Auto-Cloud); `install` migrates it
 
 DECLARATION = '''"compatibilitytools"
@@ -98,274 +106,472 @@ LAUNCHER = r'''#include <ctype.h>
 extern char **environ;
 #define TOOL_ID "@ID@"
 
-static FILE *logf;
-static void lg(const char *fmt, ...) {
-    if (!logf) return;
-    va_list ap; va_start(ap, fmt); vfprintf(logf, fmt, ap); va_end(ap);
-    fputc('\n', logf); fflush(logf);
+static FILE *log_file;
+static void log_line(const char *format, ...) {
+    if (!log_file)
+        return;
+    va_list arguments;
+    va_start(arguments, format);
+    vfprintf(log_file, format, arguments);
+    va_end(arguments);
+    fputc('\n', log_file);
+    fflush(log_file);
 }
-static void alert(const char *msg) {
+static void alert(const char *message) {
     char script[2048];
-    snprintf(script, sizeof script, "display alert \"NightSight Recomp\" message \"%s\"", msg);
+    snprintf(script, sizeof script, "display alert \"NightSight Recomp\" message \"%s\"", message);
     execl("/usr/bin/osascript", "osascript", "-e", script, (char *)NULL);
 }
 
-/* ---------------- games.conf ---------------- */
-static int lookup(const char *conf, const char *appid, char *bin, char *glob, char *force, char *mode, char *name, char *envs) {
-    FILE *f = fopen(conf, "r");
-    if (!f) return 0;
+// ---------------- games.conf ----------------
+
+#define CONF_FIELDS 7   // appid, app executable, exe glob, force exe, pass-paths, name, environment
+
+static int lookup(const char *conf, const char *appid, char *bin, char *glob, char *force, char *mode, char *name,
+                  char *envs) {
+    FILE *file = fopen(conf, "r");
+    if (!file)
+        return 0;
     char line[PATH_MAX * 3];
     int found = 0;
-    while (!found && fgets(line, sizeof line, f)) {
+    while (!found && fgets(line, sizeof line, file)) {
         line[strcspn(line, "\r\n")] = 0;
-        if (!*line || *line == '#') continue;
-        char *fld[7] = { 0 }; int n = 0; char *p = line;
-        while (n < 7) { fld[n++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
-        if (n < 5 || strcmp(fld[0], appid)) continue;
-        snprintf(bin, PATH_MAX, "%s", fld[1]); snprintf(glob, PATH_MAX, "%s", fld[2]);
-        snprintf(force, PATH_MAX, "%s", fld[3]); snprintf(mode, 16, "%s", fld[4]);
-        snprintf(name, 256, "%s", n > 5 && fld[5] ? fld[5] : "");
-        snprintf(envs, PATH_MAX, "%s", n > 6 && fld[6] ? fld[6] : "");
+        if (!*line || *line == '#')
+            continue;
+        char *fields_of_line[CONF_FIELDS] = { 0 };
+        int field_count = 0;
+        char *rest = line;
+        while (field_count < CONF_FIELDS) {
+            fields_of_line[field_count++] = rest;
+            char *tab = strchr(rest, '\t');
+            if (!tab)
+                break;
+            *tab = 0;
+            rest = tab + 1;
+        }
+        if (field_count < 5 || strcmp(fields_of_line[0], appid))
+            continue;
+        snprintf(bin, PATH_MAX, "%s", fields_of_line[1]);
+        snprintf(glob, PATH_MAX, "%s", fields_of_line[2]);
+        snprintf(force, PATH_MAX, "%s", fields_of_line[3]);
+        snprintf(mode, 16, "%s", fields_of_line[4]);
+        snprintf(name, 256, "%s", field_count > 5 && fields_of_line[5] ? fields_of_line[5] : "");
+        snprintf(envs, PATH_MAX, "%s", field_count > 6 && fields_of_line[6] ? fields_of_line[6] : "");
         found = 1;
     }
-    fclose(f);
+    fclose(file);
     return found;
 }
 
-/* ---------------- NotProton plugins ----------------
-   ~/Library/Application Support/notproton/plugins/*.conf, read in byte order: "[ID]" starts a section, then
-   "key = value" lines; a key may repeat (env, requires, tools). Applied as NotProton's launcher does. */
-#define MAXF 4096
-typedef struct { char *id, *key, *val; } Field;
-static Field fields[MAXF]; static int nfields;
-static char *trim(char *s) {
-    while (isspace((unsigned char)*s)) s++;
-    char *e = s + strlen(s); while (e > s && isspace((unsigned char)e[-1])) *--e = 0;
-    return s;
+// ---------------- NotProton plugins ----------------
+// ~/Library/Application Support/notproton/plugins/*.conf, read in byte order: "[ID]" starts a section, then
+// "key = value" lines; a key may repeat (env, requires, tools). Applied as NotProton's launcher does.
+
+#define MAX_FIELDS 4096
+typedef struct {
+    char *id;
+    char *key;
+    char *value;
+} Field;
+static Field fields[MAX_FIELDS];
+static int field_count;
+
+static char *trim(char *text) {
+    while (isspace((unsigned char)*text))
+        text++;
+    char *end = text + strlen(text);
+    while (end > text && isspace((unsigned char)end[-1]))
+        *--end = 0;
+    return text;
 }
-static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
-static void read_plugins(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    char *names[256]; int nn = 0; struct dirent *e;
-    while ((e = readdir(d)) && nn < 256) {
-        size_t l = strlen(e->d_name);
-        if (l > 5 && !strcmp(e->d_name + l - 5, ".conf") && !strpbrk(e->d_name, "\t\n")) names[nn++] = strdup(e->d_name);
+static int compare_strings(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+static void read_plugins(const char *folder) {
+    DIR *directory = opendir(folder);
+    if (!directory)
+        return;
+    char *names[256];
+    int name_count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) && name_count < 256) {
+        size_t length = strlen(entry->d_name);
+        if (length > 5 && !strcmp(entry->d_name + length - 5, ".conf") && !strpbrk(entry->d_name, "\t\n"))
+            names[name_count++] = strdup(entry->d_name);
     }
-    closedir(d);
-    qsort(names, nn, sizeof *names, cmpstr);
-    for (int i = 0; i < nn; i++) {
-        char path[PATH_MAX]; snprintf(path, sizeof path, "%s/%s", dir, names[i]);
-        FILE *f = fopen(path, "r"); if (!f) continue;
-        lg("plugins: reading %s", path);
-        char line[4096], *sect = NULL;
-        while (fgets(line, sizeof line, f)) {
+    closedir(directory);
+    qsort(names, name_count, sizeof *names, compare_strings);
+    for (int i = 0; i < name_count; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", folder, names[i]);
+        FILE *file = fopen(path, "r");
+        if (!file)
+            continue;
+        log_line("plugins: reading %s", path);
+        char line[4096];
+        char *section = NULL;
+        while (fgets(line, sizeof line, file)) {
             line[strcspn(line, "\r\n")] = 0;
-            char *s = trim(line);
-            if (!*s || *s == '#' || *s == ';') continue;
-            if (*s == '[') { char *z = strchr(s, ']'); if (z) { *z = 0; sect = strdup(trim(s + 1)); } continue; }
-            char *eq = strchr(s, '='); if (!eq || !sect || nfields >= MAXF) continue;
-            *eq = 0;
-            fields[nfields].id = sect; fields[nfields].key = strdup(trim(s)); fields[nfields].val = strdup(trim(eq + 1));
-            nfields++;
+            char *text = trim(line);
+            if (!*text || *text == '#' || *text == ';')
+                continue;
+            if (*text == '[') {
+                char *closing = strchr(text, ']');
+                if (closing) {
+                    *closing = 0;
+                    section = strdup(trim(text + 1));
+                }
+                continue;
+            }
+            char *equals = strchr(text, '=');
+            if (!equals || !section || field_count >= MAX_FIELDS)
+                continue;
+            *equals = 0;
+            fields[field_count].id = section;
+            fields[field_count].key = strdup(trim(text));
+            fields[field_count].value = strdup(trim(equals + 1));
+            field_count++;
         }
-        fclose(f);
+        fclose(file);
     }
 }
+// The value of the plugin's first `key` line, or NULL.
 static const char *first(const char *id, const char *key) {
-    for (int i = 0; i < nfields; i++) if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, key)) return fields[i].val;
+    for (int i = 0; i < field_count; i++) {
+        if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, key))
+            return fields[i].value;
+    }
     return NULL;
 }
-static int has_section(const char *id) { for (int i = 0; i < nfields; i++) if (!strcmp(fields[i].id, id)) return 1; return 0; }
-static void home_path(const char *p, char *out) {   /* relative paths hang off $HOME */
-    const char *home = getenv("HOME"); if (!home) home = "";
-    if (p[0] == '/') snprintf(out, PATH_MAX, "%s", p);
-    else if (p[0] == '~' && p[1] == '/') snprintf(out, PATH_MAX, "%s/%s", home, p + 2);
-    else snprintf(out, PATH_MAX, "%s/%s", home, p);
-}
-static int requires_file(const char *id, char *out) {   /* the first required file that is there */
-    for (int i = 0; i < nfields; i++)
-        if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, "requires")) {
-            home_path(fields[i].val, out);
-            if (access(out, R_OK) == 0) return 1;
-        }
+static int has_section(const char *id) {
+    for (int i = 0; i < field_count; i++) {
+        if (!strcmp(fields[i].id, id))
+            return 1;
+    }
     return 0;
 }
-static int installed(const char *id) { char p[PATH_MAX]; return !first(id, "requires") || requires_file(id, p); }
-static int switched(const char *id) {
-    const char *v = getenv(id);
-    if (first(id, "type")) return v && *v;
-    const char *on = first(id, "on");
-    return v && !strcmp(v, on && *on ? on : "1");
+// relative paths hang off $HOME
+static void home_path(const char *path, char *out) {
+    const char *home = getenv("HOME");
+    if (!home)
+        home = "";
+    if (path[0] == '/')
+        snprintf(out, PATH_MAX, "%s", path);
+    else if (path[0] == '~' && path[1] == '/')
+        snprintf(out, PATH_MAX, "%s/%s", home, path + 2);
+    else
+        snprintf(out, PATH_MAX, "%s/%s", home, path);
 }
-static int for_tool(const char *id) {   /* "tools" names the tools a plugin is for; none means all */
-    int any = 0;
-    for (int i = 0; i < nfields; i++)
-        if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, "tools") && *fields[i].val) {
-            any = 1;
-            /* also the tool's earlier ID, "nsr", for plugins written before the rename */
-            if (fnmatch(fields[i].val, TOOL_ID, 0) == 0 || fnmatch(fields[i].val, "nsr", 0) == 0) return 1;
+// the first required file that is there
+static int requires_file(const char *id, char *out) {
+    for (int i = 0; i < field_count; i++) {
+        if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, "requires")) {
+            home_path(fields[i].value, out);
+            if (access(out, R_OK) == 0)
+                return 1;
         }
+    }
+    return 0;
+}
+static int installed(const char *id) {
+    char path[PATH_MAX];
+    return !first(id, "requires") || requires_file(id, path);
+}
+static int switched(const char *id) {
+    const char *value = getenv(id);
+    if (first(id, "type"))
+        return value && *value;
+    const char *on = first(id, "on");
+    return value && !strcmp(value, on && *on ? on : "1");
+}
+// "tools" names the tools a plugin is for; none means all
+static int for_tool(const char *id) {
+    int any = 0;
+    for (int i = 0; i < field_count; i++) {
+        if (!strcmp(fields[i].id, id) && !strcmp(fields[i].key, "tools") && *fields[i].value) {
+            any = 1;
+            // also the tool's earlier ID, "nsr", for plugins written before the rename
+            if (fnmatch(fields[i].value, TOOL_ID, 0) == 0 || fnmatch(fields[i].value, "nsr", 0) == 0)
+                return 1;
+        }
+    }
     return !any;
 }
 static int active(const char *id, int depth) {
-    if (depth > 32 || !has_section(id) || !for_tool(id) || !switched(id) || !installed(id)) return 0;
-    const char *dep = first(id, "depends");
-    return !dep || !*dep || active(dep, depth + 1);
+    if (depth > 32 || !has_section(id) || !for_tool(id) || !switched(id) || !installed(id))
+        return 0;
+    const char *dependency = first(id, "depends");
+    return !dependency || !*dependency || active(dependency, depth + 1);
 }
-static int reserved(const char *name) {   /* what the launch sets itself: no plugin or option may replace it */
-    static const char *const pre[] = { "DYLD_", "STEAM_COMPAT_", "NOTPROTON_", "WINE", "CX_", NULL };
+// what the launch sets itself: no plugin or option may replace it
+static int reserved(const char *name) {
+    static const char *const prefixes[] = { "DYLD_", "STEAM_COMPAT_", "NOTPROTON_", "WINE", "CX_", NULL };
     static const char *const exact[] = { "PATH", "HOME", "STEAM_DYLD_INSERT_LIBRARIES", "SteamAppId", "UID", "EUID",
                                          "PPID", "SHELLOPTS", "BASHOPTS", NULL };
-    for (int i = 0; pre[i]; i++) if (!strncmp(name, pre[i], strlen(pre[i]))) return 1;
-    for (int i = 0; exact[i]; i++) if (!strcmp(name, exact[i])) return 1;
+    for (int i = 0; prefixes[i]; i++) {
+        if (!strncmp(name, prefixes[i], strlen(prefixes[i])))
+            return 1;
+    }
+    for (int i = 0; exact[i]; i++) {
+        if (!strcmp(name, exact[i]))
+            return 1;
+    }
     return 0;
 }
-static int valid_name(const char *n, size_t l) {
-    if (!l || !(isupper((unsigned char)n[0]) || n[0] == '_')) return 0;
-    for (size_t i = 0; i < l; i++) if (!(isupper((unsigned char)n[i]) || isdigit((unsigned char)n[i]) || n[i] == '_')) return 0;
+static int valid_name(const char *name, size_t length) {
+    if (!length || !(isupper((unsigned char)name[0]) || name[0] == '_'))
+        return 0;
+    for (size_t i = 0; i < length; i++) {
+        if (!(isupper((unsigned char)name[i]) || isdigit((unsigned char)name[i]) || name[i] == '_'))
+            return 0;
+    }
     return 1;
 }
-static void set_plugin_env(const char *id, const char *line) {   /* NAME=value, with ~/ and $HOME expanded */
-    const char *eq = strchr(line, '=');
-    if (!eq) { lg("plugins: %s skips env line %s (no =)", id, line); return; }
-    char name[256]; size_t l = (size_t)(eq - line);
-    if (l >= sizeof name || !valid_name(line, l)) { lg("plugins: %s skips env %.*s (not a valid name)", id, (int)l, line); return; }
-    memcpy(name, line, l); name[l] = 0;
-    if (reserved(name)) { lg("plugins: %s skips env %s (set by the launch)", id, name); return; }
-    const char *home = getenv("HOME"); if (!home) home = "";
-    char val[PATH_MAX * 2] = ""; const char *v = eq + 1;
-    if (v[0] == '~' && v[1] == '/') { snprintf(val, sizeof val, "%s/", home); v += 2; }
-    while (*v) {
-        const char *h = strstr(v, "$HOME");
-        size_t k = h ? (size_t)(h - v) : strlen(v);
-        strncat(val, v, k); v += k;
-        if (h) { strncat(val, home, sizeof val - strlen(val) - 1); v += 5; }
+// NAME=value, with ~/ and $HOME expanded
+static void set_plugin_env(const char *id, const char *line) {
+    const char *equals = strchr(line, '=');
+    if (!equals) {
+        log_line("plugins: %s skips env line %s (no =)", id, line);
+        return;
     }
-    setenv(name, val, 1);
-    lg("plugins: %s sets %s=%s", id, name, val);
+    char name[256];
+    size_t name_length = (size_t)(equals - line);
+    if (name_length >= sizeof name || !valid_name(line, name_length)) {
+        log_line("plugins: %s skips env %.*s (not a valid name)", id, (int)name_length, line);
+        return;
+    }
+    memcpy(name, line, name_length);
+    name[name_length] = 0;
+    if (reserved(name)) {
+        log_line("plugins: %s skips env %s (set by the launch)", id, name);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (!home)
+        home = "";
+    char value[PATH_MAX * 2] = "";
+    const char *rest = equals + 1;
+    if (rest[0] == '~' && rest[1] == '/') {
+        snprintf(value, sizeof value, "%s/", home);
+        rest += 2;
+    }
+    while (*rest) {
+        const char *home_variable = strstr(rest, "$HOME");
+        size_t before_variable = home_variable ? (size_t)(home_variable - rest) : strlen(rest);
+        strncat(value, rest, before_variable);
+        rest += before_variable;
+        if (home_variable) {
+            strncat(value, home, sizeof value - strlen(value) - 1);
+            rest += 5;
+        }
+    }
+    setenv(name, value, 1);
+    log_line("plugins: %s sets %s=%s", id, name, value);
 }
-/* plugin dylibs to insert (colon list) */
-static void apply_plugins(char *dylibs, size_t n) {
-    const char *home = getenv("HOME"); if (!home) home = "";
-    char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s/Library/Application Support/notproton/plugins", home);
-    read_plugins(dir);
+// The switched-on plugins: sets their environment, and puts the dylibs they insert in `dylibs` (a colon list).
+static void apply_plugins(char *dylibs, size_t size) {
+    const char *home = getenv("HOME");
+    if (!home)
+        home = "";
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s/Library/Application Support/notproton/plugins", home);
+    read_plugins(folder);
     dylibs[0] = 0;
-    for (int i = 0; i < nfields; i++) {
+    for (int i = 0; i < field_count; i++) {
         const char *id = fields[i].id;
-        int seen = 0; for (int j = 0; j < i; j++) if (!strcmp(fields[j].id, id)) { seen = 1; break; }
-        if (seen) continue;
-        if (!installed(id)) { if (switched(id)) lg("plugins: %s is on but its required files are missing", id); continue; }
-        if (!active(id, 0)) continue;
-        lg("plugins: %s is on", id);
-        const char *inj = first(id, "inject");
-        if (inj && !strcmp(inj, "1")) {
-            char lib[PATH_MAX];
-            if (!requires_file(id, lib)) lg("plugins: %s asks to load a dylib but names none that exists", id);
-            else if (strchr(lib, ':')) lg("plugins: %s skipped: %s has a colon in it", id, lib);
-            else if (!strstr(dylibs, lib)) {
-                if (*dylibs) strncat(dylibs, ":", n - strlen(dylibs) - 1);
-                strncat(dylibs, lib, n - strlen(dylibs) - 1);
-                lg("plugins: %s loads %s", id, lib);
+        int seen = 0;
+        for (int j = 0; j < i; j++) {
+            if (!strcmp(fields[j].id, id)) {
+                seen = 1;
+                break;
             }
         }
-        for (int j = 0; j < nfields; j++)
-            if (!strcmp(fields[j].id, id) && !strcmp(fields[j].key, "env")) set_plugin_env(id, fields[j].val);
+        if (seen)
+            continue;
+        if (!installed(id)) {
+            if (switched(id))
+                log_line("plugins: %s is on but its required files are missing", id);
+            continue;
+        }
+        if (!active(id, 0))
+            continue;
+        log_line("plugins: %s is on", id);
+        const char *inject = first(id, "inject");
+        if (inject && !strcmp(inject, "1")) {
+            char library[PATH_MAX];
+            if (!requires_file(id, library)) {
+                log_line("plugins: %s asks to load a dylib but names none that exists", id);
+            } else if (strchr(library, ':')) {
+                log_line("plugins: %s skipped: %s has a colon in it", id, library);
+            } else if (!strstr(dylibs, library)) {
+                if (*dylibs)
+                    strncat(dylibs, ":", size - strlen(dylibs) - 1);
+                strncat(dylibs, library, size - strlen(dylibs) - 1);
+                log_line("plugins: %s loads %s", id, library);
+            }
+        }
+        for (int j = 0; j < field_count; j++) {
+            if (!strcmp(fields[j].id, id) && !strcmp(fields[j].key, "env"))
+                set_plugin_env(id, fields[j].value);
+        }
     }
-    /* NOTPROTON_ENV_<NAME>=value launch options set <NAME> */
-    for (char **e = environ; *e; e++) {
-        if (strncmp(*e, "NOTPROTON_ENV_", 14)) continue;
-        const char *eq = strchr(*e, '='); if (!eq) continue;
-        char key[256], name[256]; size_t l = (size_t)(eq - *e);
-        if (l >= sizeof key) continue;
-        memcpy(key, *e, l); key[l] = 0;
+    // NOTPROTON_ENV_<NAME>=value launch options set <NAME>
+    for (char **variable = environ; *variable; variable++) {
+        if (strncmp(*variable, "NOTPROTON_ENV_", 14))
+            continue;
+        const char *equals = strchr(*variable, '=');
+        if (!equals)
+            continue;
+        char key[256];
+        char name[256];
+        size_t key_length = (size_t)(equals - *variable);
+        if (key_length >= sizeof key)
+            continue;
+        memcpy(key, *variable, key_length);
+        key[key_length] = 0;
         snprintf(name, sizeof name, "%s", key + 14);
-        if (!valid_name(name, strlen(name)) && !isalpha((unsigned char)name[0])) continue;
-        if (has_section(key) && !for_tool(key)) { lg("plugins: %s is not for " TOOL_ID ", ignored", key); continue; }
-        if (reserved(name)) { lg("plugins: %s would replace a setting the launch sets, ignored", key); continue; }
-        setenv(name, eq + 1, 1);
-        lg("plugins: %s sets %s", key, name);
+        if (!valid_name(name, strlen(name)) && !isalpha((unsigned char)name[0]))
+            continue;
+        if (has_section(key) && !for_tool(key)) {
+            log_line("plugins: %s is not for " TOOL_ID ", ignored", key);
+            continue;
+        }
+        if (reserved(name)) {
+            log_line("plugins: %s would replace a setting the launch sets, ignored", key);
+            continue;
+        }
+        setenv(name, equals + 1, 1);
+        log_line("plugins: %s sets %s", key, name);
     }
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) return 0;
+    if (argc < 2)
+        return 0;
     const char *verb = argv[1];
     const char *appid = getenv("SteamAppId");
-    if (!appid || !*appid) appid = getenv("STEAM_COMPAT_APP_ID");
-    if (!appid) appid = "";
+    if (!appid || !*appid)
+        appid = getenv("STEAM_COMPAT_APP_ID");
+    if (!appid)
+        appid = "";
     int launch = !strcmp(verb, "run") || !strcmp(verb, "waitforexitandrun") || !strcmp(verb, "waitforexit");
-    {   /* ~/Library/Logs/<tool>.log: what Steam asked for and what the launch did (latest launch) */
-        char lp[PATH_MAX]; const char *home = getenv("HOME");
-        snprintf(lp, sizeof lp, "%s/Library/Logs/" TOOL_ID ".log", home ? home : "/tmp");
-        logf = fopen(lp, launch ? "w" : "a");
-        for (int i = 0; i < argc; i++) lg("argv[%d] = %s", i, argv[i]);
-        for (char **e = environ; *e; e++)
-            if (!strncmp(*e, "DYLD_", 5) || !strncasecmp(*e, "steam", 5) || !strncmp(*e, "NOTPROTON_", 10)) lg("%s", *e);
+    {   // ~/Library/Logs/<tool>.log: what Steam asked for and what the launch did (latest launch)
+        char log_path[PATH_MAX];
+        const char *home = getenv("HOME");
+        snprintf(log_path, sizeof log_path, "%s/Library/Logs/" TOOL_ID ".log", home ? home : "/tmp");
+        log_file = fopen(log_path, launch ? "w" : "a");
+        for (int i = 0; i < argc; i++)
+            log_line("argv[%d] = %s", i, argv[i]);
+        for (char **variable = environ; *variable; variable++) {
+            if (!strncmp(*variable, "DYLD_", 5) || !strncasecmp(*variable, "steam", 5)
+                || !strncmp(*variable, "NOTPROTON_", 10))
+                log_line("%s", *variable);
+        }
     }
     if (!strcmp(verb, "getcompatpath") || !strcmp(verb, "getnativepath")) {
-        if (argc > 2) printf("%s\n", argv[2]);
+        if (argc > 2)
+            printf("%s\n", argv[2]);
         return 0;
     }
-    if (!launch || argc < 3) return 0;
+    if (!launch || argc < 3)
+        return 0;
 
-    char self[PATH_MAX], conf[PATH_MAX];
+    char self[PATH_MAX];
+    char conf[PATH_MAX];
     snprintf(self, sizeof self, "%s", argv[0]);
     snprintf(conf, sizeof conf, "%s/games.conf", dirname(self));
-    char bin[PATH_MAX], glob[PATH_MAX], force[PATH_MAX], mode[16], name[256], envs[PATH_MAX];
+    char bin[PATH_MAX];
+    char glob[PATH_MAX];
+    char force[PATH_MAX];
+    char mode[16];
+    char name[256];
+    char envs[PATH_MAX];
     if (!lookup(conf, appid, bin, glob, force, mode, name, envs)) {
-        lg("no games.conf entry for app %s (%s)", appid, conf);
-        alert("This game is not set up in NightSight Recomp. Choose another compatibility tool for it in Steam, or add it with nsr.py add.");
+        log_line("no games.conf entry for app %s (%s)", appid, conf);
+        alert("This game is not set up in NightSight Recomp. Choose another compatibility tool for it in Steam, "
+              "or add it with nsr.py add.");
         return 1;
     }
-    char path[PATH_MAX], dir[PATH_MAX], base[PATH_MAX], exe[PATH_MAX];
-    snprintf(path, sizeof path, "%s", argv[2]); snprintf(dir, sizeof dir, "%s", dirname(path));
-    snprintf(path, sizeof path, "%s", argv[2]); snprintf(base, sizeof base, "%s", basename(path));
-    int match = 0;   /* the glob may list alternatives: "launcher.exe|game.exe" */
-    for (char *alt = glob, *bar; alt && !match; alt = bar ? bar + 1 : NULL) {
-        char one[PATH_MAX]; bar = strchr(alt, '|');
-        snprintf(one, sizeof one, "%.*s", bar ? (int)(bar - alt) : (int)strlen(alt), alt);
+    char path[PATH_MAX];
+    char dir[PATH_MAX];
+    char base[PATH_MAX];
+    char exe[PATH_MAX];
+    snprintf(path, sizeof path, "%s", argv[2]);
+    snprintf(dir, sizeof dir, "%s", dirname(path));
+    snprintf(path, sizeof path, "%s", argv[2]);
+    snprintf(base, sizeof base, "%s", basename(path));
+    int match = 0;   // the glob may list alternatives: "launcher.exe|game.exe"
+    char *alternative = glob;
+    while (alternative && !match) {
+        char one[PATH_MAX];
+        char *bar = strchr(alternative, '|');
+        int length = bar ? (int)(bar - alternative) : (int)strlen(alternative);
+        snprintf(one, sizeof one, "%.*s", length, alternative);
         match = fnmatch(one, base, FNM_CASEFOLD) == 0;
+        alternative = bar ? bar + 1 : NULL;
     }
-    if (!match) { lg("%s is not the game (%s): nothing to do", base, glob); return 0; }
-    /* a forced exe is in the game's install folder, which is also the game folder then: Steam may start a launcher
-       from a subfolder (DOOM Eternal: launcher/idTechLauncher.exe) */
+    if (!match) {
+        log_line("%s is not the game (%s): nothing to do", base, glob);
+        return 0;
+    }
+    // a forced exe is in the game's install folder, which is also the game folder then: Steam may start a launcher
+    // from a subfolder (DOOM Eternal: launcher/idTechLauncher.exe)
     const char *install = getenv("STEAM_COMPAT_INSTALL_PATH");
-    if (*force && install && *install) snprintf(dir, sizeof dir, "%s", install);
-    if (*force) snprintf(exe, sizeof exe, "%s/%s", dir, force);
-    else snprintf(exe, sizeof exe, "%s", argv[2]);
+    if (*force && install && *install)
+        snprintf(dir, sizeof dir, "%s", install);
+    if (*force)
+        snprintf(exe, sizeof exe, "%s/%s", dir, force);
+    else
+        snprintf(exe, sizeof exe, "%s", argv[2]);
     if (access(bin, X_OK) != 0) {
-        lg("app missing: %s", bin);
-        alert("The native app is missing. Build or install it again, or choose another compatibility tool for this game in Steam.");
+        log_line("app missing: %s", bin);
+        alert("The native app is missing. Build or install it again, or choose another compatibility tool for this "
+              "game in Steam.");
         return 1;
     }
-    char *args[argc + 3]; int n = 0;
-    args[n++] = bin;
-    if (!strcmp(mode, "yes")) { args[n++] = exe; args[n++] = dir; }
-    for (int i = 3; i < argc; i++) args[n++] = argv[i];
-    args[n] = NULL;
+    char *args[argc + 3];
+    int arg_count = 0;
+    args[arg_count++] = bin;
+    if (!strcmp(mode, "yes")) {
+        args[arg_count++] = exe;
+        args[arg_count++] = dir;
+    }
+    for (int i = 3; i < argc; i++)
+        args[arg_count++] = argv[i];
+    args[arg_count] = NULL;
 
-    /* the game's environment from games.conf (plugin switches, settings): before the plugins are evaluated */
-    for (char *t = strtok(envs, " "); t; t = strtok(NULL, " ")) {
-        char *eq = strchr(t, '=');
-        if (!eq || eq == t) continue;
-        *eq = 0;
-        if (!strncmp(t, "DYLD_", 5)) { lg("games.conf: %s refused (libraries come from the overlay and plugins)", t); continue; }
-        setenv(t, eq + 1, 1);
-        lg("games.conf: %s=%s", t, eq + 1);
+    // the game's environment from games.conf (plugin switches, settings): before the plugins are evaluated
+    for (char *setting = strtok(envs, " "); setting; setting = strtok(NULL, " ")) {
+        char *equals = strchr(setting, '=');
+        if (!equals || equals == setting)
+            continue;
+        *equals = 0;
+        if (!strncmp(setting, "DYLD_", 5)) {
+            log_line("games.conf: %s refused (libraries come from the overlay and plugins)", setting);
+            continue;
+        }
+        setenv(setting, equals + 1, 1);
+        log_line("games.conf: %s=%s", setting, equals + 1);
     }
-    /* libraries for the game: what was already there, Steam's overlay, then switched-on NotProton plugins */
-    char plugs[8192]; apply_plugins(plugs, sizeof plugs);
-    char ins[16384] = "";
-    const char *parts[3] = { getenv("DYLD_INSERT_LIBRARIES"), getenv("STEAM_DYLD_INSERT_LIBRARIES"), plugs };
+    // libraries for the game: what was already there, Steam's overlay, then switched-on NotProton plugins
+    char plugin_dylibs[8192];
+    apply_plugins(plugin_dylibs, sizeof plugin_dylibs);
+    char inserted[16384] = "";
+    const char *parts[3] = { getenv("DYLD_INSERT_LIBRARIES"), getenv("STEAM_DYLD_INSERT_LIBRARIES"), plugin_dylibs };
     for (int i = 0; i < 3; i++) {
-        if (!parts[i] || !*parts[i] || strstr(ins, parts[i])) continue;
-        if (*ins) strncat(ins, ":", sizeof ins - strlen(ins) - 1);
-        strncat(ins, parts[i], sizeof ins - strlen(ins) - 1);
+        if (!parts[i] || !*parts[i] || strstr(inserted, parts[i]))
+            continue;
+        if (*inserted)
+            strncat(inserted, ":", sizeof inserted - strlen(inserted) - 1);
+        strncat(inserted, parts[i], sizeof inserted - strlen(inserted) - 1);
     }
-    if (*ins) setenv("DYLD_INSERT_LIBRARIES", ins, 1);
-    lg("starting %s (%s) %s, DYLD_INSERT_LIBRARIES=%s", name, appid, bin, *ins ? ins : "(none)");
-    if (logf) { fclose(logf); logf = NULL; }
+    if (*inserted)
+        setenv("DYLD_INSERT_LIBRARIES", inserted, 1);
+    log_line("starting %s (%s) %s, DYLD_INSERT_LIBRARIES=%s", name, appid, bin, *inserted ? inserted : "(none)");
+    if (log_file) {
+        fclose(log_file);
+        log_file = NULL;
+    }
     execv(bin, args);
     perror("execv");
     return 1;
@@ -373,19 +579,23 @@ int main(int argc, char **argv) {
 '''
 
 
-def die(msg):
-    sys.exit("nsr: " + msg)
+def die(message):
+    sys.exit("nsr: " + message)
 
 
-def opt(a, name, default=None):
-    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+def opt(args, name, default=None):
+    """The value after option `name` in args, or default."""
+    if name in args and args.index(name) + 1 < len(args):
+        return args[args.index(name) + 1]
+    return default
 
 
-def tool_dir(a):
-    tid = opt(a, "--id", DEFAULT_ID)
-    if not tid.replace("_", "").isalnum():
+def tool_dir(args):
+    """The tool's ID (--id) and its folder in compatibilitytools.d."""
+    tool_id = opt(args, "--id", DEFAULT_ID)
+    if not tool_id.replace("_", "").isalnum():
         die("--id: letters, digits and _ only")
-    return tid, os.path.join(TOOLS, tid)
+    return tool_id, os.path.join(TOOLS, tool_id)
 
 
 def app_binary(app):
@@ -403,6 +613,7 @@ def app_binary(app):
 
 
 def read_conf(conf):
+    """games.conf's rows, each a list of its 7 fields (missing ones empty)."""
     rows = []
     if os.path.isfile(conf):
         for line in open(conf, encoding="utf-8"):
@@ -412,32 +623,39 @@ def read_conf(conf):
     return rows
 
 
+def appid_order(row):
+    if row[0].isdigit():
+        return int(row[0])
+    return 0
+
+
 def write_conf(conf, rows):
     with open(conf, "w", encoding="utf-8") as f:
         f.write("# appid\tapp executable\texe glob\tforce exe\tpass-paths\tname\tenvironment\n")
-        for r in sorted(rows, key=lambda r: int(r[0]) if r[0].isdigit() else 0):
-            f.write("\t".join(r).rstrip("\t") + "\n")
+        for row in sorted(rows, key=appid_order):
+            f.write("\t".join(row).rstrip("\t") + "\n")
 
 
-def cmd_install(a):
-    tid, tool = tool_dir(a)
-    display = opt(a, "--display", DEFAULT_DISPLAY)
+def cmd_install(args):
+    tool_id, tool = tool_dir(args)
+    display = opt(args, "--display", DEFAULT_DISPLAY)
     if '"' in display:
         die("--display: no quotes")
     os.makedirs(tool, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        c, out = os.path.join(tmp, "run.c"), os.path.join(tmp, "run")
-        open(c, "w").write(LAUNCHER.replace("@ID@", tid))
-        r = subprocess.run(["clang", "-O2", "-Wall", "-o", out, c], capture_output=True, text=True)
-        if r.returncode:
-            die("clang failed:\n" + r.stderr)
+        source = os.path.join(tmp, "run.c")
+        out = os.path.join(tmp, "run")
+        open(source, "w").write(LAUNCHER.replace("@ID@", tool_id))
+        result = subprocess.run(["clang", "-O2", "-Wall", "-o", out, source], capture_output=True, text=True)
+        if result.returncode:
+            die("clang failed:\n" + result.stderr)
         shutil.copy2(out, os.path.join(tool, "run"))
-    open(os.path.join(tool, "compatibilitytool.vdf"), "w").write(DECLARATION % {"id": tid, "display": display})
+    open(os.path.join(tool, "compatibilitytool.vdf"), "w").write(DECLARATION % {"id": tool_id, "display": display})
     open(os.path.join(tool, "toolmanifest.vdf"), "w").write(MANIFEST)
     conf = os.path.join(tool, "games.conf")
     write_conf(conf, read_conf(conf))   # creates it, or keeps the games already there
     print("installed %s (%s)" % (tool, display))
-    if tid == DEFAULT_ID:
+    if tool_id == DEFAULT_ID:
         migrate_legacy(tool)
     print("restart Steam if it is running, then add games with `add`")
 
@@ -456,29 +674,33 @@ def remap_steam(old, new):
     if not os.path.isfile(vdf):
         return []
     lines = open(vdf, encoding="utf-8").read().split("\n")
-    done, depth, in_map, app = [], 0, False, None
+    changed = []
+    depth = 0
+    in_map = False
+    app = None
     for i, line in enumerate(lines):
-        t = line.strip()
-        if t == '"CompatToolMapping"':
-            in_map, depth = True, 0
+        text = line.strip()
+        if text == '"CompatToolMapping"':
+            in_map = True
+            depth = 0
             continue
         if not in_map:
             continue
-        if t == "{":
+        if text == "{":
             depth += 1
-        elif t == "}":
+        elif text == "}":
             depth -= 1
             if depth == 0:
                 break
-        elif depth == 1 and t.startswith('"') and t.endswith('"') and t.count('"') == 2:
-            app = t.strip('"')
-        elif depth == 2 and app and t.split() == ['"name"', '"%s"' % old]:
+        elif depth == 1 and text.startswith('"') and text.endswith('"') and text.count('"') == 2:
+            app = text.strip('"')
+        elif depth == 2 and app and text.split() == ['"name"', '"%s"' % old]:
             lines[i] = line.replace('"%s"' % old, '"%s"' % new)
-            done.append(app)
-    if done:
+            changed.append(app)
+    if changed:
         shutil.copy2(vdf, vdf + ".nsr-backup")
         open(vdf, "w", encoding="utf-8").write("\n".join(lines))
-    return done
+    return changed
 
 
 def migrate_legacy(tool):
@@ -489,16 +711,16 @@ def migrate_legacy(tool):
     if os.path.isdir(old):
         conf = os.path.join(tool, "games.conf")
         rows = read_conf(conf)
-        have = {r[0] for r in rows}
-        moved = [r for r in read_conf(os.path.join(old, "games.conf")) if r[0] not in have]
+        registered = {row[0] for row in rows}
+        moved = [row for row in read_conf(os.path.join(old, "games.conf")) if row[0] not in registered]
         write_conf(conf, rows + moved)
         if moved:
             print("copied %d game(s) from the earlier tool ID \"%s\"" % (len(moved), LEGACY_ID))
     remapped = remap_steam(LEGACY_ID, DEFAULT_ID)
     if remapped is None:
         if os.path.isdir(old):   # Steam's choices may still name the old tool: keep it working until they are switched
-            print("Steam is running, so the old tool \"%s\" is kept for now: quit Steam and run `install` again to finish"
-                  " (or choose NightSight Recomp (NSR) again for each game)" % LEGACY_ID)
+            print("Steam is running, so the old tool \"%s\" is kept for now: quit Steam and run `install` again to "
+                  "finish (or choose NightSight Recomp (NSR) again for each game)" % LEGACY_ID)
         return
     if remapped:
         print("Steam's compatibility choice switched to the new tool for app(s) %s" % ", ".join(sorted(remapped)))
@@ -514,106 +736,138 @@ HELPER_EXES = ("unitycrashhandler", "vcredist", "vc_redist", "dxsetup", "dotnet"
 def steam_libraries():
     """steamapps folders of every Steam library (libraryfolders.vdf)."""
     root = os.environ.get("NSR_STEAM_ROOT") or os.path.dirname(TOOLS)
-    libs = [os.path.join(root, "steamapps")]
+    libraries = [os.path.join(root, "steamapps")]
     vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
     if os.path.isfile(vdf):
         for line in open(vdf, encoding="utf-8", errors="replace"):
             parts = line.split('"')
             if len(parts) >= 4 and parts[1] == "path":
-                libs.append(os.path.join(parts[3].replace("\\\\", "\\"), "steamapps"))
-    return libs
+                libraries.append(os.path.join(parts[3].replace("\\\\", "\\"), "steamapps"))
+    return libraries
+
+
+def is_game_exe(file_name):
+    """An .exe that isn't a crash handler, installer or other helper."""
+    lower = file_name.lower()
+    return lower.endswith(".exe") and not any(helper in lower for helper in HELPER_EXES)
 
 
 def detect_exe(appid):
     """The one game exe in the app's Steam folder, or exit with a clear message."""
     folder = None
-    for lib in steam_libraries():
-        acf = os.path.join(lib, "appmanifest_%s.acf" % appid)
+    for library in steam_libraries():
+        acf = os.path.join(library, "appmanifest_%s.acf" % appid)
         if os.path.isfile(acf):
             for line in open(acf, encoding="utf-8", errors="replace"):
                 parts = line.split('"')
                 if len(parts) >= 4 and parts[1] == "installdir":
-                    folder = os.path.join(lib, "common", parts[3])
+                    folder = os.path.join(library, "common", parts[3])
             break
     if not folder or not os.path.isdir(folder):
         die("--exe not given and app %s is not installed in a Steam library: pass --exe" % appid)
-    exes = [n for n in os.listdir(folder) if n.lower().endswith(".exe") and not any(h in n.lower() for h in HELPER_EXES)]
-    if len(exes) != 1:
-        die("--exe not given and %s has %s: pass --exe" % (folder, "no exe" if not exes else "several exes (%s)" % ", ".join(sorted(exes))))
+    exes = [file_name for file_name in os.listdir(folder) if is_game_exe(file_name)]
+    if not exes:
+        die("--exe not given and %s has no exe: pass --exe" % folder)
+    if len(exes) > 1:
+        die("--exe not given and %s has several exes (%s): pass --exe" % (folder, ", ".join(sorted(exes))))
     print("using exe %s (from %s)" % (exes[0], folder))
     return exes[0]
 
 
-def cmd_add(a):
-    tid, tool = tool_dir(a)
+def cmd_add(args):
+    tool_id, tool = tool_dir(args)
     conf = os.path.join(tool, "games.conf")
     if not os.path.isdir(tool):
         die("not installed: run `install` first")
-    appid, app, exe = opt(a, "--appid"), opt(a, "--app"), opt(a, "--exe")
+    appid = opt(args, "--appid")
+    app = opt(args, "--app")
+    exe = opt(args, "--exe")
     if not (appid and appid.isdigit() and app):
         die("--appid (a number) and --app are required")
-    mode = "yes" if "--pass-paths" in a else "no"
-    force = opt(a, "--force-exe", "")
+    if "--pass-paths" in args:
+        mode = "yes"
+    else:
+        mode = "no"
+    force = opt(args, "--force-exe", "")
     if force and mode == "no":
         die("--force-exe only applies with --pass-paths")
     binary = app_binary(app)
     exe = exe or detect_exe(appid)
-    name = opt(a, "--name", os.path.splitext(os.path.basename(os.path.abspath(app)))[0])
-    for v in (binary, exe, force, name):
-        if "\t" in v or "\n" in v:
+    name = opt(args, "--name", os.path.splitext(os.path.basename(os.path.abspath(app)))[0])
+    for value in (binary, exe, force, name):
+        if "\t" in value or "\n" in value:
             die("tabs and newlines are not allowed in values")
-    old = [r for r in read_conf(conf) if r[0] == appid]
+    old = [row for row in read_conf(conf) if row[0] == appid]
     envs = old[0][6] if old else ""   # re-adding a game keeps its environment
-    rows = [r for r in read_conf(conf) if r[0] != appid] + [[appid, binary, exe, force, mode, name, envs]]
+    rows = [row for row in read_conf(conf) if row[0] != appid] + [[appid, binary, exe, force, mode, name, envs]]
     write_conf(conf, rows)
-    print("%s (%s) -> %s, %s" % (name, appid, binary, "with the exe path and game folder" if mode == "yes" else "with the game's arguments"))
+    if mode == "yes":
+        started_with = "with the exe path and game folder"
+    else:
+        started_with = "with the game's arguments"
+    print("%s (%s) -> %s, %s" % (name, appid, binary, started_with))
+    declaration = open(os.path.join(tool, "compatibilitytool.vdf")).read()
+    display = declaration.split('"display_name" "')[1].split('"')[0]
     print("in Steam: %s > Properties > Compatibility > Force the use of a specific Steam Play compatibility tool > %s"
-          % (name, open(os.path.join(tool, "compatibilitytool.vdf")).read().split('"display_name" "')[1].split('"')[0]))
+          % (name, display))
 
 
-def cmd_set_env(a):
-    tid, tool = tool_dir(a)
+def is_env_name(name):
+    """A shell variable name: a letter or _, then letters, digits and _."""
+    return bool(name) and (name[0].isalpha() or name[0] == "_") and name.replace("_", "").isalnum()
+
+
+def cmd_set_env(args):
+    tool_id, tool = tool_dir(args)
     conf = os.path.join(tool, "games.conf")
-    appid = opt(a, "--appid")
-    vals = [v for v in a if "=" in v and not v.startswith("-")]
-    for v in vals:
-        n = v.split("=", 1)[0]
-        if not n or not (n[0].isalpha() or n[0] == "_") or not n.replace("_", "").isalnum():
-            die("not a NAME=value setting: %s" % v)
-        if n.startswith("DYLD_"):
-            die("%s: libraries come from Steam's overlay and NotProton plugins" % n)
-        if " " in v or "\t" in v:
-            die("no spaces or tabs in values: %s" % v)
+    appid = opt(args, "--appid")
+    settings = [arg for arg in args if "=" in arg and not arg.startswith("-")]
+    for setting in settings:
+        name = setting.split("=", 1)[0]
+        if not is_env_name(name):
+            die("not a NAME=value setting: %s" % setting)
+        if name.startswith("DYLD_"):
+            die("%s: libraries come from Steam's overlay and NotProton plugins" % name)
+        if " " in setting or "\t" in setting:
+            die("no spaces or tabs in values: %s" % setting)
     rows = read_conf(conf)
-    hit = [r for r in rows if r[0] == appid]
-    if not hit:
+    matching = [row for row in rows if row[0] == appid]
+    if not matching:
         die("app %s is not registered" % appid)
-    hit[0][6] = " ".join(vals)
+    matching[0][6] = " ".join(settings)
     write_conf(conf, rows)
-    print("%s (%s): %s" % (hit[0][5], appid, hit[0][6] or "no environment"))
+    print("%s (%s): %s" % (matching[0][5], appid, matching[0][6] or "no environment"))
 
 
-def cmd_remove(a):
-    tid, tool = tool_dir(a)
+def cmd_remove(args):
+    tool_id, tool = tool_dir(args)
     conf = os.path.join(tool, "games.conf")
-    appid = opt(a, "--appid")
+    appid = opt(args, "--appid")
     rows = read_conf(conf)
-    keep = [r for r in rows if r[0] != appid]
+    keep = [row for row in rows if row[0] != appid]
     if len(keep) == len(rows):
         die("app %s is not registered" % appid)
     write_conf(conf, keep)
     print("removed", appid)
 
 
-def cmd_list(a):
-    tid, tool = tool_dir(a)
-    for r in read_conf(os.path.join(tool, "games.conf")):
-        print("%-8s %-28s %-11s exe=%s  force=%s%s\n         %s" % (r[0], r[5], "pass-paths" if r[4] == "yes" else "-", r[2], r[3] or "-",
-                                                         "  env=" + r[6] if r[6] else "", r[1]))
+def cmd_list(args):
+    tool_id, tool = tool_dir(args)
+    for appid, binary, exe_glob, force, mode, name, envs in read_conf(os.path.join(tool, "games.conf")):
+        if mode == "yes":
+            mode_text = "pass-paths"
+        else:
+            mode_text = "-"
+        if envs:
+            env_text = "  env=" + envs
+        else:
+            env_text = ""
+        print("%-8s %-28s %-11s exe=%s  force=%s%s\n         %s"
+              % (appid, name, mode_text, exe_glob, force or "-", env_text, binary))
 
 
-def cmd_uninstall(a):
-    tid, tool = tool_dir(a)
+def cmd_uninstall(args):
+    tool_id, tool = tool_dir(args)
     shutil.rmtree(tool, ignore_errors=True)
     print("removed", tool)
 

@@ -1,0 +1,51 @@
+{
+  "_about": "The recomps check.py tests by default: NightSightProductions' games. A project's own recomp.json, when its repository has one, is used instead of the entry here. See tests/recomps/README.md for the fields.",
+  "recomps": [
+    {
+      "repository": "https://github.com/NightSightProductions/DOOM-Recomp.git",
+      "name": "DOOM-Recomp", "target": "win64", "env_prefix": "DOOM",
+      "game_folder": "DOOM", "game_file": "DOOMx64vk.exe",
+      "translate_targets": ["gen", "gen-dll", "gen-bink"]
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/Wolfenstein-TNO-Recomp.git",
+      "name": "Wolfenstein-TNO-Recomp", "target": "win64", "env_prefix": "WOLF",
+      "game_folder": "Wolfenstein.The.New.Order", "game_file": "WolfNewOrder_x64.exe",
+      "translate_targets": ["gen", "gen-dll", "gen-bink"]
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/Wolfenstein-TOB-Recomp.git",
+      "name": "Wolfenstein-TOB-Recomp", "target": "win64", "env_prefix": "WOLF",
+      "game_folder": "Wolfenstein The Old Blood", "game_file": "WolfOldBlood_x64.exe",
+      "translate_targets": ["gen", "gen-dll", "gen-bink"]
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/Wolfenstein-TNC-Recomp.git",
+      "name": "Wolfenstein-TNC-Recomp", "target": "win64", "env_prefix": "WOLF2",
+      "game_folder": "Wolfenstein.II.The.New.Colossus", "game_file": "NewColossus_x64vk.exe",
+      "translate_targets": ["gen", "gen-dll", "gen-bink"]
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/Wolfenstein-YB-Recomp.git",
+      "name": "Wolfenstein-YB-Recomp", "target": "win64", "env_prefix": "YOUNGBLOOD",
+      "game_folder": "Wolfenstein Youngblood", "game_file": "Youngblood_x64vk.exe",
+      "translate_targets": ["gen", "gen-dll", "gen-bink"]
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/RE1-Remake-Recomp.git",
+      "name": "RE1-Remake-Recomp", "target": "win32",
+      "game_folder": "Resident Evil Biohazard HD REMASTER", "game_file": "bhd.exe",
+      "compile_targets": ["$(RT_OBJ)"],
+      "frames": { "env": { "RT_METAL_DUMP": "800", "RT_METAL_DUMP_BB": "1" }, "files": "**/metal_dump/*.ppm" },
+      "_frames": "frame 800 is the still screen between the opening videos; the dump is the back buffer",
+      "_compile_targets": "its own sources include shaders extracted from the game: without it, only the framework's runtime"
+    },
+    {
+      "repository": "https://github.com/NightSightProductions/JPTG-Recomp.git",
+      "name": "JPTG-Recomp", "target": "mac32",
+      "game_folder": "JurassicPark/JurassicPark100.app", "game_file": "Contents/MacOS/JurassicPark100",
+      "translate_targets": ["full-gen"],
+      "launch": false
+    }
+  ]
+}

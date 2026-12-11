@@ -1,0 +1,147 @@
+# Recomp Studio for macOS, and as an experiment for Windows and Linux: built on each push that changes it, and
+# attached to the GitHub release of a version tag (v1.0.0, ...): one release for the framework and the studio.
+#
+# SDL 3 is built from source and linked in statically, so a download needs nothing else installed. The studio finds
+# the framework it works with at run time (RECOMP_FRAMEWORK, a folder above the studio, or the folder the user picks
+# when it first starts): it isn't part of the download.
+name: Recomp Studio
+
+on:
+  push:
+    paths:
+      - "tools/studio/**"
+      - "third_party/imgui"
+      - ".github/workflows/studio.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "tools/studio/**"
+      - ".github/workflows/studio.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # attaching the packages to a release
+
+env:
+  SDL_VERSION: "3.4.18"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            runner: macos-15
+            shell: bash
+          - name: windows-x64
+            runner: windows-latest
+            shell: msys2 {0}
+          - name: linux-x64
+            runner: ubuntu-24.04
+            shell: bash
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dear ImGui (the only submodule the studio needs)
+        shell: bash
+        run: git submodule update --init --depth 1 third_party/imgui
+
+      - name: Tools (Windows, MSYS2 UCRT64)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make zip
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev \
+            libdrm-dev libgbm-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev libpipewire-0.3-dev
+
+      - name: Tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja pkgconf
+
+      - name: SDL ${{ env.SDL_VERSION }}, static
+        run: |
+          releases=https://github.com/libsdl-org/SDL/releases/download
+          curl -L -o sdl.tar.gz "$releases/release-$SDL_VERSION/SDL3-$SDL_VERSION.tar.gz"
+          tar xzf sdl.tar.gz
+          cmake -S "SDL3-$SDL_VERSION" -B sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/sdl"
+          cmake --build sdl-build
+          cmake --install sdl-build
+
+      - name: Build the studio
+        run: |
+          export PKG_CONFIG_PATH="$PWD/sdl/lib/pkgconfig"
+          # a release has its tag's version, which its update check compares; Windows names Python "python"
+          version=""
+          case "$GITHUB_REF" in refs/tags/v*) version="${GITHUB_REF_NAME#v}" ;; esac
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          make -C tools/studio -j4 OUT="$PWD/out" SDL_STATIC=1 SCRIPT= VERSION="$version" PYTHON="$python"
+
+      - name: Package (macOS app)
+        if: runner.os == 'macOS'
+        run: |
+          app="package/Recomp Studio.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp out/recomp-studio "$app/Contents/MacOS/"
+          cp out/*.ttf "$app/Contents/Resources/"
+          (cd tools && python3 -c "from pathlib import Path; from sdk import host; \
+            host.write_app_bundle(Path('../$app'), 'Recomp Studio', 'com.nightsightproductions.recomp-studio', \
+            'recomp-studio', 'python3', '')")
+          (cd package && ditto -c -k --keepParent "Recomp Studio.app" "../RecompStudio-${{ matrix.name }}.zip")
+
+      - name: Package (Windows, Linux)
+        if: runner.os != 'macOS'
+        run: |
+          mkdir -p "package/Recomp Studio"
+          cp out/recomp-studio* out/*.ttf "package/Recomp Studio/"
+          cd package
+          if [ "$RUNNER_OS" = Windows ]; then
+            zip -r "../RecompStudio-${{ matrix.name }}.zip" "Recomp Studio"
+          else
+            tar czf "../RecompStudio-${{ matrix.name }}.tar.gz" "Recomp Studio"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RecompStudio-${{ matrix.name }}
+          path: RecompStudio-${{ matrix.name }}.*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "Recomp-Framework ${GITHUB_REF_NAME#v}" \
+              --notes "Recomp Studio for macOS (Apple silicon). Windows and Linux builds are experimental."
+          gh release upload "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --clobber

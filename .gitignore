@@ -1,6 +1,7 @@
 # never commit translated game code, game files or build output
 gen*/
 build/
+build-*/
 external/
 orig*.exe
 orig*.bin
@@ -10,3 +11,4 @@ orig*.dll
 .DS_Store
 __pycache__/
 .venv/
+.recomp-check/

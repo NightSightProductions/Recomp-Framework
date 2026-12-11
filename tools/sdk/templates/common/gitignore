@@ -1,0 +1,9 @@
+# built from your own copy of the game: never commit these
+build/
+build-*/
+export/
+gen*/
+orig.exe
+orig_*.dll
+orig.bin
+.venv/

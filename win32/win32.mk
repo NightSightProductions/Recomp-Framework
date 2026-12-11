@@ -24,7 +24,8 @@ PATCHES   ?=
 W32       = $(FW)/win32
 
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-parentheses-equality
-W32_INC    = -I$(W32)/runtime
+# -I$(FW): the host layer's headers, included as "host/time.h"...
+W32_INC    = -I$(W32)/runtime -I$(FW)
 CFLAGS    ?= -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) $(W32_INC)
 GEN_CFLAGS ?= -O2 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(WARN) -Wno-tautological-constant-out-of-range-compare $(W32_INC)
 
@@ -37,13 +38,15 @@ FUNCS ?=
 # HOOKS: "address C code" lines run before the instruction at that address (game fixes hooked into translated code;
 # same format as recomp_w32.py --probes)
 HOOKS ?=
+# RECOMP_IR=1: translate through the shared IR (tools/ir) the instructions it covers; off by default while it grows
+RECOMP_IR ?= 0
 # DISCOVER2 = 1: the translator's newer function-start heuristics and jump-table fallbacks (recomp_w32.py --discover2);
 # CXX_EH = 1: MSVC C++ exception handling through setjmp frames (--cxx-eh; the game also sets RT_F_CXX_EH). Both off by
 # default: a game that sets neither gets the translator output it always had.
 DISCOVER2 ?= 0
 CXX_EH    ?= 0
 # the switches the game's DLLs are translated with too (fnv-win32 translated them with its newer discovery)
-MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh)
+MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(filter 1,$(RECOMP_IR)),--ir)
 TRANSLATE_OPTS = $(MOD_TRANSLATE_OPTS) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
@@ -73,7 +76,7 @@ endif
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
-W32_HDR = $(wildcard $(W32)/runtime/*.h)
+W32_HDR = $(wildcard $(W32)/runtime/*.h) $(HOST_HDR)
 $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/tables32.h
 	@mkdir -p $(dir $@)
 	$(CC) $(GEN_CFLAGS) -c $< -o $@
@@ -113,14 +116,18 @@ endif
 include $(W32)/dxvk.mk
 include $(W32)/ffmpeg.mk
 include $(W32)/sm3msl.mk
-include $(FW)/kosmickrisp.mk
+include $(FW)/kosmickrisp/kosmickrisp.mk
 RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/w32/%.o,$(W32_RT_M)) \
            $(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
 RT_OBJ  += $(BUILD)/w32/gamepad.o
-$(BUILD)/w32/gamepad.o: $(FW)/runtime/gamepad.m
+# the host's windows, which cocoa32.m is built on
+HOST_EXTRA = window.m
+include $(FW)/host/host.mk
+RT_OBJ  += $(HOST_OBJ)
+$(BUILD)/w32/gamepad.o: $(FW)/win64/runtime/gamepad.m
 	@mkdir -p $(dir $@)
-	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/runtime -c $< -o $@
+	$(CC) -O1 -g $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -fobjc-arc -I$(FW)/win64/runtime -c $< -o $@
 # the guest heap's allocator: mimalloc (third_party/mimalloc, MIT), one translation unit, not overriding the host's malloc
 MIMALLOC = $(FW)/third_party/mimalloc
 RT_OBJ  += $(BUILD)/w32/mimalloc.o
@@ -172,7 +179,7 @@ $(BUILD)/dev-Info.plist: $(MAKEFILE_LIST)
 	@mkdir -p $(BUILD)
 	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string>$(if $(filter 1,$(METAL_HUD)),<key>MetalHudEnabled</key><true/>)</dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(DEV_PLIST)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) -lc++ $(if $(DEV_PLIST),-Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(DEV_PLIST)) -o $@
+	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) $(HOST_LIBS) -lc++ $(if $(DEV_PLIST),-Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(DEV_PLIST)) -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 

@@ -1,0 +1,20 @@
+# Meson's cross file for KosmicKrisp on iOS (kosmickrisp.mk fills in the SDK and the minimum iOS)
+[binaries]
+c = ['clang', '-target', 'arm64-apple-ios@IOS_MIN@', '-isysroot', '@IOS_SDK@']
+cpp = ['clang++', '-target', 'arm64-apple-ios@IOS_MIN@', '-isysroot', '@IOS_SDK@']
+objc = ['clang', '-target', 'arm64-apple-ios@IOS_MIN@', '-isysroot', '@IOS_SDK@']
+objcpp = ['clang++', '-target', 'arm64-apple-ios@IOS_MIN@', '-isysroot', '@IOS_SDK@']
+ar = 'ar'
+strip = 'strip'
+pkg-config = 'false'
+
+[host_machine]
+system = 'darwin'
+subsystem = 'ios'
+kernel = 'xnu'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true

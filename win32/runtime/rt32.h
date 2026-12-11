@@ -12,9 +12,9 @@
 #include <stdarg.h>
 #include <pthread.h>
 
-#define ARG(i)  rds32(c->esp + 4 + 4 * (i))
+#define ARG(i) rds32(c->esp + 4 + 4 * (i))
 #define ARGF(i) rdsf(c->esp + 4 + 4 * (i))
-#define ARGD(i) rdsd(c->esp + 4 + 4 * (i))          // a double occupying stack slots i, i+1
+#define ARGD(i) rdsd(c->esp + 4 + 4 * (i))   // a double occupying stack slots i, i+1
 #define ARG64(i) rds64(c->esp + 4 + 4 * (i))
 // Natives (translator --native: guest functions replaced by host code; RT_NATIVE_OFF=all|addr,... runs the translated
 // code instead). A native reads its arguments with ARG(i) (this = c->ecx for thiscall), sets c->eax, and pops its
@@ -22,15 +22,30 @@
 // CALL_ORIG runs the translated original with the same registers and arguments, leaving esp as it was.
 int rt_native_enabled(uint32_t a);
 #define NATIVE_POP(n) (c->esp += 4u * (n))
-#define CALL_ORIG(addr) do { void F_##addr##__orig(CPU *); uint32_t sp_ = c->esp; F_##addr##__orig(c); c->esp = sp_; } while (0)
-static inline void *gp(uint32_t a) { return a ? G2H(a) : NULL; }      // guest pointer -> host (NULL stays NULL)
-static inline uint32_t hg(const void *p) { return p ? H2G(p) : 0; }   // host pointer into the window -> guest
-#define PTR(i)  gp(ARG(i))
-#define STR(i)  ((const char *)gp(ARG(i)))
+#define CALL_ORIG(addr)                                                                                                \
+    do {                                                                                                               \
+        void F_##addr##__orig(CPU *);                                                                                  \
+        uint32_t sp_ = c->esp;                                                                                         \
+        F_##addr##__orig(c);                                                                                           \
+        c->esp = sp_;                                                                                                  \
+    } while (0)
+static inline void *gp(uint32_t guest_address) {   // guest pointer -> host (NULL stays NULL)
+    return guest_address ? G2H(guest_address) : NULL;
+}
+static inline uint32_t hg(const void *host_pointer) {   // host pointer into the window -> guest
+    return host_pointer ? H2G(host_pointer) : 0;
+}
+#define PTR(i) gp(ARG(i))
+#define STR(i) ((const char *)gp(ARG(i)))
 #define WSTR(i) ((const uint16_t *)gp(ARG(i)))
 
-#define SHIM(sym, n) static uint32_t sym##_body(CPU *c); \
-    void I_##sym(CPU *c) { uint32_t r_ = sym##_body(c); c->eax = r_; c->esp += 4u * (n); } \
+#define SHIM(sym, n)                                                                                                   \
+    static uint32_t sym##_body(CPU *c);                                                                                \
+    void I_##sym(CPU *c) {                                                                                             \
+        uint32_t r_ = sym##_body(c);                                                                                   \
+        c->eax = r_;                                                                                                   \
+        c->esp += 4u * (n);                                                                                            \
+    }                                                                                                                  \
     static uint32_t sym##_body(CPU *c)
 #define CSHIM(sym) SHIM(sym, 0)
 // shims that set registers themselves (64-bit results in edx:eax, x87 results in st0)
@@ -45,7 +60,7 @@ uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args);   /
 uint32_t rt_host_fn(gfn f, const char *name);   // native function -> guest-callable address (stdcall/cdecl as f does)
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name);   // same, with a context value
 gfn rt_import_by_name(const char *dll, const char *name);   // shim for GetProcAddress
-CPU *rt_cpu(void);                              // the calling thread's CPU
+CPU *rt_cpu(void);   // the calling thread's CPU
 
 // guest address space
 uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot);   // VirtualAlloc-like; 0 on failure
@@ -62,7 +77,11 @@ uint32_t gstrdup(const char *s);
 // debugging: RT_WATCH=<guest address> logs bulk writes by runtime shims (file reads, memcpy...) that cover it
 extern uint32_t rt_watch_addr;
 void rt_watch_bulk(uint32_t dst, uint32_t n, const char *who);
-#define WATCH_BULK(dst, n, who) do { if (__builtin_expect(rt_watch_addr != 0, 0)) rt_watch_bulk((dst), (n), (who)); } while (0)
+#define WATCH_BULK(dst, n, who)                                                                                        \
+    do {                                                                                                               \
+        if (__builtin_expect(rt_watch_addr != 0, 0))                                                                   \
+            rt_watch_bulk((dst), (n), (who));                                                                          \
+    } while (0)
 
 // per-thread state
 typedef struct RtThread {
@@ -79,12 +98,12 @@ extern uint32_t rt_peb, rt_process_heap;
 
 // per-game settings: the game project fills rt_game before rt_init (see src/game.c)
 typedef struct {
-    const char *name;        // display name (window titles, logs)
-    const char *exe;         // the Windows executable's file name ("game.exe")
-    const char *win_dir;     // where the game believes it is installed (default C:\Games\Game)
-    const char *docs_dir;    // the folder SHGetFolderPath returns (default C:\Users\Player\Documents)
-    const char *image;       // the executable image to load, e.g. a DRM-free copy made at build time ("orig.exe"):
-                             // found in the app's Resources, next to the binary, or one folder up (dev builds)
+    const char *name;   // display name (window titles, logs)
+    const char *exe;   // the Windows executable's file name ("game.exe")
+    const char *win_dir;   // where the game believes it is installed (default C:\Games\Game)
+    const char *docs_dir;   // the folder SHGetFolderPath returns (default C:\Users\Player\Documents)
+    const char *image;   // the executable image to load, e.g. a DRM-free copy made at build time ("orig.exe"):
+    // found in the app's Resources, next to the binary, or one folder up (dev builds)
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
     uint32_t features;       // RT_F_* opt-in runtime behaviours (0: the runtime behaves as it always has)
 } RtGame32;

@@ -5,117 +5,226 @@ parse(read, sections) -> (fdes, sites)
          [] means cleanup-only. Only call sites that have a landing pad are returned."""
 import struct
 
-class R:
-    def __init__(self, read, a): self.read, self.a = read, a
-    def u8(self): v = self.read(self.a, 1)[0]; self.a += 1; return v
-    def u16(self): v = struct.unpack("<H", self.read(self.a, 2))[0]; self.a += 2; return v
-    def u32(self): v = struct.unpack("<I", self.read(self.a, 4))[0]; self.a += 4; return v
-    def s32(self): v = struct.unpack("<i", self.read(self.a, 4))[0]; self.a += 4; return v
+OMIT = 0xff   # DW_EH_PE_omit: the pointer isn't there
+
+# DW_EH_PE value formats (the low 4 bits of a pointer encoding) -> size in bytes, for the type table's entries
+FORMAT_SIZES = {0x00: 4, 0x03: 4, 0x0b: 4, 0x02: 2, 0x0a: 2, 0x04: 8, 0x0c: 8}
+PCREL = 0x10      # DW_EH_PE_pcrel: relative to the pointer's own address
+INDIRECT = 0x80   # DW_EH_PE_indirect: the value is the address of the real pointer
+MAX_ACTIONS = 64  # longest action chain followed for one call site
+
+
+class Reader:
+    """Reads little-endian values from guest memory, advancing self.address."""
+
+    def __init__(self, read, address):
+        self.read = read
+        self.address = address
+
+    def unpack(self, fmt, size):
+        value = struct.unpack(fmt, self.read(self.address, size))[0]
+        self.address += size
+        return value
+
+    def u8(self):
+        value = self.read(self.address, 1)[0]
+        self.address += 1
+        return value
+
+    def u16(self):
+        return self.unpack("<H", 2)
+
+    def s16(self):
+        return self.unpack("<h", 2)
+
+    def u32(self):
+        return self.unpack("<I", 4)
+
+    def s32(self):
+        return self.unpack("<i", 4)
+
     def uleb(self):
-        r = s = 0
+        result = 0
+        shift = 0
         while True:
-            b = self.u8(); r |= (b & 0x7f) << s; s += 7
-            if not b & 0x80: return r
+            byte = self.u8()
+            result |= (byte & 0x7f) << shift
+            shift += 7
+            if not byte & 0x80:
+                return result
+
     def sleb(self):
-        r = s = 0
+        result = 0
+        shift = 0
         while True:
-            b = self.u8(); r |= (b & 0x7f) << s; s += 7
-            if not b & 0x80:
-                if b & 0x40: r -= 1 << s
-                return r
+            byte = self.u8()
+            result |= (byte & 0x7f) << shift
+            shift += 7
+            if not byte & 0x80:
+                if byte & 0x40:
+                    result -= 1 << shift
+                return result
+
     def cstr(self):
         out = b""
         while True:
-            b = self.u8()
-            if b == 0: return out.decode("latin-1")
-            out += bytes([b])
-    def ptr(self, enc):
-        """returns (value, indirect)"""
-        if enc == 0xff: return None, False
-        at = self.a; f = enc & 0x0f
-        if f == 0x00 or f == 0x03: v = self.u32()
-        elif f == 0x0b: v = self.s32()
-        elif f == 0x01: v = self.uleb()
-        elif f == 0x09: v = self.sleb()
-        elif f == 0x02: v = self.u16()
-        elif f == 0x0a: v = struct.unpack("<h", self.read(self.a - 0, 2))[0]; self.a += 2
-        else: raise ValueError("ptr enc %#x" % enc)
-        app = enc & 0x70
-        if app == 0x10: v += at
-        elif app not in (0x00,): raise ValueError("ptr app %#x" % enc)
-        return v & 0xffffffff, bool(enc & 0x80)
+            byte = self.u8()
+            if byte == 0:
+                return out.decode("latin-1")
+            out += bytes([byte])
 
-def enc_size(enc):
-    f = enc & 0x0f
-    return {0x00: 4, 0x03: 4, 0x0b: 4, 0x02: 2, 0x0a: 2, 0x04: 8, 0x0c: 8}.get(f, 4)
+    def ptr(self, encoding):
+        """A pointer in this DW_EH_PE encoding: returns (value, indirect)."""
+        if encoding == OMIT:
+            return None, False
+        pointer_address = self.address
+        value_format = encoding & 0x0f
+        if value_format == 0x00 or value_format == 0x03:
+            value = self.u32()
+        elif value_format == 0x0b:
+            value = self.s32()
+        elif value_format == 0x01:
+            value = self.uleb()
+        elif value_format == 0x09:
+            value = self.sleb()
+        elif value_format == 0x02:
+            value = self.u16()
+        elif value_format == 0x0a:
+            value = self.s16()
+        else:
+            raise ValueError("ptr enc %#x" % encoding)
+        application = encoding & 0x70
+        if application == PCREL:
+            value += pointer_address
+        elif application != 0x00:
+            raise ValueError("ptr app %#x" % encoding)
+        return value & 0xffffffff, bool(encoding & INDIRECT)
 
-def parse_lsda(read, lsda, fstart):
-    r = R(read, lsda)
-    lp_enc = r.u8()
-    lpstart = r.ptr(lp_enc)[0] if lp_enc != 0xff else fstart
-    tt_enc = r.u8(); ttbase = None
-    if tt_enc != 0xff:
-        off = r.uleb(); ttbase = r.a + off
-    cs_enc = r.u8(); cs_len = r.uleb(); cs_end = r.a + cs_len
-    raw = []
-    while r.a < cs_end:
-        s = r.ptr(cs_enc & 0x0f)[0]; l = r.ptr(cs_enc & 0x0f)[0]; lp = r.ptr(cs_enc & 0x0f)[0]; act = r.uleb()
-        raw.append((s, l, lp, act))
-    act_base = cs_end
+
+def enc_size(encoding):
+    return FORMAT_SIZES.get(encoding & 0x0f, 4)
+
+
+def read_call_sites(reader, encoding, end):
+    """The call-site table: (start, length, landing pad, first action) per entry, offsets from the LPStart."""
+    call_sites = []
+    while reader.address < end:
+        start = reader.ptr(encoding & 0x0f)[0]
+        length = reader.ptr(encoding & 0x0f)[0]
+        landing_pad = reader.ptr(encoding & 0x0f)[0]
+        action = reader.uleb()
+        call_sites.append((start, length, landing_pad, action))
+    return call_sites
+
+
+def read_actions(read, action_address, type_table, type_encoding):
+    """One call site's action chain: (filter, type info address, indirect) per catch clause."""
+    actions = []
+    for _ in range(MAX_ACTIONS):
+        reader = Reader(read, action_address)
+        type_filter = reader.sleb()
+        displacement_address = reader.address
+        displacement = reader.sleb()
+        if type_filter > 0 and type_table is not None:
+            type_reader = Reader(read, type_table - type_filter * enc_size(type_encoding))
+            type_info, indirect = type_reader.ptr(type_encoding)
+            actions.append((type_filter, type_info or 0, indirect))
+        elif type_filter == 0:
+            actions.append((0, 0, False))   # cleanup
+        else:
+            actions.append((type_filter, 0, False))   # exception specification
+        if displacement == 0:
+            break
+        action_address = displacement_address + displacement
+    return actions
+
+
+def parse_lsda(read, lsda, function_start):
+    reader = Reader(read, lsda)
+    landing_pad_encoding = reader.u8()
+    if landing_pad_encoding != OMIT:
+        landing_pad_start = reader.ptr(landing_pad_encoding)[0]
+    else:
+        landing_pad_start = function_start
+    type_encoding = reader.u8()
+    type_table = None
+    if type_encoding != OMIT:
+        type_table_offset = reader.uleb()
+        type_table = reader.address + type_table_offset
+    call_site_encoding = reader.u8()
+    call_site_table_length = reader.uleb()
+    call_site_end = reader.address + call_site_table_length
+    call_sites = read_call_sites(reader, call_site_encoding, call_site_end)
+    action_table = call_site_end
     out = []
-    for s, l, lp, act in raw:
-        if not lp: continue
-        acts = []
-        if act:
-            a = act_base + act - 1
-            for _ in range(64):
-                ar = R(read, a); flt = ar.sleb(); here = ar.a; disp = ar.sleb()
-                if flt > 0 and ttbase is not None:
-                    tr = R(read, ttbase - flt * enc_size(tt_enc)); v, ind = tr.ptr(tt_enc)
-                    acts.append((flt, v or 0, ind))
-                elif flt == 0: acts.append((0, 0, False))
-                else: acts.append((flt, 0, False))   # exception specification
-                if disp == 0: break
-                a = here + disp
-        out.append((lpstart + s, lpstart + s + l, lpstart + lp, acts))
+    for start, length, landing_pad, action in call_sites:
+        if not landing_pad:
+            continue
+        actions = []
+        if action:
+            actions = read_actions(read, action_table + action - 1, type_table, type_encoding)
+        out.append((landing_pad_start + start, landing_pad_start + start + length, landing_pad_start + landing_pad,
+                    actions))
     return out
 
+
+def read_cie(reader):
+    """A CIE's augmentation string and its pointer encodings: {"fde": FDE pointers, "lsda": LSDA pointers}."""
+    version = reader.u8()
+    augmentation = reader.cstr()
+    reader.uleb()   # code alignment
+    reader.sleb()   # data alignment
+    if version == 1:
+        reader.u8()   # return address register
+    else:
+        reader.uleb()
+    encodings = {"fde": 0, "lsda": OMIT}
+    if augmentation.startswith("z"):
+        reader.uleb()   # augmentation data length
+        for letter in augmentation[1:]:
+            if letter == "L":
+                encodings["lsda"] = reader.u8()
+            elif letter == "R":
+                encodings["fde"] = reader.u8()
+            elif letter == "P":
+                personality_encoding = reader.u8()
+                reader.ptr(personality_encoding & 0x7f)
+    return augmentation, encodings
+
+
 def parse(read, eh_addr, eh_size):
-    fdes, sites, cies = [], {}, {}
-    a, end = eh_addr, eh_addr + eh_size
-    while a < end:
-        r = R(read, a); length = r.u32()
-        if length == 0: break
-        body = r.a; nxt = body + length
-        cid = r.u32()
-        if cid == 0:
-            ver = r.u8(); aug = r.cstr(); r.uleb(); r.sleb()
-            if ver == 1: r.u8()
-            else: r.uleb()
-            info = {"fde": 0, "lsda": 0xff}
-            if aug.startswith("z"):
-                r.uleb()
-                for ch in aug[1:]:
-                    if ch == "L": info["lsda"] = r.u8()
-                    elif ch == "R": info["fde"] = r.u8()
-                    elif ch == "P": pe = r.u8(); r.ptr(pe & 0x7f)
-                    elif ch == "S": pass
-            cies[a] = (aug, info)
+    fdes = []
+    sites = {}
+    cies = {}
+    address = eh_addr
+    end = eh_addr + eh_size
+    while address < end:
+        reader = Reader(read, address)
+        length = reader.u32()
+        if length == 0:
+            break
+        body = reader.address
+        next_entry = body + length
+        cie_offset = reader.u32()
+        if cie_offset == 0:
+            cies[address] = read_cie(reader)
         else:
-            cie = body - cid
-            aug, info = cies.get(cie, ("", {"fde": 0, "lsda": 0xff}))
-            start = r.ptr(info["fde"])[0]; rng = r.ptr(info["fde"] & 0x0f)[0]
-            fdes.append((start, start + rng))
-            if aug.startswith("z"):
-                alen = r.uleb(); adat = r.a
-                if info["lsda"] != 0xff and "L" in aug:
-                    lsda = r.ptr(info["lsda"])[0]
+            cie = body - cie_offset
+            augmentation, encodings = cies.get(cie, ("", {"fde": 0, "lsda": OMIT}))
+            start = reader.ptr(encodings["fde"])[0]
+            size = reader.ptr(encodings["fde"] & 0x0f)[0]
+            fdes.append((start, start + size))
+            if augmentation.startswith("z"):
+                reader.uleb()   # augmentation data length
+                if encodings["lsda"] != OMIT and "L" in augmentation:
+                    lsda = reader.ptr(encodings["lsda"])[0]
                     if lsda:
                         try:
-                            s = parse_lsda(read, lsda, start)
-                            if s: sites[start] = s
-                        except Exception as ex:
-                            print("eh32: bad LSDA for %#x: %s" % (start, ex))
-        a = nxt
+                            call_sites = parse_lsda(read, lsda, start)
+                            if call_sites:
+                                sites[start] = call_sites
+                        except Exception as error:
+                            print("eh32: bad LSDA for %#x: %s" % (start, error))
+        address = next_entry
     fdes.sort()
     return fdes, sites

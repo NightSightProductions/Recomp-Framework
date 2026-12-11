@@ -9,22 +9,22 @@ typedef struct ComMethod ComMethod;
 typedef uint32_t (*ComFn)(CPU *c, ComObj *self, const ComMethod *m);   // arguments: M(1).. (M(0) is `this`)
 struct ComMethod {
     const char *name;
-    uint8_t nargs;           // stack slots popped, including `this`
+    uint8_t nargs;   // stack slots popped, including `this`
     ComFn fn;
-    uint32_t dflt;           // result when fn is NULL (logged once)
-    const char *sig;         // optional: argument signature for generic forwarders (d3d9_bridge.cpp)
-    int vidx;                // optional: vtable index in the host interface
+    uint32_t dflt;   // result when fn is NULL (logged once)
+    const char *sig;   // optional: argument signature for generic forwarders (d3d9_bridge.cpp)
+    int vidx;   // optional: vtable index in the host interface
 };
 typedef struct ComClass {
     const char *name;
     int nmethods;
     const ComMethod *methods;
-    uint32_t vtable;                 // guest vtable (built on first use)
+    uint32_t vtable;   // guest vtable (built on first use)
     void (*destroy)(ComObj *self);   // last Release
 } ComClass;
 struct ComObj {
     const ComClass *cls;
-    uint32_t guest;                  // the guest object
+    uint32_t guest;   // the guest object
     int refs;
 };
 #define M(i) ARG(i)
@@ -32,7 +32,7 @@ struct ComObj {
 
 // allocate the guest side for a host object (whose struct starts with ComObj) and return the guest pointer
 uint32_t com_wrap(ComObj *o, const ComClass *cls);
-ComObj *com_host(uint32_t guest);          // NULL if not one of ours
+ComObj *com_host(uint32_t guest);   // NULL if not one of ours
 #define COM_AS(T, g) ((T *)com_host(g))
 uint32_t com_addref(ComObj *o);
 uint32_t com_release(ComObj *o);
@@ -44,4 +44,5 @@ uint32_t com_Release(CPU *c, ComObj *self, const ComMethod *m);
 void com_unwrap_free(ComObj *o);
 // RT_COM_CALLSITES: write the call-site histogram now (also done at exit)
 void com_callsites_dump(void);
-#define COM_IUNKNOWN {"QueryInterface", 3, com_QueryInterface, 0}, {"AddRef", 1, com_AddRef, 0}, {"Release", 1, com_Release, 0}
+#define COM_IUNKNOWN                                                                                                   \
+    { "QueryInterface", 3, com_QueryInterface, 0 }, { "AddRef", 1, com_AddRef, 0 }, { "Release", 1, com_Release, 0 }

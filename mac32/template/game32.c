@@ -12,19 +12,34 @@ const Rt32Game rt32_game = {
     .prefs_domain = "com.example.MyGame",    // the original app's bundle ID: settings are shared with it
     .support_dir = "MyGame-recomp",
     .log_name = "MyGame-recomp",
-    .width = 1024, .height = 768,
+    .width = 1024,
+    .height = 768,
     // .exe_sha256 = "<output of: shasum -a 256 MyGame.app/Contents/MacOS/MyGame>",  // refuse other builds of the game
     // .exe_version = "MyGame 1.0 (Steam, Mac)",
     // opt-in (see game32.h): .gl_fast_buffers = 1, .gl_invariant_position = 1, .metalfx = 1, .cf_release = 1
 };
 
-static uint32_t call0(CPU *c, const char *sym) { return guest_call(c, guest_func(sym), 0, NULL); }
+// calls the engine function exported as symbol, without arguments
+static uint32_t call_without_arguments(CPU *c, const char *symbol) {
+    return guest_call(c, guest_func(symbol), 0, NULL);
+}
 
-int game32_start(CPU *c) { return (call0(c, "_Engine_Start") & 0xFF) != 0; }
-void game32_window_size(CPU *c, float *w, float *h) { *w = 1024; *h = 768; }   // ask the engine
-int game32_windowed(CPU *c) { return 1; }
-void game32_frame(CPU *c) { call0(c, "_Engine_Frame"); }
-int game32_quit_requested(CPU *c) { return 0; }
+int game32_start(CPU *c) {
+    return (call_without_arguments(c, "_Engine_Start") & 0xFF) != 0;
+}
+void game32_window_size(CPU *c, float *w, float *h) {   // ask the engine
+    *w = 1024;
+    *h = 768;
+}
+int game32_windowed(CPU *c) {
+    return 1;
+}
+void game32_frame(CPU *c) {
+    call_without_arguments(c, "_Engine_Frame");
+}
+int game32_quit_requested(CPU *c) {
+    return 0;
+}
 void game32_mouse_move(CPU *c, float x, float y) {}
 void game32_mouse_button(CPU *c, int button, int down, int clicks) {}
 void game32_wheel(CPU *c, int delta) {}

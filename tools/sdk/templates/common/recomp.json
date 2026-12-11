@@ -1,0 +1,7 @@
+{
+  "name": "@PROJECT@",
+  "target": "@TARGET@",
+  "game_folder": "@STEAM_FOLDER@",
+  "game_file": "@GAME_FILE@",
+  "env_prefix": "@ENV_PREFIX@"
+}
