@@ -207,14 +207,6 @@ class Translator:
             self.demote_starts_inside_known(boundaries, starts)
         self.funcs = sorted(starts)
         self.strong = starts - boundaries.weak
-        if options.TRACE_START:
-            if options.TRACE_START not in starts:
-                state = "not a start"
-            elif options.TRACE_START in boundaries.weak:
-                state = "weak"
-            else:
-                state = "strong"
-            print("trace: 0x%x is %s" % (options.TRACE_START, state))
         print("weak starts (boundary only by a preceding ret/jmp): %d" % len(boundaries.weak))
         print("functions: %d (from data pointers %d, entry/calls/immediates %d)"
               % (len(self.funcs), from_data, len(self.funcs) - from_data))
@@ -411,9 +403,6 @@ class Translator:
                 target = int(op_str, 16)
             if mnemonic == "call":
                 if target is not None and pe.is_code(target) and target != next_address:
-                    if target == options.TRACE_START and target in boundaries.weak:
-                        print("trace: 0x%x made a strong start by the call at 0x%x (scanning from 0x%x)"
-                              % (target, instruction_address, start))
                     boundaries.weak.discard(target)   # a call target is a real start
                     if target not in starts:
                         starts.add(target)
