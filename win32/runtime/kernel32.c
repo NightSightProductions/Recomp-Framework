@@ -1652,8 +1652,6 @@ static __thread uint32_t tls_val_gen[TLS_SLOTS];
 SHIM(kernel32_TlsGetValue, 1) {
     uint32_t i = ARG(0); if (i >= TLS_SLOTS) { LAST_ERROR = 87; return 0; }
     LAST_ERROR = 0;
-    static int nogen = -1; if (nogen < 0) nogen = getenv("RT_TLS_NOGEN") != NULL;   // debugging: old behaviour
-    if (nogen) return tls_val[i];
     return tls_val_gen[i] == __atomic_load_n(&tls_gen[i], __ATOMIC_ACQUIRE) ? tls_val[i] : 0;
 }
 SHIM(kernel32_TlsSetValue, 2) {
@@ -1916,7 +1914,6 @@ SHIM(kernel32_RaiseException, 4) {   // (code, flags, nargs, args)
         if (a && ARG(2) >= 3 && rd32(a) == 0x1000 && rd32(a + 4)) {
             char name[64]; snprintf(name, sizeof name, "%s", (const char *)G2H(rd32(a + 4)));
             uint32_t tid = rd32(a + 8);
-            { void rt_hitch_thread_name(uint32_t tid, const char *name); rt_hitch_thread_name(tid == 0xFFFFFFFFu ? rt_thread()->tid : tid, name); }
             if (tid == 0xFFFFFFFFu || tid == rt_thread()->tid) pthread_setname_np(name);
             rt_log("[k32] thread 0x%x is \"%s\"", tid == 0xFFFFFFFFu ? rt_thread()->tid : tid, name);
         }

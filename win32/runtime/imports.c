@@ -182,11 +182,10 @@ int rt_may_modify(const char *host, const char *what) {
     if (!realpath(dir[0] ? dir : "/", p)) return 1;   // a parent that does not exist: nothing there to lose
     size_t k = strlen(p); snprintf(p + k, sizeof p - k, "/%s", leaf);
     // game_root is the game's content folder (<install>/<Game>, e.g. FoxGame: logs, config, caches), never
-    // Binaries/, which holds the exe and DLLs the port needs; RT_FILE_DRYRUN=1 refuses every delete for tracing
+    // Binaries/, which holds the exe and DLLs the port needs
     const char *gname = rt_game.exe ? rt_game.exe : "";
     char gn[64]; size_t gk = 0; for (; gname[gk] && gname[gk] != '-' && gname[gk] != '.' && gk + 1 < sizeof gn; gk++) gn[gk] = gname[gk]; gn[gk] = 0;
     snprintf(game_root, sizeof game_root, "%s/../../%s", rt_game_dir, gn);
-    if (getenv("RT_FILE_DRYRUN")) { rt_log("[file] DRYRUN refused %s %s", what, p); return 0; }
     if ((gn[0] && under(p, game_root)) || under(p, rt_data_dir) || under(p, "/tmp") || under(p, "/private/tmp") || under(p, getenv("TMPDIR"))) {
         rt_log("[file] %s %s", what, p); return 1;
     }
