@@ -1,8 +1,8 @@
-// WinINet (W functions) on NSURLSession: synchronous HTTP(S) requests. A request runs when HttpSendRequestW is
-// called and its whole body is kept for InternetReadFile. Async mode (INTERNET_FLAG_ASYNC) is not implemented: the
-// calls complete before they return. Added for BLR Classic.
-#import <Foundation/Foundation.h>
+// WinINet (W functions) on the host's HTTP client (host/http.h): synchronous HTTP(S) requests. A request runs when
+// HttpSendRequestW is called and its whole body is kept for InternetReadFile. Async mode (INTERNET_FLAG_ASYNC) is not
+// implemented: the calls complete before they return. Added for BLR Classic.
 #include "rt32.h"
+#include "host/http.h"
 
 #define ERROR_INVALID_HANDLE 6
 #define ERROR_INTERNET_INVALID_URL 12005
@@ -130,56 +130,34 @@ SHIM(wininet_HttpSendRequestW, 5) {   // (request, headers, headers length, opti
     uint16_t default_port = request->secure ? 443 : 80;
     snprintf(url, sizeof url, "%s://%s:%u%s%s", request->secure ? "https" : "http", request->host,
              request->port ? request->port : default_port, request->path[0] == '/' ? "" : "/", request->path);
-    NSMutableURLRequest *url_request =
-        [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithUTF8String:url]]];
-    if (!url_request) {
+    HostHttpRequest http_request = {0};
+    http_request.method = request->verb;
+    http_request.url = url;
+    http_request.headers = headers;
+    if (ARG(3) && ARG(4)) {
+        http_request.body = G2H(ARG(3));
+        http_request.body_size = ARG(4);
+    }
+    http_request.timeout = 15;
+    // WinINet's synchronous mode: the call returns with the whole response
+    HostHttpResponse response = {0};
+    HostHttpResult result = host_http_request(&http_request, &response);
+    if (trace())
+        rt_log("[inet] %s %s -> %d, %lu bytes%s", request->verb, url, response.status,
+               (unsigned long)response.body_size, result == HOST_HTTP_OK ? "" : " (error)");
+    if (result == HOST_HTTP_INVALID_URL) {
         LAST_ERROR = ERROR_INTERNET_INVALID_URL;
         return 0;
     }
-    url_request.HTTPMethod = [NSString stringWithUTF8String:request->verb];
-    url_request.timeoutInterval = 15;
-    // "Name: value" lines separated by CR LF
-    for (char *line = strtok(headers, "\r\n"); line; line = strtok(NULL, "\r\n")) {
-        char *colon = strchr(line, ':');
-        if (!colon)
-            continue;
-        *colon = 0;
-        char *value = colon + 1;
-        while (*value == ' ')
-            value++;
-        [url_request setValue:[NSString stringWithUTF8String:value]
-            forHTTPHeaderField:[NSString stringWithUTF8String:line]];
-    }
-    if (ARG(3) && ARG(4))
-        url_request.HTTPBody = [NSData dataWithBytes:G2H(ARG(3)) length:ARG(4)];
-    // WinINet's synchronous mode: wait here for the whole response
-    __block NSData *received = nil;
-    __block NSInteger status = 0;
-    __block NSError *error = nil;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [[NSURLSession.sharedSession dataTaskWithRequest:url_request
-                                   completionHandler:^(NSData *data, NSURLResponse *response, NSError *task_error) {
-                                     received = data;
-                                     error = task_error;
-                                     BOOL http = [response isKindOfClass:NSHTTPURLResponse.class];
-                                     status = http ? ((NSHTTPURLResponse *)response).statusCode : 0;
-                                     dispatch_semaphore_signal(done);
-                                   }] resume];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    if (trace())
-        rt_log("[inet] %s %s -> %ld, %lu bytes%s", request->verb, url, (long)status, (unsigned long)received.length,
-               error ? " (error)" : "");
-    if (error) {
+    if (result != HOST_HTTP_OK) {
         LAST_ERROR = ERROR_INTERNET_CANNOT_CONNECT;
         return 0;
     }
     free(request->body);
-    request->len = received.length;
+    request->body = response.body;
+    request->len = response.body_size;
     request->pos = 0;
-    request->status = (int)status;
-    request->body = malloc(request->len ? request->len : 1);
-    if (request->len)
-        memcpy(request->body, received.bytes, request->len);
+    request->status = response.status;
     return 1;
 }
 
