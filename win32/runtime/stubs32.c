@@ -1,7 +1,7 @@
 // Libraries a game of the period links but can run without, answered the way a machine without them (or with
 // the feature off) would: an in-game browser that fails to start, voice chat that doesn't connect, movies that
 // don't open, no crash reporting. Every function here has its real argument count, so stdcall callers' stacks
-// stay balanced. Added for BLR Classic (Blacklight: Retribution v1.40). Claude Opus - 2026-11-28
+// stay balanced. Added for BLR Classic (Blacklight: Retribution v1.40).
 #include "rt32.h"
 
 // ---- Berkelium (Chromium in a DLL: the store and news pages) ----

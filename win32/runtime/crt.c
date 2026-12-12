@@ -2345,7 +2345,6 @@ CSHIM(crt_localeconv) {
 // ---------------- batch 3 (BLR Classic, Visual C++ 2008): MSVCR90 ----------------
 // What the 2008 runtime adds to the earlier batches: its startup (__p__fmode), the std::exception family MSVCP90
 // builds on, the locale queries MSVCP90's facets make, and a few older file and string functions.
-// Claude Opus - 2026-11-28
 CSHIM(crt___p__fmode) {
     static uint32_t p;
     if (!p)

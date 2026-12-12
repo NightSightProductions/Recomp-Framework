@@ -310,7 +310,7 @@ void I_ws2_32_ord10(CPU *c) { I_wsock32_ord12(c); }
 void I_ws2_32_ord11(CPU *c) { I_wsock32_ord10(c); }
 void I_ws2_32_ord12(CPU *c) { I_wsock32_ord11(c); }
 // getaddrinfo / freeaddrinfo: the host's resolver, results as 32-bit ADDRINFOA lists (flags, family, socktype,
-// protocol, addrlen, canonname, addr, next) with sockaddr_in copied after each entry. Claude Opus - 2026-11-28
+// protocol, addrlen, canonname, addr, next) with sockaddr_in copied after each entry.
 SHIM(ws2_32_getaddrinfo, 4) {   // (node, service, hints, ADDRINFOA **result) -> 0 or a WSA error
     if (!net_on()) { if (ARG(3)) wr32(ARG(3), 0); return 11001; }   // WSAHOST_NOT_FOUND
     struct addrinfo h, *res = NULL; memset(&h, 0, sizeof h);

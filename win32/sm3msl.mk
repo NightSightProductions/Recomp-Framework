@@ -60,7 +60,7 @@ shaders: shaders-src
 # shader-cache-lib: compile the shaders a game converted while running (<data dir>/shader_cache_v4/*.metal, from
 # mtlr_shader_add) into shader_cache_v4/shaders_*.metallib, which the runtime then uses instead of compiling Metal
 # source (needs Apple's Metal Toolchain: xcrun metal). Only new or changed shaders are recompiled. Linked in batches of
-# 250: metallib slows down badly with thousands of inputs (10000: hours). Claude Fable - 2026-11-28
+# 250: metallib slows down badly with thousands of inputs (10000: hours).
 # the runtime's folder for the game's precision (mtl_render.m shader_cache_dir): SM3_PP_FULL = 1 matches RT_F_PP_FULL
 SHADER_CACHE ?= $(HOME)/Library/Application Support/$(APP_NAME)/shader_cache_v4$(if $(filter 1,$(SM3_PP_FULL)),,_pp16)
 shader-cache-lib:

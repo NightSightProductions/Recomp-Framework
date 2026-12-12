@@ -2186,7 +2186,7 @@ SHIM(kernel32_FlushInstructionCache, 3) { return 1; }
 // Guest memory is always readable and writable. A DLL that patches the game's code at run time (a "proxy" DLL that
 // rewrites instructions in DllMain) has no effect on translated code, which was made from the original bytes. With
 // RT_CODE_PATCHES=<file>, every change to the image's code made between VirtualProtect calls is written there as
-// "address hex-bytes" lines: the translator's --patch applies them before translating. Claude Opus - 2026-11-28
+// "address hex-bytes" lines: the translator's --patch applies them before translating.
 static struct { uint32_t addr, size; uint8_t *orig; } vp_regions[64]; static int vp_n;
 static void vp_report(void) {
     const char *out = getenv("RT_CODE_PATCHES"); if (!out || !vp_n) return;

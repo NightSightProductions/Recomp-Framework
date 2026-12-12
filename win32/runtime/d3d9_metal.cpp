@@ -11,8 +11,6 @@
 // Memory: vertex and index buffers live in guest memory (mtl_render binds the whole guest window as one MTLBuffer),
 // so a lock is a pointer into the buffer itself and draws read it with no copy. Locks follow D3D9: DISCARD renames
 // the buffer when the GPU may still read it, NOOVERWRITE never waits, anything else waits for the GPU's last use.
-//
-// Claude Fable - 2026-11-28
 #include <windows.h>
 #include <d3d9.h>
 #include <string.h>
@@ -261,7 +259,7 @@ template <class Base, D3DRESOURCETYPE RT> struct Buffer : Obj<Base> {
         if (off > size) off = size;
         // The GPU only reads these buffers, so a read-only lock never waits. A write while the GPU may still read the
         // old contents gets new storage (DISCARD: empty; otherwise a copy of the current contents, for buffers up to
-        // 4 MiB) instead of waiting for the GPU, which stalled the render thread online. Claude Opus - 2026-11-28
+        // 4 MiB) instead of waiting for the GPU, which stalled the render thread online.
         if (!(flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY)) && last_seq && !mtlr_fence_done(last_seq)) {
             bool keep = !(flags & D3DLOCK_DISCARD);
             uint32_t fresh = 0;
@@ -324,7 +322,7 @@ struct PixelShader : Shader<DefPixelShader9> { bool matches(REFIID r) override {
 
 // ---------------- occlusion queries ----------------
 // A query counts the samples its draws pass on the GPU (mtl_render's visibility buffer). Three things about how Unreal
-// Engine 3 uses them shape this code (Claude Opus - 2026-11-28):
+// Engine 3 uses them shape this code:
 //  - It asks for last frame's results while the GPU may still be on them, and busy-waits on S_FALSE. GetData waits a
 //    little per frame (RT_D3DM_OCC_WAIT_US, default 1000 µs), then answers without the GPU.
 //  - It pools its query objects: the same object holds a different primitive's box each frame, so a query object's
@@ -1835,7 +1833,7 @@ HRESULT Device::setup_output(D3DPRESENT_PARAMETERS *p) {
     }
     rt_cocoa_set_fullscreen(hwnd, !p->Windowed);
     // exclusive fullscreen: Windows sizes the device window to the display mode. Without that BLR's window stayed
-    // 960x540 (its client rect, cursor clip and mouse coordinates) while it ran at 1920x1080. Claude Opus - 2026-11-28
+    // 960x540 (its client rect, cursor clip and mouse coordinates) while it ran at 1920x1080.
     // (windowed too: the Mac window shows the whole back buffer, and a game that asked for a larger back buffer than
     // its window expects the window to have grown with it: BLR v1.40's menus)
     rt_wnd_set_client_size(hwnd, (int)p->BackBufferWidth, (int)p->BackBufferHeight);

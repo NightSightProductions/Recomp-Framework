@@ -1,6 +1,6 @@
 // WinINet (W functions) on NSURLSession: synchronous HTTP(S) requests. A request runs when HttpSendRequestW is
 // called and its whole body is kept for InternetReadFile. Async mode (INTERNET_FLAG_ASYNC) is not implemented: the
-// calls complete before they return. Added for BLR Classic. Claude Opus - 2026-11-28
+// calls complete before they return. Added for BLR Classic.
 #import <Foundation/Foundation.h>
 #include "rt32.h"
 

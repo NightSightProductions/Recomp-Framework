@@ -139,7 +139,7 @@ int rt_mouse_dz;
 static void hud_apply(CAMetalLayer *layer);
 // Metal's performance HUD exists only in a process started with MTL_HUD_ENABLED=1 (Metal reads it when it loads, before
 // any code of ours runs): without it, the program starts itself again with it set, once, before anything else happens.
-// The HUD then stays hidden until Cmd+Shift+H (hud_apply). RT_NO_METAL_HUD=1 skips this. Claude Opus - 2026-11-28
+// The HUD then stays hidden until Cmd+Shift+H (hud_apply). RT_NO_METAL_HUD=1 skips this.
 // Built in only with METAL_HUD=1 (win32.mk: -DRT_METAL_HUD=1).
 #if RT_METAL_HUD
 #include <mach-o/dyld.h>
@@ -237,7 +237,7 @@ int rt_cocoa_mouse_grabbed(void) {
 // ---- input ----
 
 // RT_TRACE_KEYS=1: every key event as it arrives (Mac key code, modifiers, what the game gets) and what made the
-// window leave or enter fullscreen. Claude Opus - 2026-11-28
+// window leave or enter fullscreen.
 static int trace_keys(void) {
     static int trace = -1;
     if (trace < 0)
@@ -265,7 +265,7 @@ static void note_key(const HostKey *host_key, const char *what) {
 }
 
 // Apple's Metal performance HUD (frame rate, frame time, GPU time, memory) on the game window, switched with
-// Cmd+Shift+H (the game never sees that key); RT_METAL_HUD=1 starts with it on. Claude Opus - 2026-11-28
+// Cmd+Shift+H (the game never sees that key); RT_METAL_HUD=1 starts with it on.
 static int hud_on = -1;
 static void hud_apply(CAMetalLayer *layer) {
     if (hud_on < 0)
@@ -376,7 +376,7 @@ static void on_key(void *context, const HostKey *host_key) {
 // game's frame (rt_cocoa_client_coords, RT_F_METALFX_PRESENT), else the drawable's. BLR's window stays 960x540 while it
 // renders 1920x1080, and it clips the cursor to 0,0-960,540 every frame. Positions outside that (the parked pointer in
 // the middle of 1920x1080 sat on its corner) made it drop mouse capture, throwing away clicks (silent shots) and
-// freezing the menu pointer. Claude Opus - 2026-11-28
+// freezing the menu pointer.
 static CGSize client_size(Window *window) {
     CGSize size = ((__bridge CAMetalLayer *)window->layer).drawableSize;
     if (rt_cocoa_client_coords || feat(RT_F_METALFX_PRESENT)) {
@@ -416,7 +416,7 @@ static void client_position(Window *window, const HostMouseState *state, CGSize 
     *y = drawable.height > 0 ? (int)(state->y * client.height / drawable.height) : state->y;
 }
 // The Mac pointer is parked in the middle of the window while grabbed: the game's pointer (menus) follows the mouse's
-// movement instead, kept inside the window. Before, it stayed in the middle: a dead menu. Claude Opus - 2026-11-28
+// movement instead, kept inside the window. Before, it stayed in the middle: a dead menu.
 static void follow_movement(Window *window, CGSize client, double dx_points, double dy_points) {
     NSSize size = ns_window_of(window).contentView.bounds.size;
     double scale_x = client.width / (size.width > 0 ? size.width : 1);
@@ -571,7 +571,7 @@ static void on_close(void *context) {
 }
 // RT_F_CENTER_WINDOW: made key by a click on the title bar (the player is about to drag the window). Grabbing then
 // parked the pointer in the middle of the window and detached it while AppKit was dragging, so the window jumped and
-// slid off the screen. The first click in the game's view grabs it (on_mouse_button). Claude Opus - 2026-12-04
+// slid off the screen. The first click in the game's view grabs it (on_mouse_button).
 static int title_bar_click(Window *window) {
     NSWindow *ns_window = ns_window_of(window);
     NSEvent *event = NSApp.currentEvent;
@@ -673,7 +673,7 @@ static int window_is_fullscreen(Window *window) {
     return window && (host_window_is_fullscreen(window->host) || window->covers);
 }
 
-// ---- the panel's own pixels (RT_F_PANEL_MODE). Claude Opus - 2026-12-06
+// ---- the panel's own pixels (RT_F_PANEL_MODE).
 // A scaled display mode draws the desktop at more (or fewer) pixels than the panel has and resizes the result for it: a
 // 3840x2160 panel at "looks like 2560x1440" is drawn at 5120x2880 and shrunk to 3840x2160. Every frame of a game there
 // is resized once by the compositor, and the window server can't hand it to the display directly (Metal's HUD reads
@@ -859,8 +859,7 @@ static void screen_info(NSWindow *ns_window) {
 }
 
 // RT_F_CENTER_WINDOW: the window in the middle of its screen's usable area (below the menu bar, beside the Dock).
-// NSWindow's own -center (host_window_center) puts it a third of the way down, not in the middle. Claude Opus -
-// 2026-12-04
+// NSWindow's own -center (host_window_center) puts it a third of the way down, not in the middle.
 static NSRect usable_area(NSWindow *ns_window) {
     return (ns_window.screen ?: NSScreen.mainScreen).visibleFrame;
 }
@@ -1072,7 +1071,7 @@ int rt_cocoa_drawable_size(void *layer, int *width, int *height) {
 // Larger than the screen (FNV at iSize 3840x2160 on a 2560x1440 screen): AppKit cut the window's height to the screen
 // and kept its width, and the game's picture, scaled to fit that wide strip, sat in its middle, its left a black band
 // and its right off the screen. The window is scaled down to fit instead, the game's shape kept (the back buffer keeps
-// its size; the layer scales it). Claude Opus - 2026-12-05
+// its size; the layer scales it).
 static NSSize fit_to_screen(NSWindow *ns_window, NSScreen *screen, NSSize size) {
     NSRect area = (screen ?: NSScreen.mainScreen).visibleFrame;
     NSSize chrome = NSMakeSize(ns_window.frame.size.width - ns_window.contentLayoutRect.size.width,
@@ -1090,7 +1089,7 @@ void rt_cocoa_set_size(uint32_t hwnd, int width, int height) {
             return;
         // RT_F_CENTER_WINDOW: the game sizes its window after making it (FNV: to iSize W/H). A larger window grew past
         // the edge of its screen (and AppKit could count it on another screen), its title bar out of reach: centered
-        // again instead, or (once the player has moved it) its top left kept. Claude Opus - 2026-12-04
+        // again instead, or (once the player has moved it) its top left kept.
         NSWindow *ns_window = ns_window_of(window);
         int place = feat(RT_F_CENTER_WINDOW) && ns_window && !window_is_fullscreen(window);
         NSPoint top_left = NSMakePoint(ns_window.frame.origin.x, NSMaxY(ns_window.frame));
@@ -1687,7 +1686,7 @@ static void *shot_thread(void *unused) {
 // ---- app ----
 // Coming back to the game: the window can become key before the app is active, when cursor_apply still declines to
 // hide and grab, and nothing applied it again (after Discord took focus the mouse stayed free, the game let go of it
-// on every button-up and lost the next press). It is applied when the app becomes active too. Claude Opus - 2026-11-28
+// on every button-up and lost the next press). It is applied when the app becomes active too.
 static void on_app_activated(int active) {
     if (active)
         cursor_apply();
@@ -1704,7 +1703,7 @@ static void *game_thread(void *unused) {
 }
 
 // RT_F_NO_APP_NAP: a game: no App Nap (macOS stretches the timers and sleeps of an app in the background or covered by
-// other windows, and a frame limiter built on Sleep() then drops to a fraction of its rate). Claude Fable - 2026-11-28
+// other windows, and a frame limiter built on Sleep() then drops to a fraction of its rate).
 static void keep_app_awake(void) {
     static id activity;
     activity = [[NSProcessInfo processInfo]

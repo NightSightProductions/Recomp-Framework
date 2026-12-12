@@ -219,7 +219,7 @@ bool convert(const std::vector<uint32_t> &tokens, Info &info, std::string &msl, 
 // D3D9 converts integer vertex formats (UBYTE4, SHORT2/4) to float shader inputs without normalizing; Metal
 // can't. The runtime binds them as the normalized formats and every float input is scaled back by
 // rn_attr_scale[attribute] (buffer(SM3_ATTR_SCALE_BUFFER), 1 for other formats): a float4, so the components a
-// two-component format doesn't have (z = 0, w = 1 filled in) stay as they are. Claude Fable - 2026-11-28
+// two-component format doesn't have (z = 0, w = 1 filled in) stay as they are.
 std::string scale_inputs(const std::string &msl, const std::string &name) {
     size_t struct_start = msl.find("struct " + name + "_in\n{");
     if (struct_start == std::string::npos)

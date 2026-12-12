@@ -908,7 +908,6 @@ SHIM(user32_SetCapture, 1) {
 // While the game has hidden the cursor and the mouse is grabbed (play), a ReleaseCapture is ignored: BLR releases the
 // mouse on every button-up and, taking it back on the next press, flushes its DirectInput mouse, losing that press
 // (about half of all shots never fired). With the capture kept, the next press finds it captured already: no flush.
-// Claude Opus - 2026-11-28
 int rt_cocoa_mouse_grabbed(void);
 // the grab ended (focus went elsewhere): Windows drops capture then
 void rt_user32_capture_lost(void) {
@@ -930,7 +929,7 @@ SHIM(user32_SetCursorPos, 2) {   // GetCursorPos reads it back (screen = client 
 }
 // CURSORINFO: showing only while the ShowCursor count is >= 0, and the SetCursor cursor (NULL when hidden that way).
 // Unreal Engine 3 asks this whether its cursor is up: "always showing" made BLR treat play as a menu, releasing the
-// mouse on every button release and throwing away the next click as it took the mouse back. Claude Opus - 2026-11-28
+// mouse on every button release and throwing away the next click as it took the mouse back.
 int rt_cocoa_cursor_count(void);
 SHIM(user32_GetCursorInfo, 1) {
     uint32_t p = ARG(0);

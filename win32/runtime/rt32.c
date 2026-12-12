@@ -540,7 +540,7 @@ static void bind_modules(void) {
     }
 }
 // DllMains run dependencies first, as Windows does: a DLL's static constructors may call into the DLLs it imports
-// (PhysXCore into cudart, whose CRT must be up first). Claude Opus - 2026-11-28
+// (PhysXCore into cudart, whose CRT must be up first).
 static void attach_one(CPU *c, int i, uint8_t *state) {   // state: 0 not yet, 1 in progress (an import cycle), 2 done
     if (state[i] || !module_loaded[i]) return;
     state[i] = 1;

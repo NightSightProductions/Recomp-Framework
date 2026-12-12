@@ -138,7 +138,7 @@ void mtlr_load_shaders(const char *path, const Sm3ShaderInfo *table, int count) 
 static Sm3ShaderInfo *runtime_shaders;
 static uint32_t runtime_shader_count;
 // float constant registers each run-time shader reads (the highest cF.m[n] in its Metal source + 1; the whole block
-// when it indexes dynamically, e.g. bone arrays): only those are uploaded per draw. Claude Fable - 2026-11-28
+// when it indexes dynamically, e.g. bone arrays): only those are uploaded per draw.
 static uint16_t *runtime_shader_const_count;
 static uint16_t count_consts(const char *msl, int is_vertex) {
     int full = is_vertex ? 256 : 224;
@@ -340,7 +340,6 @@ static id<MTLFunction> function_alpha(const Sm3ShaderInfo *shader, bool on) {
 static NSMutableDictionary<NSString *, id<MTLLibrary>> *g_cache_libs;   // function name -> its cache library
 // D3D9 engines draw the same geometry with different vertex shaders and depth test EQUAL (multipass lighting):
 // positions must come out bit-identical, so [[invariant]] positions are honored (Metal ignores them otherwise).
-// Claude Fable - 2026-11-28
 static MTLCompileOptions *invariant_options(void) {
     MTLCompileOptions *o = [MTLCompileOptions new];
     o.preserveInvariance = YES;
@@ -432,7 +431,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     pthread_mutex_unlock(&shaders_mutex);
     // shader_cache_v4/shaders_*.metallib (sm3msl.mk: make shader-cache-lib) hold the cached shaders compiled offline (in
     // batches: one library of 10000 shaders takes metallib hours to link): taken from there, a shader costs no Metal
-    // compile at all. Claude Fable - 2026-11-28
+    // compile at all.
     static NSMutableDictionary<NSString *, id<MTLLibrary>> *cache_libs;
     static dispatch_once_t cache_once;
     NSString *cache_folder_path = @(cache_folder);
@@ -836,7 +835,7 @@ void mtlr_set_window(uint32_t hwnd, int width, int height) {
         return;
     // frames the CPU may queue ahead of the GPU: 2 by default (RT_METAL_FRAMES=1..3). With 3 a GPU-bound game ran 2-3
     // frames ahead: occlusion results the game asks for a frame later weren't done (lens flares through walls), and
-    // input took a frame longer to show. Claude Opus - 2026-11-28
+    // input took a frame longer to show.
     if (!frames_in_flight) {
         const char *setting = getenv("RT_METAL_FRAMES");
         int count = setting ? atoi(setting) : feat(RT_F_METAL_2_FRAMES) ? 2 : FRAMES_IN_FLIGHT;
@@ -912,7 +911,7 @@ static void end_encoder(void) {
 static pthread_t encoding_thread;   // the thread encoding (ensure_command_buffer)
 // Frame timing (RT_METAL_TIMING=1): every 120 frames, per frame: the command buffers committed, the GPU's busy time and
 // its share of the wall time, and how long the encoding thread waited for a command buffer to come free (frames in
-// flight). Tells a busy GPU from one the CPU only waits on. Claude Opus 5.5 - 2026-12-06
+// flight). Tells a busy GPU from one the CPU only waits on.
 static int timing_on = -1, timing_waits, timing_command_buffers;
 // timing_gpu_busy_ms under gpu_mutex (completion handlers)
 static double timing_wait_ms, timing_start_ms, timing_gpu_busy_ms, timing_drawable_ms;
@@ -946,7 +945,6 @@ static uint32_t ring_put(const void *data, uint32_t size) {
     ring_pos = (ring_pos + 255) & ~255u;
     if (ring_pos + size > UPLOAD_RING_SIZE) {   // more constants than a frame's ring holds (a loading screen drawing
         // thousands of times between presents): a fresh buffer; the command buffer keeps the full one alive.
-        // Claude Fable - 2026-11-28
         rings[ring_frame] =
             [device newBufferWithLength:UPLOAD_RING_SIZE
                                 options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
@@ -1012,7 +1010,7 @@ static void gamma_to(id<MTLTexture> dst, id<MTLTexture> src) {
 // MetalFX upscaling: when the game renders below the window's pixel size, the frame is enlarged by MetalFX's spatial
 // scaler (edge-aware, sharper than the compositor's bilinear stretch) into a drawable of the window's own pixel size,
 // keeping the game's aspect. On by default; RT_METALFX=0 turns it off, Cmd+Shift+U (cocoa32.m) switches it while
-// running. Lowering the game's resolution then buys frame rate at a small cost in sharpness. Claude Fable - 2026-11-28
+// running. Lowering the game's resolution then buys frame rate at a small cost in sharpness.
 int mtlr_fx_on = -1;
 static id<MTLFXSpatialScaler> fx;
 static id<MTLTexture> fx_out;
@@ -1033,7 +1031,7 @@ static CGSize fx_target(uint32_t w, uint32_t h) {
     CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
     // a scaled display mode drawn larger than its panel (a 3840x2160 panel at "looks like 2560x1440" is drawn at
     // 5120x2880): a frame that already has the panel's pixels is presented as it is, since MetalFX would only enlarge it
-    // for macOS to shrink it back. Smaller frames are still upscaled to the window's pixels. Claude Opus - 2026-12-06
+    // for macOS to shrink it back. Smaller frames are still upscaled to the window's pixels.
     CGFloat r = rt_cocoa_panel_ratio;
     if (r < 0.99f && MIN(pw * r / w, ph * r / h) < 1.05)
         return CGSizeMake(w, h);
@@ -2134,7 +2132,7 @@ static void map_set(Map *map, const void *key, uint32_t key_size, uint64_t hash,
 // is created without compiling anything, whatever the state of macOS's own shader cache. One instance, loaded at
 // start and never changed, is what pipeline descriptors look in; a second one collects the pipelines new in this run
 // on a serial queue and is written out (to a temporary file, then renamed) once additions have stopped for a while.
-// RT_METAL_NO_ARCHIVE=1 turns it off. Claude Fable - 2026-11-28
+// RT_METAL_NO_ARCHIVE=1 turns it off.
 static id<MTLBinaryArchive> archive_write;
 static dispatch_queue_t archive_queue;
 static int archive_generation, archive_dirty, archive_fresh, archive_added;
@@ -2340,12 +2338,12 @@ void mtlr_prewarm(void) {
 }
 
 // shaders seen in earlier runs (<data dir>/shaders): converted (or read from shader_cache_v4) and compiled now, on a
-// background thread, then the pipelines recorded by earlier runs are built from them. Claude Fable - 2026-11-28
+// background thread, then the pipelines recorded by earlier runs are built from them.
 #include <dirent.h>
 // Shaders converted while the game ran that no cache library has yet (new materials, a new map) are compiled into
 // one more library in the background, at low priority, when Apple's Metal Toolchain is installed (xcrun metal): from
 // the next launch they load like the rest. Without the toolchain they keep being compiled from source when first used
-// (macOS caches that). RT_METAL_NO_AUTOCACHE=1 turns it off. Claude Fable - 2026-11-28
+// (macOS caches that). RT_METAL_NO_AUTOCACHE=1 turns it off.
 static void cache_new_shaders(void) {
     if (getenv("RT_METAL_NO_AUTOCACHE"))
         return;
@@ -2615,7 +2613,7 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     }
     // being built in the background: wait for it, but not behind a long queue (then build it here as well)
     // wait briefly, then build it here as well: online, background builds stuck behind a busy compiler made draws wait
-    // the full second this used to allow (1-second frames). Claude Opus - 2026-11-28
+    // the full second this used to allow (1-second frames).
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_nsec += 30 * 1000000L;
@@ -2772,7 +2770,6 @@ static id<MTLSamplerState> sampler(const MtlSampler *state) {
 static MtlTarget enc_color[4], enc_depth;
 // What the open encoder already has set: a draw only sends what differs (a D3D9 engine sets nearly the same state
 // for thousands of draws a frame). Cleared when an encoder is opened and after anything else encodes into it.
-// Claude Fable - 2026-11-28
 static struct {
     __unsafe_unretained id<MTLRenderPipelineState> pso;
     PsoKey key;
@@ -2826,7 +2823,7 @@ static int ec_off(void) {
 // reused (the engine reads some queries many frames later) is recognized as lost, not taken as "0 visible"
 // Metal ignores visibility offsets past its limit (64 KiB on some GPUs, 256 KiB on others): the GPU never wrote
 // counts beyond it and every read found the 0 put there at encode time ("hidden" everywhere: black regions online).
-// 8192 slots (64 KiB) are a few frames of queries. Claude Opus - 2026-11-28
+// 8192 slots (64 KiB) are a few frames of queries.
 #define VIS_N (1u << 13)
 static id<MTLBuffer> vis_buf;
 static uint32_t vis_next;
@@ -3619,7 +3616,7 @@ static void fill_pso_key(PsoKey *key) {
     for (int j = 0; j < layouts[key->layout].count; j++) {
         int stream = layouts[key->layout].elements[j].stream;
         // a bound stream with stride 0 (D3D9: every vertex reads the same element, e.g. a default vertex color) is a
-        // constant-step layout: rate 0xFF. Claude Fable - 2026-11-28
+        // constant-step layout: rate 0xFF.
         if (stream < 15) {
             key->strides[stream] = bound.streams[stream].addr != 0;
             key->rates[stream] = bound.streams[stream].stride ? (uint8_t)bound.streams[stream].rate : 0xFF;
@@ -4241,7 +4238,7 @@ static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4],
 }
 // Multisample resolve (D3D9: StretchRect from an MSAA surface). The whole source is resolved by a render pass whose
 // attachment resolves into the destination; when the rectangles aren't the whole of two same-sized textures, it is
-// resolved into a scratch texture first and that is copied. Depth resolves take sample 0. Claude Fable - 2026-11-28
+// resolved into a scratch texture first and that is copied. Depth resolves take sample 0.
 static MtlTex resolve_scratch(Texture *source) {
     static MtlTex scratch;
     static uint32_t width, height, format;
