@@ -163,33 +163,71 @@ static void ansi_to_utf8(const char *in, char *out, size_t n) {
     }
     out[used] = 0;
 }
-// The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
-// letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
-// Deleting or renaming files is only allowed under the game's content folder (<install>/FoxGame), the save folder (rt_data_dir) and the temp folder: a Windows path the runtime maps
-// somewhere unexpected must never cost the user files elsewhere. Refusals and deletions are logged.
+// RT_F_GUARD_FILE_MODIFY: deleting or renaming files is only allowed under the game's content folder, the save folder
+// (rt_data_dir) and the temp folder: a Windows path the runtime maps somewhere unexpected must never cost the user files
+// elsewhere. Refusals and deletions are logged.
 #include <limits.h>
-static int under(const char *path, const char *root) {
-    char r[PATH_MAX]; if (!root || !root[0] || !realpath(root, r)) return 0;
-    size_t n = strlen(r); return !strncmp(path, r, n) && (path[n] == '/' || path[n] == 0);
+// path is root or inside it; root is resolved first (a root that doesn't exist holds nothing)
+static int path_is_under(const char *path, const char *root) {
+    char resolved_root[PATH_MAX];
+    if (!root || !root[0] || !realpath(root, resolved_root))
+        return 0;
+    size_t root_length = strlen(resolved_root);
+    if (strncmp(path, resolved_root, root_length))
+        return 0;
+    return path[root_length] == '/' || path[root_length] == 0;
+}
+// The game's content folder, for a game whose exe is in Unreal Engine 3's <install>/Binaries/Win32 (it sets
+// RT_F_PATH_ABOVE_WINDIR for that layout): <install>/<the exe's name up to its first '-' or '.'>, which holds its logs,
+// configuration and caches (FoxGame-win32-Shipping.exe: <install>/FoxGame). Never Binaries/, which holds the exe and
+// the DLLs the port needs. 0 when the game has no such folder.
+static int content_folder(char *folder, size_t size) {
+    if (!(rt_game.features & RT_F_PATH_ABOVE_WINDIR) || !rt_game.exe)
+        return 0;
+    size_t name_length = strcspn(rt_game.exe, "-.");
+    if (!name_length)
+        return 0;
+    snprintf(folder, size, "%s/../../%.*s", rt_game_dir, (int)name_length, rt_game.exe);
+    return 1;
+}
+// host with its folder resolved (symbolic links, "..") and its last component as it is
+static int resolve_parent(const char *host, char *resolved, size_t size) {
+    char folder[PATH_MAX];
+    char leaf[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s", host);
+    char *slash = strrchr(folder, '/');
+    if (slash) {
+        snprintf(leaf, sizeof leaf, "%s", slash + 1);
+        *slash = 0;
+    } else {
+        snprintf(leaf, sizeof leaf, "%s", folder);
+        snprintf(folder, sizeof folder, ".");
+    }
+    char resolved_folder[PATH_MAX];
+    if (!realpath(folder[0] ? folder : "/", resolved_folder))
+        return 0;
+    snprintf(resolved, size, "%s/%s", resolved_folder, leaf);
+    return 1;
+}
+static int may_modify_path(const char *path) {
+    char content[1200];
+    if (content_folder(content, sizeof content) && path_is_under(path, content))
+        return 1;
+    if (path_is_under(path, rt_data_dir))
+        return 1;
+    return path_is_under(path, "/tmp") || path_is_under(path, "/private/tmp") || path_is_under(path, getenv("TMPDIR"));
 }
 int rt_may_modify(const char *host, const char *what) {
-    if (!(rt_game.features & RT_F_GUARD_FILE_MODIFY)) return 1;   // off: every delete/rename allowed (as before)
-    char dir[PATH_MAX], p[PATH_MAX], game_root[1200];
-    snprintf(dir, sizeof dir, "%s", host);
-    char *slash = strrchr(dir, '/');
-    const char *leaf = slash ? slash + 1 : dir;
-    if (slash) *slash = 0; else snprintf(dir, sizeof dir, ".");
-    if (!realpath(dir[0] ? dir : "/", p)) return 1;   // a parent that does not exist: nothing there to lose
-    size_t k = strlen(p); snprintf(p + k, sizeof p - k, "/%s", leaf);
-    // game_root is the game's content folder (<install>/<Game>, e.g. FoxGame: logs, config, caches), never
-    // Binaries/, which holds the exe and DLLs the port needs
-    const char *gname = rt_game.exe ? rt_game.exe : "";
-    char gn[64]; size_t gk = 0; for (; gname[gk] && gname[gk] != '-' && gname[gk] != '.' && gk + 1 < sizeof gn; gk++) gn[gk] = gname[gk]; gn[gk] = 0;
-    snprintf(game_root, sizeof game_root, "%s/../../%s", rt_game_dir, gn);
-    if ((gn[0] && under(p, game_root)) || under(p, rt_data_dir) || under(p, "/tmp") || under(p, "/private/tmp") || under(p, getenv("TMPDIR"))) {
-        rt_log("[file] %s %s", what, p); return 1;
+    if (!(rt_game.features & RT_F_GUARD_FILE_MODIFY))
+        return 1;   // off: every delete/rename allowed (as before)
+    char path[PATH_MAX];
+    if (!resolve_parent(host, path, sizeof path))
+        return 1;   // a parent that does not exist: nothing there to lose
+    if (may_modify_path(path)) {
+        rt_log("[file] %s %s", what, path);
+        return 1;
     }
-    rt_log("[file] REFUSED %s %s (outside the game, save and temp folders)", what, p);
+    rt_log("[file] REFUSED %s %s (outside the game, save and temp folders)", what, path);
     return 0;
 }
 
@@ -218,6 +256,8 @@ static int path_above_game_dir(const char *win, char *host_path, size_t size) {
     return 0;
 }
 
+// The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
+// letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
 const char *rt_host_path(const char *win, char *out, size_t n) {
     char host_path[1024];
     size_t length = 0;

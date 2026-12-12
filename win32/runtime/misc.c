@@ -284,7 +284,7 @@ NOTYET(gdiplus_GdiplusShutdown, 1, 0, "GdiplusShutdown")
 
 // ---- Steam: steam32.c
 
-// ---------------- batch 3 (Blacklight: Retribution): shell32, registry W, ole32, oleaut32, psapi, X3DAudio ----------------
+// ---------------- shell32, the registry's W functions, ole32, oleaut32, psapi, X3DAudio ----------------
 SHIM(shell32_CommandLineToArgvW, 2) {   // one LocalAlloc-style block: the pointer array, then the strings
     const uint16_t *s = WSTR(0); if (!s) { LAST_ERROR = 87; return 0; }
     size_t n = w_len(s); int argc = 0;
@@ -361,8 +361,8 @@ SHIM(psapi_GetProcessMemoryInfo, 3) {   // PROCESS_MEMORY_COUNTERS (10 DWORDs)
     wr32(p + 8, 1u << 30); wr32(p + 12, 512u << 20); wr32(p + 32, 512u << 20); wr32(p + 36, 1u << 30);
     return 1;
 }
-// X3DAudio 1.7 (cdecl): positional audio math. ⚠ simplified: inverse-distance gain on every channel, no panning,
-// no doppler; enough for the engine to run, to be replaced if audio works
+// X3DAudio 1.7 (cdecl): positional audio math, reduced to what keeps a sound's loudness right: an inverse-distance gain
+// on every channel, with no panning and no doppler shift (a sound is as loud on the left as on the right)
 CSHIM(x3daudio1_7_X3DAudioInitialize) {   // (speaker mask, speed of sound, X3DAUDIO_HANDLE out[20 bytes])
     if (ARG(2)) { memset(G2H(ARG(2)), 0, 20); wr32(ARG(2), ARG(0)); }
     return 0;
@@ -383,7 +383,7 @@ CSHIM(x3daudio1_7_X3DAudioCalculate) {   // (handle, listener, emitter, flags, d
 }
 CSHIM(xapofx1_5_CreateFX) { if (ARG(1)) wr32(ARG(1), 0); return 0x80004005u; }   // E_FAIL: no XAPO effects
 
-// ---------------- batch 4 (Blacklight: Retribution): gdi32 and imm32 placeholders ----------------
+// ---------------- gdi32 and imm32 placeholders ----------------
 // The game draws with Direct3D; these cover window-creation and font probing. Handles are dummies.
 WEAK_SHIM(gdi32_DeleteObject, 1) { return 1; }
 WEAK_SHIM(gdi32_GetObjectW, 3) { if (ARG(2) && ARG(1)) memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
@@ -422,7 +422,7 @@ SHIM(imm32_ImmSetCompositionWindow, 2) { return 1; }
 SHIM(imm32_ImmSetCandidateWindow, 2) { return 1; }
 SHIM(imm32_ImmGetVirtualKey, 1) { return 0; }
 
-// ---------------- batch 5 (Blacklight: Retribution): GetAdaptersInfo, XInput 1.3 ----------------
+// ---------------- the network adapter (GetAdaptersInfo), XInput 1.3 ----------------
 // One Ethernet adapter: the Mac's primary IPv4 address, and a MAC address that is stable for this Mac but is not its
 // real one (a hash of it, marked locally administered), so a game that uses the MAC as a machine ID sees the same ID
 // every run without the hardware address leaving the machine.
@@ -463,7 +463,7 @@ void I_xinput1_4_ord2(CPU *); void I_xinput1_4_ord3(CPU *);
 void I_xinput1_3_ord2(CPU *c) { I_xinput1_4_ord2(c); }
 void I_xinput1_3_ord3(CPU *c) { I_xinput1_4_ord3(c); }
 
-// ---------------- batch 6 (Blacklight: Retribution): delay-loaded DLLs that "load" but offer nothing ----------------
+// ---------------- delay-loaded DLLs that "load" but offer nothing ----------------
 void rt_register_export(const char *dll, const char *name, gfn fn);   // imports.c
 // A delay-loaded DLL that LoadLibrary refuses ends the game (the delay-load helper raises 0xC06D007E), so these load
 // and their functions fail the way a missing feature does: no DXGI/D3D11 (the game falls back to D3D9), no OpenGL,
@@ -478,7 +478,8 @@ SHIM(opengl32_wglDeleteContext, 1) { return 0; }
 SHIM(opengl32_wglMakeCurrent, 2) { return 0; }
 SHIM(opengl32_wglShareLists, 2) { return 0; }
 SHIM(opengl32_wglGetProcAddress, 1) { return 0; }
-// PhysX 2.8 loader (cdecl): no SDK. ⚠ the engine may require one; if so, PhysXLoader/PhysXCore get recompiled too
+// PhysX 2.8 loader (cdecl): no SDK, as on a PC without the PhysX system software. A game that can't run without
+// PhysX has its PhysXLoader and PhysXCore recompiled with it (MODULES in win32.mk) instead.
 CSHIM(physxloader_NxCreatePhysicsSDK) {   // (version, allocator, output stream, desc, NxSDKCreateError *)
     rt_log("[physx] NxCreatePhysicsSDK(version 0x%x): no PhysX SDK", ARG(0));
     if (ARG(4)) wr32(ARG(4), 1);   // NXCE_PHYSX_NOT_FOUND
@@ -499,7 +500,7 @@ __attribute__((constructor)) static void register_delay_dlls(void) {
 #undef REG
 }
 
-// ---------------- batch 7 (Blacklight: Retribution's DLLs): advapi32, gdi32, user32 odds; CUDA runtime ----------------
+// ---------------- event logging, bitmaps and device caps, window stations ----------------
 SHIM(advapi32_RegisterEventSourceA, 2) { return 0x91001; }
 SHIM(advapi32_ReportEventA, 9) { return 1; }
 SHIM(advapi32_DeregisterEventSource, 1) { return 1; }
@@ -550,7 +551,7 @@ SHIM(d3dx9_43_D3DXMatrixInverse, 3) {
     return ARG(0);
 }
 
-// ---- advapi32 / shell32 / comctl32 (Fallout: New Vegas) ----
+// ---- user name, ShellExecuteA, common controls ----
 SHIM(advapi32_GetUserNameA, 2) {   // (buffer, DWORD *size in/out, counting the terminator)
     const char *n = "Player"; uint32_t need = (uint32_t)strlen(n) + 1;
     if (!ARG(1)) return 0;

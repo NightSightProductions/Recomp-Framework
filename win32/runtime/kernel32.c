@@ -744,7 +744,7 @@ SHIM(kernel32_CreateFileA, 7) {
             size_t length = 0;
             for (int k = 1; k < 64 && length < 230; k++) {
                 uint32_t value = rd32(c->esp + 4u * (uint32_t)k);
-                if (value >= gimage_base + 0x1000 && value < gimage_base + 0xcd0000)
+                if (value >= gimage_base + 0x1000 && value < gimage_base + gimage_size)
                     length += (size_t)snprintf(callers + length, sizeof callers - length, " %x", value);
             }
             rt_log("[file] CreateFileA \"%s\" (%s) -> %s (from 0x%x;%s)", STR(0), path, strerror(errno), rd32(c->esp),
@@ -1386,7 +1386,7 @@ SHIM(kernel32_GetCommandLineA, 0) {
     return command_line;
 }
 static int dll_known(const char *name);
-static uint32_t dll_load(const char *name);   // below (batch 2)
+static uint32_t dll_load(const char *name);   // below (DLLs and GetProcAddress)
 const RtModule *rt_module_find(const char *name);   // rt32.c
 int rt_module_is_loaded(const RtModule *m);
 const char *rt_module_windows_path(const RtModule *m);
@@ -1597,7 +1597,7 @@ SHIM(kernel32_MultiByteToWideChar, 6) {
     return (uint32_t)count;
 }
 
-// ---------------- added for MSVC 2012 (v110) games: Blacklight: Retribution ----------------
+// ---------------- what the Visual C++ 2012 runtime calls: interlocked, TLS, strings, version, time ----------------
 SHIM(kernel32_EncodePointer, 1) { return ARG(0); }   // no pointer obfuscation: decode is the identity too
 SHIM(kernel32_DecodePointer, 1) { return ARG(0); }
 SHIM(kernel32_IsDebuggerPresent, 0) { return 0; }
@@ -1711,7 +1711,7 @@ SHIM(kernel32_GetLocalTime, 1) { if (ARG(0)) systemtime(ARG(0), 1); return 0; }
 SHIM(kernel32_GetSystemTime, 1) { if (ARG(0)) systemtime(ARG(0), 0); return 0; }
 SHIM(kernel32_GetTimeZoneInformation, 1) { if (ARG(0)) memset(G2H(ARG(0)), 0, 172); return 0; }   // TIME_ZONE_ID_UNKNOWN, UTC
 
-// ---------------- batch 2 (Blacklight: Retribution): modules, wide-string files/paths, misc ----------------
+// ---------------- DLLs and GetProcAddress, wide-string files and paths, processes, consoles ----------------
 // DLLs: a DLL is "loadable" when the runtime implements some of its exports (GetProcAddress resolves through the
 // same shim tables); anything else (d3d11, dxgi, nvapi, atiadlxx, PhysXLoader...) fails like a missing DLL, so the
 // game takes its fallback path. RT_DLL_TRACE=1 logs every request.
@@ -2005,7 +2005,7 @@ SHIM(kernel32_GetConsoleScreenBufferInfo, 2) { return 0; }
 SHIM(kernel32_GetConsoleWindow, 0) { return 0; }
 SHIM(kernel32_SetStdHandle, 2) { return 1; }
 
-// ---------------- reached through GetProcAddress (Blacklight: Retribution) ----------------
+// ---------------- functions a game only reaches through GetProcAddress ----------------
 void rt_register_export(const char *dll, const char *name, gfn fn);   // imports.c
 SHIM(kernel32_InitializeCriticalSectionAndSpinCount, 2) { cs_init_fields(ARG(0)); cs_get(ARG(0)); return 1; }
 SHIM(kernel32_IsWow64Process, 2) { if (ARG(1)) wr32(ARG(1), 0); return 1; }   // a plain 32-bit Windows
@@ -2014,7 +2014,7 @@ __attribute__((constructor)) static void register_k32_extras(void) {
     rt_register_export("kernel32", "IsWow64Process", I_kernel32_IsWow64Process);
 }
 
-// ---------------- batch 7 (Blacklight: Retribution's DLLs): what the VC 2008/2010 CRTs and their DLLs call ----------------
+// ---------------- what the Visual C++ 2008/2010 runtimes call: threads, code pages, heaps, consoles ----------------
 SHIM(kernel32_DisableThreadLibraryCalls, 1) { return 1; }
 SHIM(kernel32_ExitThread, 1) { rt_thread_exit_now(ARG(0)); return 0; }
 SHIM(kernel32_TerminateThread, 2) { return 0; }
@@ -2120,7 +2120,7 @@ SHIM(kernel32_GetConsoleMode, 2) { return 0; }
 SHIM(kernel32_FlushConsoleInputBuffer, 1) { return 1; }
 SHIM(kernel32_WriteConsoleA, 5) { fwrite(G2H(ARG(1)), 1, ARG(2), stderr); if (ARG(3)) wr32(ARG(3), ARG(2)); return 1; }
 
-// ---- more kernel32 for BLR Classic (v1.40) and its connection patch ----
+// ---- system folders, wide-string profiles, string comparison, affinity ----
 SHIM(kernel32_GetSystemDirectoryW, 2) {
     static const char sys[] = "C:\\Windows\\system32"; uint32_t n = ARG(1), len = sizeof sys - 1;
     if (n <= len) return len + 1;
@@ -2257,7 +2257,7 @@ SHIM(kernel32_InterlockedFlushSList, 1) {
     pthread_mutex_unlock(&slist_mu); return e;
 }
 
-// ---- more of kernel32 (Fallout: New Vegas) ----
+// ---- string copies, file times and pointers, memory queries, local time ----
 SHIM(kernel32_lstrcpyA, 2) { if (ARG(0) && ARG(1)) memmove(G2H(ARG(0)), STR(1), strlen(STR(1)) + 1); return ARG(0); }
 SHIM(kernel32_lstrcatA, 2) {   // FNV builds its plugin search pattern with it ("Data\\" + "*.esm")
     if (!ARG(0) || !ARG(1)) return 0;

@@ -1090,7 +1090,7 @@ CSHIM(crt__isnan) {
     return isnan(ARGD(0)) ? 1 : 0;
 }
 
-// ---------------- MSVCR110 (Visual C++ 2012) startup: Blacklight: Retribution ----------------
+// ---------------- MSVCR110 (Visual C++ 2012) startup ----------------
 CSHIM(crt___set_app_type) {
     return 0;
 }
@@ -1224,7 +1224,7 @@ void rt_bind_crt_data(void) {
     }
 }
 
-// ---------------- batch 2 (Blacklight: Retribution): MSVCR110/MSVCP110 ----------------
+// ---------------- MSVCR110/MSVCP110: printf/scanf, files, safe and wide strings, C++ exceptions ----------------
 // run a shim on its own frame
 static uint32_t crt_call(CPU *c, void (*shim)(CPU *), int count, const uint32_t *args) {
     uint32_t saved_esp = c->esp;
@@ -2192,7 +2192,7 @@ CSHIM(crt__CxxThrowException) {   // (object, ThrowInfo *{attributes, unwind fn,
     rt_fatal("C++ exception thrown (%s) from 0x%x: no handler", type, from);
 }
 CSHIM(crt__setjmp3) {
-    return 0;   // ⚠ longjmp back into it is not supported
+    return 0;   // the direct return; longjmp ends the game (below), so the second return never comes
 }
 CSHIM(crt_longjmp) {
     rt_fatal("longjmp from 0x%x (not supported)", rd32(c->esp));
@@ -2223,7 +2223,7 @@ CSHIM(crt___Winerror_map_std__YAPBDH_Z) {
     return message;
 }
 
-// ---------------- batch 7 (Blacklight: Retribution's DLLs): MSVCR90 / MSVCR100 ----------------
+// ---------------- MSVCR90 / MSVCR100: what DLLs built with Visual C++ 2008/2010 call ----------------
 CSHIM(crt__malloc_crt) {
     return gmalloc(ARG(0));
 }
@@ -2359,8 +2359,8 @@ CSHIM(crt_localeconv) {
     return conventions;
 }
 
-// ---------------- batch 3 (BLR Classic, Visual C++ 2008): MSVCR90 ----------------
-// What the 2008 runtime adds to the earlier batches: its startup (__p__fmode), the std::exception family MSVCP90
+// ---------------- MSVCR90 (Visual C++ 2008) ----------------
+// What the 2008 runtime adds to the sections above: its startup (__p__fmode), the std::exception family MSVCP90
 // builds on, the locale queries MSVCP90's facets make, and a few older file and string functions.
 CSHIM(crt___p__fmode) {
     static uint32_t fmode;
