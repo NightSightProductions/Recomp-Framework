@@ -1,7 +1,12 @@
 // host/screen.h on macOS: NSScreen, NSWindow frames and AppKit's current event, and CoreGraphics' display modes.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <errno.h>
 #include <math.h>
+#include <spawn.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include "host/screen.h"
 #include "host/macos/ui_thread.h"
 #include "host/macos/window_internal.h"
@@ -364,6 +369,28 @@ int host_visible_window_numbers(int *numbers, int max) {
                 numbers[count++] = (int)ns_window.windowNumber;
     });
     return count;
+}
+
+extern char **environ;
+
+int host_window_capture(int number, const char *path) {
+    char number_text[16];
+    snprintf(number_text, sizeof number_text, "%d", number);
+    char *arguments[] = { "screencapture", "-x", "-o", "-l", number_text, (char *)path, NULL };
+    pid_t pid;
+    if (posix_spawn(&pid, "/usr/sbin/screencapture", NULL, NULL, arguments, environ) != 0)
+        return -1;
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+void host_layer_tag_srgb(void *layer) {
+    CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    ((__bridge CAMetalLayer *)layer).colorspace = color_space;
+    CGColorSpaceRelease(color_space);
 }
 
 // ---------------- the event being handled ----------------

@@ -45,11 +45,14 @@ static Wnd *wget(uint32_t hwnd) {
     uint32_t i = (hwnd - 0x10000u) / 0x10;
     return (hwnd >= 0x10000u && i < 64 && wnds[i].used) ? &wnds[i] : NULL;
 }
-// A child window (WS_CHILD) has no Mac window of its own: its pixels are in its top-level ancestor's client area, as
-// on Windows, so it presents through that window's layer. Fallout: New Vegas in windowed mode creates its Direct3D
-// device on a child of its main window; with no layer for the child, every frame was dropped (a black window).
+// RT_F2_CHILD_WINDOW_LAYERS: a child window (WS_CHILD) has no Mac window of its own: its pixels are in its top-level
+// ancestor's client area, as on Windows, so it presents through that window's layer. Fallout: New Vegas in windowed
+// mode creates its Direct3D device on a child of its main window; with no layer for the child, every frame was dropped
+// (a black window).
 void *rt_window_layer(uint32_t hwnd) {
     Wnd *window = wget(hwnd);
+    if (!(rt_game.features2 & RT_F2_CHILD_WINDOW_LAYERS))
+        return window ? window->layer : NULL;
     for (int depth = 0; window && !window->layer && (window->style & 0x40000000u) && depth < 64; depth++)   // WS_CHILD
         window = wget(window->parent);
     return window ? window->layer : NULL;
@@ -284,8 +287,10 @@ SHIM(user32_DestroyWindow, 1) {
     if (window) {
         send(c, ARG(0), 0x0002, 0, 0);
         window->used = 0;
-        rt_cocoa_close_window(ARG(0));
-        drop_messages(ARG(0));
+        if (rt_game.features2 & RT_F2_DESTROY_CLOSES_WINDOW) {
+            rt_cocoa_close_window(ARG(0));
+            drop_messages(ARG(0));
+        }
     }
     return 1;
 }
@@ -527,9 +532,19 @@ SHIM(user32_SendMessageW, 4) {
     return send(c, ARG(0), ARG(1), ARG(2), ARG(3));
 }
 volatile int rt_quitting;   // the game asked to quit (rt32.c: lenient about its teardown)
+// The game's first window: the lowest handle a game made (wnds[0] is the desktop window, GetDesktopWindow's, which no
+// thread owns); NULL when it has none
+static Wnd *first_game_window(void) {
+    for (int i = 1; i < 64; i++)
+        if (wnds[i].used)
+            return &wnds[i];
+    return NULL;
+}
 SHIM(user32_PostQuitMessage, 1) {
-    // WM_QUIT for the calling thread; the game itself is quitting when that thread owns the first (game) window
-    if (!wnds[0].used || pthread_equal(wnds[0].owner, pthread_self()))
+    // WM_QUIT for the calling thread; with RT_F_THREAD_MSGQ the game itself is quitting only when that thread owns the
+    // first (game) window
+    Wnd *first = first_game_window();
+    if (!(rt_game.features & RT_F_THREAD_MSGQ) || !first || pthread_equal(first->owner, pthread_self()))
         rt_quitting = 1;
     rt_log("[user32] PostQuitMessage(%d) from 0x%x%s", (int)ARG(0), rd32(c->esp),
            rt_quitting ? "" : " (a helper thread's window)");
@@ -1686,15 +1701,6 @@ static int queue_take(Msg *message, int remove) {
         return 1;
     }
     return due_timer(message);
-}
-static void write_message(uint32_t msg_addr, const Msg *message) {
-    wr32(msg_addr + MSG_HWND, message->hwnd);
-    wr32(msg_addr + MSG_MESSAGE, message->msg);
-    wr32(msg_addr + MSG_WPARAM, message->wp);
-    wr32(msg_addr + MSG_LPARAM, message->lp);
-    wr32(msg_addr + MSG_TIME, (uint32_t)(host_uptime_ns() / 1000000));
-    wr32(msg_addr + MSG_PT_X, (uint32_t)rt_mouse_x);
-    wr32(msg_addr + MSG_PT_Y, (uint32_t)rt_mouse_y);
 }
 SHIM(user32_GetInputState, 0) {
     pthread_mutex_lock(&queue_mutex);

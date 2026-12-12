@@ -42,8 +42,6 @@ class MmxOps:
             return "%dull" % (op.imm & 0xFFFFFFFFFFFFFFFF)
         if self.is_xmm(op):
             return "%s.q[0]" % self.xmm_ref(op)
-        if op.type == X.X86_OP_MEM:
-            return "(uint64_t)%s" % self.read(op, 8)
         return "(uint64_t)%s" % self.read(op)
 
     def mmx(self, instruction, mnemonic, ops):

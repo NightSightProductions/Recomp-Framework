@@ -4,7 +4,6 @@ They are module attributes (read as options.NAME at the time of use) so the work
 sets them, see the same values. Every one of them is off by default: a game that sets none of them gets the C it
 always got.
 """
-import os
 
 # --discover2: more function-start heuristics (a believable ret imm16, multi-byte no-op padding, a single int3,
 # exported functions, runs of code pointers; switch-table starts and vtable neighbours weak) and the jump-table
@@ -25,11 +24,6 @@ VIA_IAT = set()
 
 # --funcs FILE: function starts and sizes known exactly (a decompilation's function list): address -> size
 KNOWN = {}
-
-# debugging: RECOMP_TRACE_START=<hex address> reports what makes that address a strong start;
-# RECOMP_TRACE_TABLES=1 reports the jump tables found only by the --discover2 fallbacks
-TRACE_START = int(os.environ.get("RECOMP_TRACE_START", "0"), 16)
-TRACE_TABLES = bool(os.environ.get("RECOMP_TRACE_TABLES"))
 
 
 def via_iat(import_name):

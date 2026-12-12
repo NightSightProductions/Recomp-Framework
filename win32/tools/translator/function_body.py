@@ -170,7 +170,6 @@ class FunctionBody:
         Negative indices (memmove's backward copies, [ecx*4 + table_end] with ecx -7..0): entries below table, looked
         for whenever the table has no bound or no entries.
         """
-        found_forward = bool(targets)
         if not targets:
             targets = self.read_table(table + 4, bound, (bound - 1) if bound else DEFAULT_TABLE_ENTRIES)
         if not bound or not targets:
@@ -184,9 +183,6 @@ class FunctionBody:
                     break
                 if target not in targets:
                     targets.append(target)
-        if targets and not found_forward and options.TRACE_TABLES:
-            print("table-fallback: jmp at 0x%x table 0x%x -> %s"
-                  % (jump.address, table, " ".join("%x" % target for target in targets)), flush=True)
         return targets
 
     def read_table(self, table, bound, limit=None):
