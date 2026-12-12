@@ -241,7 +241,7 @@ void host_largest_screen_pixels(int *width, int *height) {
 @property BOOL fittedDrawable;   // HostWindowStyle.fitted_drawable
 @property(strong) CAMetalLayer *gameLayer;   // fitted_drawable: the layer the runtime draws to, in the view's layer
 @end
-// A point in a scaled-drawable view (x and y from 0 to 1 across the view, from its top left) in the drawable's
+// A point in a fitted-drawable view (x and y from 0 to 1 across the view, from its top left) in the drawable's
 // pixels. The game layer fits the drawable in the view at its aspect, so a point over the black bars comes out below 0
 // or past the drawable's size, as a point outside a Windows client area does.
 static void fitted_drawable_point(double x, double y, NSSize view, CGSize drawable, int *out_x, int *out_y) {
@@ -360,9 +360,14 @@ static CAMetalLayer *new_game_layer(CALayer *superlayer) {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (self.scaledDrawable) {   // the drawable's pixels, the view not flipped (y up)
         NSSize size = self.bounds.size;
-        CGSize drawable = self.gameLayer ? self.gameLayer.drawableSize : ((CAMetalLayer *)self.layer).drawableSize;
-        fitted_drawable_point(point.x / size.width, (size.height - point.y) / size.height, size, drawable, &state.x,
-                              &state.y);
+        if (self.gameLayer) {
+            fitted_drawable_point(point.x / size.width, (size.height - point.y) / size.height, size,
+                                  self.gameLayer.drawableSize, &state.x, &state.y);
+        } else {   // the drawable stretched over the whole view
+            CGSize drawable = ((CAMetalLayer *)self.layer).drawableSize;
+            state.x = (int)(point.x / size.width * drawable.width);
+            state.y = (int)((size.height - point.y) / size.height * drawable.height);
+        }
     } else {
         double scale = self.pixelsPerPoint > 0 ? self.pixelsPerPoint : pixels_per_point();
         state.x = (int)lround(point.x * scale);
@@ -691,7 +696,12 @@ static HostMouseState embedded_mouse_state(const EmbedMessage *message) {
     double y = message->numbers[1];
     if (view.scaledDrawable) {
         CGSize drawable = embedded_layer.drawableSize;
-        fitted_drawable_point(x, y, view.bounds.size, drawable, &state.x, &state.y);
+        if (view.fittedDrawable) {
+            fitted_drawable_point(x, y, view.bounds.size, drawable, &state.x, &state.y);
+        } else {   // the drawable stretched over the whole view
+            state.x = (int)(x * drawable.width);
+            state.y = (int)(y * drawable.height);
+        }
     } else {
         double scale = view.pixelsPerPoint > 0 ? view.pixelsPerPoint : pixels_per_point();
         state.x = (int)lround(x * view.bounds.size.width * scale);
