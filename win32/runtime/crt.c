@@ -1144,11 +1144,11 @@ CSHIM(crt___dllonexit) {
 static pthread_mutex_t crt_locks[64];
 static pthread_once_t crt_locks_once = PTHREAD_ONCE_INIT;
 static void crt_locks_init(void) {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE);
     for (int i = 0; i < 64; i++)
-        pthread_mutex_init(&crt_locks[i], &a);
+        pthread_mutex_init(&crt_locks[i], &attributes);
 }
 CSHIM(crt__lock) {
     pthread_once(&crt_locks_once, crt_locks_init);
@@ -1164,30 +1164,30 @@ CSHIM(crt___getmainargs) {   // (int *argc, char ***argv, char ***envp, int expa
     static uint32_t argv, envp;
     static int argc;
     if (!argv) {
-        char buf[1024];
-        snprintf(buf, sizeof buf, "%s", rt_cmdline);
-        uint32_t ptrs[64];
-        char *p = buf;
-        while (*p && argc < 63) {
-            while (*p == ' ')
-                p++;
-            if (!*p)
+        char line[1024];
+        snprintf(line, sizeof line, "%s", rt_cmdline);
+        uint32_t arguments[64];
+        char *cursor = line;
+        while (*cursor && argc < 63) {
+            while (*cursor == ' ')
+                cursor++;
+            if (!*cursor)
                 break;
-            char *start = p;
-            if (*p == '"') {
-                start = ++p;
-                while (*p && *p != '"')
-                    p++;
+            char *start = cursor;
+            if (*cursor == '"') {
+                start = ++cursor;
+                while (*cursor && *cursor != '"')
+                    cursor++;
             } else
-                while (*p && *p != ' ')
-                    p++;
-            if (*p)
-                *p++ = 0;
-            ptrs[argc++] = gstrdup(start);
+                while (*cursor && *cursor != ' ')
+                    cursor++;
+            if (*cursor)
+                *cursor++ = 0;
+            arguments[argc++] = gstrdup(start);
         }
         argv = gcalloc(argc + 1, 4);
         for (int i = 0; i < argc; i++)
-            wr32(argv + 4 * i, ptrs[i]);
+            wr32(argv + 4 * i, arguments[i]);
         envp = gcalloc(1, 4);
     }
     if (ARG(0))
@@ -1205,16 +1205,16 @@ void rt_bind_crt_data(void) {
         const char *bang = strchr(gimports[i].name, '!');
         if (!bang)
             continue;
-        const char *n = bang + 1;
+        const char *name = bang + 1;
         if (strncasecmp(gimports[i].name, "msvcr", 5))
             continue;
         uint32_t var = 0;
-        if (!strcmp(n, "_acmdln")) {
+        if (!strcmp(name, "_acmdln")) {
             var = gcalloc(1, 4);
             wr32(var, gstrdup(rt_cmdline));
-        } else if (!strcmp(n, "_commode") || !strcmp(n, "_fmode") || !strcmp(n, "_adjust_fdiv"))
+        } else if (!strcmp(name, "_commode") || !strcmp(name, "_fmode") || !strcmp(name, "_adjust_fdiv"))
             var = gcalloc(1, 4);
-        else if (!strcmp(n, "_iob")) {
+        else if (!strcmp(name, "_iob")) {
             if (!iob)
                 iob = gcalloc(3, 32);
             var = iob;   // MSVCR90: FILE _iob[3]
@@ -1225,14 +1225,15 @@ void rt_bind_crt_data(void) {
 }
 
 // ---------------- batch 2 (Blacklight: Retribution): MSVCR110/MSVCP110 ----------------
-static uint32_t crt_call(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args) {   // run a shim on its own frame
-    uint32_t sp = c->esp;
-    c->esp = sp - 4u * (uint32_t)(n + 1);
-    wr32(c->esp, rd32(sp));
-    for (int i = 0; i < n; i++)
+// run a shim on its own frame
+static uint32_t crt_call(CPU *c, void (*shim)(CPU *), int count, const uint32_t *args) {
+    uint32_t saved_esp = c->esp;
+    c->esp = saved_esp - 4u * (uint32_t)(count + 1);
+    wr32(c->esp, rd32(saved_esp));
+    for (int i = 0; i < count; i++)
         wr32(c->esp + 4 + 4u * (uint32_t)i, args[i]);
-    fn(c);
-    c->esp = sp;
+    shim(c);
+    c->esp = saved_esp;
     return c->eax;
 }
 // stdin/stdout/stderr: MSVCR110's __iob_func returns FILE[3], 32 bytes each, that the game indexes itself
@@ -1241,130 +1242,132 @@ CSHIM(crt___iob_func) {
         iob = gcalloc(3, 32);
     return iob;
 }
-static FILE *ffile(uint32_t g) {
-    if (iob && g >= iob && g < iob + 96)
-        return (g - iob) / 32 == 0 ? stdin : (g - iob) / 32 == 1 ? stdout : stderr;
-    return fget(g);
+static FILE *host_file(uint32_t guest_file) {
+    if (iob && guest_file >= iob && guest_file < iob + 96)
+        return (guest_file - iob) / 32 == 0 ? stdin : (guest_file - iob) / 32 == 1 ? stdout : stderr;
+    return fget(guest_file);
 }
 // printf family (cdecl varargs: the va_list is the stack right after the fixed arguments)
 #define VA_AT(i) (c->esp + 4 + 4 * (i))
-static uint32_t put_legacy(uint32_t buf, uint32_t count, const char *s) {   // _vsnprintf: -1 when it doesn't fit
-    size_t n = strlen(s);
-    if (n < count) {
-        memcpy(G2H(buf), s, n + 1);
-        return (uint32_t)n;
+static uint32_t put_legacy(uint32_t buf, uint32_t count, const char *text) {   // _vsnprintf: -1 when it doesn't fit
+    size_t length = strlen(text);
+    if (length < count) {
+        memcpy(G2H(buf), text, length + 1);
+        return (uint32_t)length;
     }
     if (count)
-        memcpy(G2H(buf), s, count);
-    return n == count ? (uint32_t)n : 0xFFFFFFFFu;
+        memcpy(G2H(buf), text, count);
+    return length == count ? (uint32_t)length : 0xFFFFFFFFu;
 }
-static uint32_t put_s(uint32_t buf, uint32_t size, uint32_t count, const char *s) {   // the _s forms: truncate or fail
-    size_t n = strlen(s), lim = count == 0xFFFFFFFFu ? size - 1 : (count < size - 1 ? count : size - 1);
-    size_t w = n < lim ? n : lim;
+// the _s forms: truncate or fail
+static uint32_t put_secure(uint32_t buf, uint32_t size, uint32_t count, const char *text) {
+    size_t length = strlen(text), limit = count == 0xFFFFFFFFu ? size - 1 : (count < size - 1 ? count : size - 1);
+    size_t copied = length < limit ? length : limit;
     if (buf && size) {
-        memcpy(G2H(buf), s, w);
-        wr8(buf + (uint32_t)w, 0);
+        memcpy(G2H(buf), text, copied);
+        wr8(buf + (uint32_t)copied, 0);
     }
-    return n > lim ? 0xFFFFFFFFu : (uint32_t)n;
+    return length > limit ? 0xFFFFFFFFu : (uint32_t)length;
 }
 CSHIM(crt_sprintf) {
-    char *s = gfmt(STR(1), VA_AT(2), 0);
-    size_t n = strlen(s);
-    memcpy(G2H(ARG(0)), s, n + 1);
-    free(s);
-    return (uint32_t)n;
+    char *text = gfmt(STR(1), VA_AT(2), 0);
+    size_t length = strlen(text);
+    memcpy(G2H(ARG(0)), text, length + 1);
+    free(text);
+    return (uint32_t)length;
 }
 CSHIM(crt_sprintf_s) {
-    char *s = gfmt(STR(2), VA_AT(3), 0);
-    uint32_t r = put_s(ARG(0), ARG(1), 0xFFFFFFFFu, s);
-    free(s);
-    return r;
+    char *text = gfmt(STR(2), VA_AT(3), 0);
+    uint32_t result = put_secure(ARG(0), ARG(1), 0xFFFFFFFFu, text);
+    free(text);
+    return result;
 }
 CSHIM(crt__vsnprintf) {
-    char *s = gfmt(STR(2), ARG(3), 0);
-    uint32_t r = put_legacy(ARG(0), ARG(1), s);
-    free(s);
-    return r;
+    char *text = gfmt(STR(2), ARG(3), 0);
+    uint32_t result = put_legacy(ARG(0), ARG(1), text);
+    free(text);
+    return result;
 }
 CSHIM(crt__vsnprintf_s) {
-    char *s = gfmt(STR(3), ARG(4), 0);
-    uint32_t r = put_s(ARG(0), ARG(1), ARG(2), s);
-    free(s);
-    return r;
+    char *text = gfmt(STR(3), ARG(4), 0);
+    uint32_t result = put_secure(ARG(0), ARG(1), ARG(2), text);
+    free(text);
+    return result;
 }
 CSHIM(crt_printf) {
-    char *s = gfmt(STR(0), VA_AT(1), 0);
-    fputs(s, stdout);
-    size_t n = strlen(s);
-    free(s);
-    return (uint32_t)n;
+    char *text = gfmt(STR(0), VA_AT(1), 0);
+    fputs(text, stdout);
+    size_t length = strlen(text);
+    free(text);
+    return (uint32_t)length;
 }
 CSHIM(crt_fprintf) {
-    FILE *f = ffile(ARG(0));
-    char *s = gfmt(STR(1), VA_AT(2), 0);
-    size_t n = strlen(s);
-    if (f)
-        fputs(s, f);
-    free(s);
-    return (uint32_t)n;
+    FILE *file = host_file(ARG(0));
+    char *text = gfmt(STR(1), VA_AT(2), 0);
+    size_t length = strlen(text);
+    if (file)
+        fputs(text, file);
+    free(text);
+    return (uint32_t)length;
 }
 // wide printf: format in UTF-8, then back to UTF-16
-static char *wfmt(uint32_t wfmt_, uint32_t ap) {
-    size_t fl = w_len(G2H(wfmt_));
-    char *f8 = malloc(fl * 4 + 1);
-    w_to_utf8(G2H(wfmt_), f8, fl * 4 + 1);
-    char *s = gfmt(f8, ap, 1);
-    free(f8);
-    return s;
+static char *format_wide(uint32_t wide_format, uint32_t arguments) {
+    size_t format_length = w_len(G2H(wide_format));
+    char *format_utf8 = malloc(format_length * 4 + 1);
+    w_to_utf8(G2H(wide_format), format_utf8, format_length * 4 + 1);
+    char *text = gfmt(format_utf8, arguments, 1);
+    free(format_utf8);
+    return text;
 }
-static uint32_t put_w(uint32_t buf, uint32_t size, uint32_t count, const char *s8, int legacy) {
-    size_t n8 = strlen(s8);
-    uint16_t *w = malloc((n8 + 2) * 2);
-    utf8_to_w(s8, w, n8 + 2);
-    size_t n = w_len(w);
-    uint32_t r;
+static uint32_t put_w(uint32_t buf, uint32_t size, uint32_t count, const char *text_utf8, int legacy) {
+    size_t utf8_length = strlen(text_utf8);
+    uint16_t *wide = malloc((utf8_length + 2) * 2);
+    utf8_to_w(text_utf8, wide, utf8_length + 2);
+    size_t length = w_len(wide);
+    uint32_t result;
     if (legacy) {   // _vsnwprintf(buf, count, ...)
-        if (n < size) {
-            memcpy(G2H(buf), w, (n + 1) * 2);
-            r = (uint32_t)n;
+        if (length < size) {
+            memcpy(G2H(buf), wide, (length + 1) * 2);
+            result = (uint32_t)length;
         } else {
             if (size)
-                memcpy(G2H(buf), w, size * 2);
-            r = n == size ? (uint32_t)n : 0xFFFFFFFFu;
+                memcpy(G2H(buf), wide, size * 2);
+            result = length == size ? (uint32_t)length : 0xFFFFFFFFu;
         }
     } else {
-        size_t lim = count == 0xFFFFFFFFu ? size - 1 : (count < size - 1 ? count : size - 1), k = n < lim ? n : lim;
+        size_t limit = count == 0xFFFFFFFFu ? size - 1 : (count < size - 1 ? count : size - 1);
+        size_t copied = length < limit ? length : limit;
         if (buf && size) {
-            memcpy(G2H(buf), w, k * 2);
-            wr16(buf + 2 * (uint32_t)k, 0);
+            memcpy(G2H(buf), wide, copied * 2);
+            wr16(buf + 2 * (uint32_t)copied, 0);
         }
-        r = n > lim ? 0xFFFFFFFFu : (uint32_t)n;
+        result = length > limit ? 0xFFFFFFFFu : (uint32_t)length;
     }
-    free(w);
-    return r;
+    free(wide);
+    return result;
 }
 CSHIM(crt__vsnwprintf) {
-    char *s = wfmt(ARG(2), ARG(3));
-    uint32_t r = put_w(ARG(0), ARG(1), 0, s, 1);
-    free(s);
-    return r;
+    char *text = format_wide(ARG(2), ARG(3));
+    uint32_t result = put_w(ARG(0), ARG(1), 0, text, 1);
+    free(text);
+    return result;
 }
 CSHIM(crt__vsnwprintf_s) {
-    char *s = wfmt(ARG(3), ARG(4));
-    uint32_t r = put_w(ARG(0), ARG(1), ARG(2), s, 0);
-    free(s);
-    return r;
+    char *text = format_wide(ARG(3), ARG(4));
+    uint32_t result = put_w(ARG(0), ARG(1), ARG(2), text, 0);
+    free(text);
+    return result;
 }
 CSHIM(crt_swprintf_s) {
-    char *s = wfmt(ARG(2), VA_AT(3));
-    uint32_t r = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, s, 0);
-    free(s);
-    return r;
+    char *text = format_wide(ARG(2), VA_AT(3));
+    uint32_t result = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, text, 0);
+    free(text);
+    return result;
 }
 CSHIM(crt_wprintf) {
-    char *s = wfmt(ARG(0), VA_AT(1));
-    fputs(s, stdout);
-    free(s);
+    char *text = format_wide(ARG(0), VA_AT(1));
+    fputs(text, stdout);
+    free(text);
     return 0;
 }
 // scanf: the stack arguments after the format are the pointer array gscan expects.
@@ -1376,72 +1379,72 @@ CSHIM(crt_sscanf_s) {
     return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0);
 }
 CSHIM(crt_swscanf_s) {
-    size_t a = w_len(WSTR(0)), b = w_len(WSTR(1));
-    char *in = malloc(a * 4 + 1), *f = malloc(b * 4 + 1);
-    w_to_utf8(WSTR(0), in, a * 4 + 1);
-    w_to_utf8(WSTR(1), f, b * 4 + 1);
-    int r = gscan(in, f, VA_AT(2), 1);
-    free(in);
-    free(f);
-    return (uint32_t)r;
+    size_t input_length = w_len(WSTR(0)), format_length = w_len(WSTR(1));
+    char *input = malloc(input_length * 4 + 1), *format = malloc(format_length * 4 + 1);
+    w_to_utf8(WSTR(0), input, input_length * 4 + 1);
+    w_to_utf8(WSTR(1), format, format_length * 4 + 1);
+    int result = gscan(input, format, VA_AT(2), 1);
+    free(input);
+    free(format);
+    return (uint32_t)result;
 }
 // stdio on FILE handles
 CSHIM(crt_fputs) {
-    FILE *f = ffile(ARG(1));
-    return f ? (uint32_t)fputs(STR(0), f) : 0xFFFFFFFFu;
+    FILE *file = host_file(ARG(1));
+    return file ? (uint32_t)fputs(STR(0), file) : 0xFFFFFFFFu;
 }
 CSHIM(crt_fputc) {
-    FILE *f = ffile(ARG(1));
-    return f ? (uint32_t)fputc((int)ARG(0), f) : 0xFFFFFFFFu;
+    FILE *file = host_file(ARG(1));
+    return file ? (uint32_t)fputc((int)ARG(0), file) : 0xFFFFFFFFu;
 }
 CSHIM(crt_fwrite) {
-    FILE *f = ffile(ARG(3));
-    return f ? (uint32_t)fwrite(G2H(ARG(0)), ARG(1), ARG(2), f) : 0;
+    FILE *file = host_file(ARG(3));
+    return file ? (uint32_t)fwrite(G2H(ARG(0)), ARG(1), ARG(2), file) : 0;
 }
 CSHIM(crt_fflush) {
-    FILE *f = ARG(0) ? ffile(ARG(0)) : NULL;
-    return (uint32_t)fflush(f);
+    FILE *file = ARG(0) ? host_file(ARG(0)) : NULL;
+    return (uint32_t)fflush(file);
 }
 CSHIM(crt_fgets) {
-    FILE *f = ffile(ARG(2));
-    return f && fgets(G2H(ARG(0)), (int)ARG(1), f) ? ARG(0) : 0;
+    FILE *file = host_file(ARG(2));
+    return file && fgets(G2H(ARG(0)), (int)ARG(1), file) ? ARG(0) : 0;
 }
 CSHIM(crt_rewind) {
-    FILE *f = ffile(ARG(0));
-    if (f)
-        rewind(f);
+    FILE *file = host_file(ARG(0));
+    if (file)
+        rewind(file);
     return 0;
 }
 CSHIM(crt__wfopen_s) {   // (FILE **pf, const wchar_t *path, const wchar_t *mode)
     void I_crt_fopen(CPU *);
-    char p[1024], m[16];
-    w_to_utf8(WSTR(1), p, sizeof p);
-    w_to_utf8(WSTR(2), m, sizeof m);
-    uint32_t a[2] = { gstrdup(p), gstrdup(m) };
-    uint32_t f = crt_call(c, I_crt_fopen, 2, a);
-    gfree(a[0]);
-    gfree(a[1]);
+    char path[1024], mode[16];
+    w_to_utf8(WSTR(1), path, sizeof path);
+    w_to_utf8(WSTR(2), mode, sizeof mode);
+    uint32_t arguments[2] = { gstrdup(path), gstrdup(mode) };
+    uint32_t file = crt_call(c, I_crt_fopen, 2, arguments);
+    gfree(arguments[0]);
+    gfree(arguments[1]);
     if (ARG(0))
-        wr32(ARG(0), f);
-    return f ? 0 : 2;   // ENOENT
+        wr32(ARG(0), file);
+    return file ? 0 : 2;   // ENOENT
 }
 // low-level file descriptors: host fds, flags translated
-static int oflags(uint32_t w) {
-    int f = (w & 3) == 1 ? O_WRONLY : (w & 3) == 2 ? O_RDWR : O_RDONLY;
-    if (w & 0x8)
-        f |= O_APPEND;
-    if (w & 0x100)
-        f |= O_CREAT;
-    if (w & 0x200)
-        f |= O_TRUNC;
-    if (w & 0x400)
-        f |= O_EXCL;
-    return f;
+static int host_open_flags(uint32_t windows_flags) {
+    int flags = (windows_flags & 3) == 1 ? O_WRONLY : (windows_flags & 3) == 2 ? O_RDWR : O_RDONLY;
+    if (windows_flags & 0x8)
+        flags |= O_APPEND;
+    if (windows_flags & 0x100)
+        flags |= O_CREAT;
+    if (windows_flags & 0x200)
+        flags |= O_TRUNC;
+    if (windows_flags & 0x400)
+        flags |= O_EXCL;
+    return flags;
 }
 CSHIM(crt__open) {
-    char p[1024];
-    rt_host_path(STR(0), p, sizeof p);
-    return (uint32_t)open(p, oflags(ARG(1)), 0644);
+    char host_path[1024];
+    rt_host_path(STR(0), host_path, sizeof host_path);
+    return (uint32_t)open(host_path, host_open_flags(ARG(1)), 0644);
 }
 CSHIM(crt__close) {
     return (uint32_t)close((int)ARG(0));
@@ -1456,36 +1459,37 @@ CSHIM(crt__lseek) {
     return (uint32_t)lseek((int)ARG(0), (off_t)(int32_t)ARG(1), (int)ARG(2));
 }
 // stat structures (32-bit MSVC): _stat64i32 = 48 bytes (32-bit size), _stat64 = 56 bytes (64-bit size)
-static void put_stat(uint32_t b, const struct stat *st, int size64) {
-    memset(G2H(b), 0, size64 ? 56 : 48);
-    uint16_t mode = (S_ISDIR(st->st_mode) ? 0x4000 : 0x8000) | 0x100 | 0x80 | (S_ISDIR(st->st_mode) ? 0x40 : 0);
-    wr16(b + 6, mode);
-    wr16(b + 8, 1);
+static void put_stat(uint32_t guest_stat, const struct stat *host_stat, int size64) {
+    memset(G2H(guest_stat), 0, size64 ? 56 : 48);
+    uint16_t mode =
+        (S_ISDIR(host_stat->st_mode) ? 0x4000 : 0x8000) | 0x100 | 0x80 | (S_ISDIR(host_stat->st_mode) ? 0x40 : 0);
+    wr16(guest_stat + 6, mode);
+    wr16(guest_stat + 8, 1);
     if (size64) {
-        wr64(b + 24, (uint64_t)st->st_size);
-        wr64(b + 32, (uint64_t)st->st_atime);
-        wr64(b + 40, (uint64_t)st->st_mtime);
-        wr64(b + 48, (uint64_t)st->st_ctime);
+        wr64(guest_stat + 24, (uint64_t)host_stat->st_size);
+        wr64(guest_stat + 32, (uint64_t)host_stat->st_atime);
+        wr64(guest_stat + 40, (uint64_t)host_stat->st_mtime);
+        wr64(guest_stat + 48, (uint64_t)host_stat->st_ctime);
     } else {
-        wr32(b + 20, (uint32_t)st->st_size);
-        wr64(b + 24, (uint64_t)st->st_atime);
-        wr64(b + 32, (uint64_t)st->st_mtime);
-        wr64(b + 40, (uint64_t)st->st_ctime);
+        wr32(guest_stat + 20, (uint32_t)host_stat->st_size);
+        wr64(guest_stat + 24, (uint64_t)host_stat->st_atime);
+        wr64(guest_stat + 32, (uint64_t)host_stat->st_mtime);
+        wr64(guest_stat + 40, (uint64_t)host_stat->st_ctime);
     }
 }
-static uint32_t do_stat(const char *win, uint32_t b, int size64) {
-    char p[1024];
-    struct stat st;
-    rt_host_path(win, p, sizeof p);
-    if (stat(p, &st))
+static uint32_t do_stat(const char *windows_path, uint32_t guest_stat, int size64) {
+    char host_path[1024];
+    struct stat host_stat;
+    rt_host_path(windows_path, host_path, sizeof host_path);
+    if (stat(host_path, &host_stat))
         return 0xFFFFFFFFu;
-    put_stat(b, &st, size64);
+    put_stat(guest_stat, &host_stat, size64);
     return 0;
 }
-static uint32_t do_wstat(const uint16_t *w, uint32_t b, int size64) {
-    char a[1024];
-    w_to_utf8(w, a, sizeof a);
-    return do_stat(a, b, size64);
+static uint32_t do_wstat(const uint16_t *wide_path, uint32_t guest_stat, int size64) {
+    char path[1024];
+    w_to_utf8(wide_path, path, sizeof path);
+    return do_stat(path, guest_stat, size64);
 }
 CSHIM(crt__stat64i32) {
     return do_stat(STR(0), ARG(1), 0);
@@ -1497,10 +1501,10 @@ CSHIM(crt__wstat64) {
     return do_wstat(WSTR(0), ARG(1), 1);
 }
 CSHIM(crt__fstat64i32) {
-    struct stat st;
-    if (fstat((int)ARG(0), &st))
+    struct stat host_stat;
+    if (fstat((int)ARG(0), &host_stat))
         return 0xFFFFFFFFu;
-    put_stat(ARG(1), &st, 0);
+    put_stat(ARG(1), &host_stat, 0);
     return 0;
 }
 // the folder functions, through the same path mapping as the ANSI ones
@@ -1560,108 +1564,109 @@ CSHIM(crt__wutime64) {
 }
 // strings
 CSHIM(crt_strcpy_s) {
-    const char *s = STR(2);
-    size_t n = strlen(s);
-    if (n >= ARG(1)) {
+    const char *source = STR(2);
+    size_t length = strlen(source);
+    if (length >= ARG(1)) {
         if (ARG(1))
             wr8(ARG(0), 0);
         return 34;
     }
-    memcpy(G2H(ARG(0)), s, n + 1);
+    memcpy(G2H(ARG(0)), source, length + 1);
     return 0;
 }
 CSHIM(crt_strcat_s) {
-    char *d = G2H(ARG(0));
-    size_t a = strlen(d), n = strlen(STR(2));
-    if (a + n >= ARG(1))
+    char *destination = G2H(ARG(0));
+    size_t destination_length = strlen(destination), source_length = strlen(STR(2));
+    if (destination_length + source_length >= ARG(1))
         return 34;
-    memcpy(d + a, STR(2), n + 1);
+    memcpy(destination + destination_length, STR(2), source_length + 1);
     return 0;
 }
 CSHIM(crt_strncpy_s) {   // (dst, size, src, count); count _TRUNCATE (-1) truncates
-    const char *s = STR(2);
-    size_t n = strnlen(s, ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
-    if (n >= ARG(1)) {
+    const char *source = STR(2);
+    size_t length = strnlen(source, ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
+    if (length >= ARG(1)) {
         if (ARG(3) != 0xFFFFFFFFu) {
             if (ARG(1))
                 wr8(ARG(0), 0);
             return 34;
         }
-        n = ARG(1) - 1;
+        length = ARG(1) - 1;
     }
-    memcpy(G2H(ARG(0)), s, n);
-    wr8(ARG(0) + (uint32_t)n, 0);
-    return ARG(3) == 0xFFFFFFFFu && strlen(s) > n ? 80 : 0;
+    memcpy(G2H(ARG(0)), source, length);
+    wr8(ARG(0) + (uint32_t)length, 0);
+    return ARG(3) == 0xFFFFFFFFu && strlen(source) > length ? 80 : 0;
 }
-static size_t wnlen(const uint16_t *s, size_t m) {
-    size_t n = 0;
-    while (n < m && s[n])
-        n++;
-    return n;
+static size_t wide_length_bounded(const uint16_t *string, size_t limit) {
+    size_t length = 0;
+    while (length < limit && string[length])
+        length++;
+    return length;
 }
 CSHIM(crt_wcscpy_s) {
-    const uint16_t *s = WSTR(2);
-    size_t n = w_len(s);
-    if (n >= ARG(1)) {
+    const uint16_t *source = WSTR(2);
+    size_t length = w_len(source);
+    if (length >= ARG(1)) {
         if (ARG(1))
             wr16(ARG(0), 0);
         return 34;
     }
-    memcpy(G2H(ARG(0)), s, (n + 1) * 2);
+    memcpy(G2H(ARG(0)), source, (length + 1) * 2);
     return 0;
 }
 CSHIM(crt_wcscat_s) {
-    uint16_t *d = G2H(ARG(0));
-    size_t a = w_len(d), n = w_len(WSTR(2));
-    if (a + n >= ARG(1))
+    uint16_t *destination = G2H(ARG(0));
+    size_t destination_length = w_len(destination), source_length = w_len(WSTR(2));
+    if (destination_length + source_length >= ARG(1))
         return 34;
-    memcpy(d + a, WSTR(2), (n + 1) * 2);
+    memcpy(destination + destination_length, WSTR(2), (source_length + 1) * 2);
     return 0;
 }
 CSHIM(crt_wcsncpy_s) {
-    const uint16_t *s = WSTR(2);
-    size_t n = wnlen(s, ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
-    if (n >= ARG(1)) {
+    const uint16_t *source = WSTR(2);
+    size_t length = wide_length_bounded(source, ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
+    if (length >= ARG(1)) {
         if (ARG(3) != 0xFFFFFFFFu) {
             if (ARG(1))
                 wr16(ARG(0), 0);
             return 34;
         }
-        n = ARG(1) - 1;
+        length = ARG(1) - 1;
     }
-    memcpy(G2H(ARG(0)), s, n * 2);
-    wr16(ARG(0) + 2 * (uint32_t)n, 0);
+    memcpy(G2H(ARG(0)), source, length * 2);
+    wr16(ARG(0) + 2 * (uint32_t)length, 0);
     return 0;
 }
 CSHIM(crt_wcsncat_s) {   // (dst, size, src, count)
-    uint16_t *d = G2H(ARG(0));
-    size_t a = w_len(d), n = wnlen(WSTR(2), ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
-    if (a + n >= ARG(1)) {
+    uint16_t *destination = G2H(ARG(0));
+    size_t destination_length = w_len(destination);
+    size_t source_length = wide_length_bounded(WSTR(2), ARG(3) == 0xFFFFFFFFu ? ARG(1) : ARG(3));
+    if (destination_length + source_length >= ARG(1)) {
         if (ARG(3) != 0xFFFFFFFFu)
             return 34;
-        n = ARG(1) - 1 - a;
+        source_length = ARG(1) - 1 - destination_length;
     }
-    memcpy(d + a, WSTR(2), n * 2);
-    d[a + n] = 0;
+    memcpy(destination + destination_length, WSTR(2), source_length * 2);
+    destination[destination_length + source_length] = 0;
     return 0;
 }
 CSHIM(crt_strtok_s) {   // (str, delim, context)
-    char *s = ARG(0) ? (char *)G2H(ARG(0)) : (rd32(ARG(2)) ? (char *)G2H(rd32(ARG(2))) : NULL);
-    if (!s)
+    char *token = ARG(0) ? (char *)G2H(ARG(0)) : (rd32(ARG(2)) ? (char *)G2H(rd32(ARG(2))) : NULL);
+    if (!token)
         return 0;
-    const char *d = STR(1);
-    s += strspn(s, d);
-    if (!*s) {
+    const char *delimiters = STR(1);
+    token += strspn(token, delimiters);
+    if (!*token) {
         wr32(ARG(2), 0);
         return 0;
     }
-    char *e = s + strcspn(s, d);
-    if (*e) {
-        *e = 0;
-        wr32(ARG(2), hg(e + 1));
+    char *end = token + strcspn(token, delimiters);
+    if (*end) {
+        *end = 0;
+        wr32(ARG(2), hg(end + 1));
     } else
-        wr32(ARG(2), hg(e));
-    return hg(s);
+        wr32(ARG(2), hg(end));
+    return hg(token);
 }
 CSHIM(crt__strdup) {
     return ARG(0) ? gstrdup(STR(0)) : 0;
@@ -1673,37 +1678,37 @@ CSHIM(crt_strspn) {
     return (uint32_t)strspn(STR(0), STR(1));
 }
 CSHIM(crt_strerror) {
-    static uint32_t s[160];
-    uint32_t e = ARG(0) < 160 ? ARG(0) : 0;
-    if (!s[e])
-        s[e] = gstrdup(strerror((int)e));
-    return s[e];
+    static uint32_t messages[160];
+    uint32_t number = ARG(0) < 160 ? ARG(0) : 0;
+    if (!messages[number])
+        messages[number] = gstrdup(strerror((int)number));
+    return messages[number];
 }
 CSHIM(crt___sys_nerr) {
-    static uint32_t p;
-    if (!p) {
-        p = gcalloc(1, 4);
-        wr32(p, 43);
+    static uint32_t error_count;
+    if (!error_count) {
+        error_count = gcalloc(1, 4);
+        wr32(error_count, 43);
     }
-    return p;
+    return error_count;
 }
 CSHIM(crt__itoa_s) {   // (value, buf, size, radix)
-    char b[40];
-    int32_t v = (int32_t)ARG(0);
-    uint32_t r = ARG(3), u = (r == 10 && v < 0) ? (uint32_t)-v : (uint32_t)v;
-    int k = 0;
+    char reversed[40];
+    int32_t value = (int32_t)ARG(0);
+    uint32_t radix = ARG(3), magnitude = (radix == 10 && value < 0) ? (uint32_t)-value : (uint32_t)value;
+    int length = 0;
     do {
-        uint32_t d = u % r;
-        b[k++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
-        u /= r;
-    } while (u && k < 38);
-    if (r == 10 && v < 0)
-        b[k++] = '-';
-    if ((uint32_t)k >= ARG(2))
+        uint32_t digit = magnitude % radix;
+        reversed[length++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+        magnitude /= radix;
+    } while (magnitude && length < 38);
+    if (radix == 10 && value < 0)
+        reversed[length++] = '-';
+    if ((uint32_t)length >= ARG(2))
         return 34;
-    for (int i = 0; i < k; i++)
-        wr8(ARG(1) + (uint32_t)i, (uint8_t)b[k - 1 - i]);
-    wr8(ARG(1) + (uint32_t)k, 0);
+    for (int i = 0; i < length; i++)
+        wr8(ARG(1) + (uint32_t)i, (uint8_t)reversed[length - 1 - i]);
+    wr8(ARG(1) + (uint32_t)length, 0);
     return 0;
 }
 CSHIM(crt_getenv) {
@@ -1718,62 +1723,62 @@ CSHIM(crt_getenv_s) {
 }
 // wide strings
 CSHIM(crt_wcschr) {
-    const uint16_t *s = WSTR(0);
-    for (;; s++) {
-        if (*s == (uint16_t)ARG(1))
-            return hg(s);
-        if (!*s)
+    const uint16_t *string = WSTR(0);
+    for (;; string++) {
+        if (*string == (uint16_t)ARG(1))
+            return hg(string);
+        if (!*string)
             return 0;
     }
 }
 CSHIM(crt_wcsrchr) {
-    const uint16_t *s = WSTR(0), *r = NULL;
-    for (;; s++) {
-        if (*s == (uint16_t)ARG(1))
-            r = s;
-        if (!*s)
-            return hg(r);
+    const uint16_t *string = WSTR(0), *last = NULL;
+    for (;; string++) {
+        if (*string == (uint16_t)ARG(1))
+            last = string;
+        if (!*string)
+            return hg(last);
     }
 }
 CSHIM(crt_wcsncmp) {
-    const uint16_t *a = WSTR(0), *b = WSTR(1);
+    const uint16_t *first = WSTR(0), *second = WSTR(1);
     for (uint32_t i = 0; i < ARG(2); i++) {
-        if (a[i] != b[i])
-            return a[i] < b[i] ? 0xFFFFFFFFu : 1;
-        if (!a[i])
+        if (first[i] != second[i])
+            return first[i] < second[i] ? 0xFFFFFFFFu : 1;
+        if (!first[i])
             break;
     }
     return 0;
 }
-static uint16_t wlow(uint16_t ch) {
-    return ch < 128 ? (uint16_t)tolower(ch) : ch;
+static uint16_t wide_lower(uint16_t character) {
+    return character < 128 ? (uint16_t)tolower(character) : character;
 }
-static int32_t wicmp(const uint16_t *a, const uint16_t *b, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        uint16_t x = wlow(a[i]), y = wlow(b[i]);
-        if (x != y)
-            return x < y ? -1 : 1;
-        if (!x)
+static int32_t wide_compare_ignoring_case(const uint16_t *first, const uint16_t *second, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        uint16_t first_lower = wide_lower(first[i]), second_lower = wide_lower(second[i]);
+        if (first_lower != second_lower)
+            return first_lower < second_lower ? -1 : 1;
+        if (!first_lower)
             break;
     }
     return 0;
 }
 CSHIM(crt__wcsicmp) {
-    return (uint32_t)wicmp(WSTR(0), WSTR(1), (size_t)-1);
+    return (uint32_t)wide_compare_ignoring_case(WSTR(0), WSTR(1), (size_t)-1);
 }
 CSHIM(crt__wcsnicmp) {
-    return (uint32_t)wicmp(WSTR(0), WSTR(1), ARG(2));
+    return (uint32_t)wide_compare_ignoring_case(WSTR(0), WSTR(1), ARG(2));
 }
 CSHIM(crt__wcsicoll) {
-    return (uint32_t)wicmp(WSTR(0), WSTR(1), (size_t)-1);
+    return (uint32_t)wide_compare_ignoring_case(WSTR(0), WSTR(1), (size_t)-1);
 }
 CSHIM(crt_wcscoll) {
-    const uint16_t *a = WSTR(0), *b = WSTR(1);
-    while (*a && *a == *b) {
-        a++;
-        b++;
+    const uint16_t *first = WSTR(0), *second = WSTR(1);
+    while (*first && *first == *second) {
+        first++;
+        second++;
     }
-    return *a == *b ? 0 : *a < *b ? 0xFFFFFFFFu : 1;
+    return *first == *second ? 0 : *first < *second ? 0xFFFFFFFFu : 1;
 }
 // character classes (the C locale)
 #define CTYPE(name)                                                                                                    \
@@ -1797,88 +1802,88 @@ CSHIM(crt__ismbblead) {
 }
 // numbers
 RAWSHIM(crt_strtod) {
-    char *e;
-    double v = strtod(STR(0), &e);
+    char *end;
+    double value = strtod(STR(0), &end);
     if (ARG(1))
-        wr32(ARG(1), hg(e));
-    FPUSH(c, v);
+        wr32(ARG(1), hg(end));
+    FPUSH(c, value);
 }
 CSHIM(crt_strtoul) {
-    char *e;
-    unsigned long v = strtoul(STR(0), &e, (int)ARG(2));
+    char *end;
+    unsigned long value = strtoul(STR(0), &end, (int)ARG(2));
     if (ARG(1))
-        wr32(ARG(1), hg(e));
-    return (uint32_t)v;
+        wr32(ARG(1), hg(end));
+    return (uint32_t)value;
 }
 RAWSHIM(crt__strtoi64) {
-    char *e;
-    long long v = strtoll(STR(0), &e, (int)ARG(2));
+    char *end;
+    long long value = strtoll(STR(0), &end, (int)ARG(2));
     if (ARG(1))
-        wr32(ARG(1), hg(e));
-    c->eax = (uint32_t)v;
-    c->edx = (uint32_t)((uint64_t)v >> 32);
+        wr32(ARG(1), hg(end));
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)((uint64_t)value >> 32);
 }
 RAWSHIM(crt__strtoui64) {
-    char *e;
-    unsigned long long v = strtoull(STR(0), &e, (int)ARG(2));
+    char *end;
+    unsigned long long value = strtoull(STR(0), &end, (int)ARG(2));
     if (ARG(1))
-        wr32(ARG(1), hg(e));
-    c->eax = (uint32_t)v;
-    c->edx = (uint32_t)(v >> 32);
+        wr32(ARG(1), hg(end));
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)(value >> 32);
 }
-static char *w8(const uint16_t *w) {
-    size_t n = w ? w_len(w) : 0;
-    char *s = malloc(n * 4 + 1);
-    if (w)
-        w_to_utf8(w, s, n * 4 + 1);
+static char *utf8_copy_of_wide(const uint16_t *wide) {
+    size_t length = wide ? w_len(wide) : 0;
+    char *text = malloc(length * 4 + 1);
+    if (wide)
+        w_to_utf8(wide, text, length * 4 + 1);
     else
-        *s = 0;
-    return s;
+        *text = 0;
+    return text;
 }
 CSHIM(crt__wtoi) {
-    char *s = w8(WSTR(0));
-    int v = atoi(s);
-    free(s);
-    return (uint32_t)v;
+    char *text = utf8_copy_of_wide(WSTR(0));
+    int value = atoi(text);
+    free(text);
+    return (uint32_t)value;
 }
 RAWSHIM(crt__wtoi64) {
-    char *s = w8(WSTR(0));
-    long long v = atoll(s);
-    free(s);
-    c->eax = (uint32_t)v;
-    c->edx = (uint32_t)((uint64_t)v >> 32);
+    char *text = utf8_copy_of_wide(WSTR(0));
+    long long value = atoll(text);
+    free(text);
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)((uint64_t)value >> 32);
 }
 RAWSHIM(crt__wtof) {
-    char *s = w8(WSTR(0));
-    double v = atof(s);
-    free(s);
-    FPUSH(c, v);
+    char *text = utf8_copy_of_wide(WSTR(0));
+    double value = atof(text);
+    free(text);
+    FPUSH(c, value);
 }
 // wcsto*: the end pointer is counted in UTF-16 units (ASCII digits only, so bytes = units)
 CSHIM(crt_wcstoul) {
-    char *s = w8(WSTR(0)), *e;
-    unsigned long v = strtoul(s, &e, (int)ARG(2));
+    char *text = utf8_copy_of_wide(WSTR(0)), *end;
+    unsigned long value = strtoul(text, &end, (int)ARG(2));
     if (ARG(1))
-        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(e - s));
-    free(s);
-    return (uint32_t)v;
+        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(end - text));
+    free(text);
+    return (uint32_t)value;
 }
 RAWSHIM(crt_wcstod) {
-    char *s = w8(WSTR(0)), *e;
-    double v = strtod(s, &e);
+    char *text = utf8_copy_of_wide(WSTR(0)), *end;
+    double value = strtod(text, &end);
     if (ARG(1))
-        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(e - s));
-    free(s);
-    FPUSH(c, v);
+        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(end - text));
+    free(text);
+    FPUSH(c, value);
 }
 RAWSHIM(crt__wcstoui64) {
-    char *s = w8(WSTR(0)), *e;
-    unsigned long long v = strtoull(s, &e, (int)ARG(2));
+    char *text = utf8_copy_of_wide(WSTR(0)), *end;
+    unsigned long long value = strtoull(text, &end, (int)ARG(2));
     if (ARG(1))
-        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(e - s));
-    free(s);
-    c->eax = (uint32_t)v;
-    c->edx = (uint32_t)(v >> 32);
+        wr32(ARG(1), ARG(0) + 2 * (uint32_t)(end - text));
+    free(text);
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)(value >> 32);
 }
 CSHIM(crt_srand) {
     rand_state = ARG(0);
@@ -1886,26 +1891,26 @@ CSHIM(crt_srand) {
 }
 // math
 RAWSHIM(crt_frexp) {
-    int e;
-    double v = frexp(ARGD(0), &e);
+    int exponent;
+    double mantissa = frexp(ARGD(0), &exponent);
     if (ARG(2))
-        wr32(ARG(2), (uint32_t)e);
-    FPUSH(c, v);
+        wr32(ARG(2), (uint32_t)exponent);
+    FPUSH(c, mantissa);
 }
 RAWSHIM(crt_modf) {
-    double ip;
-    double v = modf(ARGD(0), &ip);
+    double integer_part;
+    double fraction = modf(ARGD(0), &integer_part);
     if (ARG(2)) {
-        uint64_t u;
-        memcpy(&u, &ip, 8);
-        wr64(ARG(2), u);
+        uint64_t bits;
+        memcpy(&bits, &integer_part, 8);
+        wr64(ARG(2), bits);
     }
-    FPUSH(c, v);
+    FPUSH(c, fraction);
 }
 CSHIM(crt__fpclass) {   // _FPCLASS_* bits
-    double x = ARGD(0);
-    int neg = signbit(x) != 0;
-    switch (fpclassify(x)) {
+    double value = ARGD(0);
+    int neg = signbit(value) != 0;
+    switch (fpclassify(value)) {
     case FP_NAN:
         return 2;
     case FP_INFINITE:
@@ -1944,12 +1949,12 @@ SSE2P(log, log(x))
 // clang-format on
 // aligned heap: over-allocate, keep the real block just below the aligned pointer
 CSHIM(crt__aligned_malloc) {
-    uint32_t a = ARG(1) < 4 ? 4 : ARG(1), p = gmalloc(ARG(0) + a + 4);
-    if (!p)
+    uint32_t alignment = ARG(1) < 4 ? 4 : ARG(1), block = gmalloc(ARG(0) + alignment + 4);
+    if (!block)
         return 0;
-    uint32_t r = (p + 4 + a - 1) & ~(a - 1);
-    wr32(r - 4, p);
-    return r;
+    uint32_t aligned = (block + 4 + alignment - 1) & ~(alignment - 1);
+    wr32(aligned - 4, block);
+    return aligned;
 }
 CSHIM(crt__aligned_free) {
     if (ARG(0))
@@ -1962,8 +1967,8 @@ CSHIM(crt_abort) {
 // threads: _beginthreadex has CreateThread's arguments in the same order
 CSHIM(crt__beginthreadex) {
     void I_kernel32_CreateThread(CPU *);
-    uint32_t a[6] = { ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5) };
-    return crt_call(c, I_kernel32_CreateThread, 6, a);
+    uint32_t arguments[6] = { ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5) };
+    return crt_call(c, I_kernel32_CreateThread, 6, arguments);
 }
 void rt_thread_exit_now(uint32_t code);   // kernel32.c: marks the thread's handle finished
 CSHIM(crt__endthreadex) {
@@ -1971,47 +1976,47 @@ CSHIM(crt__endthreadex) {
     return 0;
 }
 // time
-static void put_tm(uint32_t b, const struct tm *t) {
-    int v[9] = { t->tm_sec,  t->tm_min,  t->tm_hour, t->tm_mday, t->tm_mon,
-                 t->tm_year, t->tm_wday, t->tm_yday, t->tm_isdst };
+static void put_tm(uint32_t guest_tm, const struct tm *host_tm) {
+    int fields[9] = { host_tm->tm_sec,  host_tm->tm_min,  host_tm->tm_hour, host_tm->tm_mday, host_tm->tm_mon,
+                      host_tm->tm_year, host_tm->tm_wday, host_tm->tm_yday, host_tm->tm_isdst };
     for (int i = 0; i < 9; i++)
-        wr32(b + 4 * (uint32_t)i, (uint32_t)v[i]);
+        wr32(guest_tm + 4 * (uint32_t)i, (uint32_t)fields[i]);
 }
 CSHIM(crt__gmtime64) {
-    time_t s = (time_t)(int64_t)rd64(ARG(0));
-    struct tm t;
-    gmtime_r(&s, &t);
-    uint32_t b = tm_buf();
-    put_tm(b, &t);
-    return b;
+    time_t seconds = (time_t)(int64_t)rd64(ARG(0));
+    struct tm host_tm;
+    gmtime_r(&seconds, &host_tm);
+    uint32_t result = tm_buf();
+    put_tm(result, &host_tm);
+    return result;
 }
 CSHIM(crt__gmtime64_s) {
-    time_t s = (time_t)(int64_t)rd64(ARG(1));
-    struct tm t;
-    gmtime_r(&s, &t);
-    put_tm(ARG(0), &t);
+    time_t seconds = (time_t)(int64_t)rd64(ARG(1));
+    struct tm host_tm;
+    gmtime_r(&seconds, &host_tm);
+    put_tm(ARG(0), &host_tm);
     return 0;
 }
 CSHIM(crt__ftime64) {   // struct __timeb64 { __time64_t time; unsigned short millitm; short timezone, dstflag; }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    wr64(ARG(0), (uint64_t)ts.tv_sec);
-    wr16(ARG(0) + 8, (uint16_t)(ts.tv_nsec / 1000000));
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    wr64(ARG(0), (uint64_t)now.tv_sec);
+    wr16(ARG(0) + 8, (uint16_t)(now.tv_nsec / 1000000));
     wr16(ARG(0) + 10, 0);
     wr16(ARG(0) + 12, 0);
     return 0;
 }
-static uint32_t wtime_fmt(uint32_t buf, uint32_t n, const char *fmt) {
-    time_t s = time(NULL);
-    struct tm t;
-    localtime_r(&s, &t);
-    char b[16];
-    strftime(b, sizeof b, fmt, &t);
-    if (n < 9)
+static uint32_t wtime_fmt(uint32_t buf, uint32_t size, const char *fmt) {
+    time_t now = time(NULL);
+    struct tm local_tm;
+    localtime_r(&now, &local_tm);
+    char text[16];
+    strftime(text, sizeof text, fmt, &local_tm);
+    if (size < 9)
         return 34;
-    uint16_t w[16];
-    utf8_to_w(b, w, 16);
-    memcpy(G2H(buf), w, 18);
+    uint16_t wide[16];
+    utf8_to_w(text, wide, 16);
+    memcpy(G2H(buf), wide, 18);
     return 0;
 }
 CSHIM(crt__wstrtime_s) {
@@ -2041,136 +2046,148 @@ __thread RtEh *rt_eh_top;
 static uint32_t eh_funcinfo(uint32_t handler) {
     if (!handler || handler >= 0xFF000000u)
         return 0;
-    const uint8_t *p = G2H(handler);
+    const uint8_t *code = G2H(handler);
     for (int i = 0; i < 40; i++)
-        if (p[i] == 0xB8 && p[i + 5] == 0xE9) {
-            uint32_t fi;
-            memcpy(&fi, p + i + 1, 4);
-            if (fi && (rd32(fi) & 0xFFFFFFF0u) == 0x19930520u)
-                return fi;
+        if (code[i] == 0xB8 && code[i + 5] == 0xE9) {
+            uint32_t func_info;
+            memcpy(&func_info, code + i + 1, 4);
+            if (func_info && (rd32(func_info) & 0xFFFFFFF0u) == 0x19930520u)
+                return func_info;
         }
     return 0;
 }
 // a funclet: runs on the current stack with the frame's ebp
-static uint32_t eh_call(CPU *c, uint32_t fn, uint32_t ebp) {
-    uint32_t save = c->ebp;
+static uint32_t eh_call(CPU *c, uint32_t funclet, uint32_t ebp) {
+    uint32_t saved_ebp = c->ebp;
     c->ebp = ebp;
-    uint32_t r = guest_call(c, fn, 0, NULL);
-    c->ebp = save;
-    return r;
+    uint32_t result = guest_call(c, funclet, 0, NULL);
+    c->ebp = saved_ebp;
+    return result;
 }
-static void eh_unwind(CPU *c, uint32_t fi, uint32_t reg, int32_t target) {
-    uint32_t nstate = rd32(fi + 4), umap = rd32(fi + 8);
-    int32_t st = (int32_t)rd32(reg + 8);
-    for (int guard = 0; st != target && st >= 0 && (uint32_t)st < nstate && umap && guard < 4096; guard++) {
-        uint32_t action = rd32(umap + 8 * (uint32_t)st + 4);
-        st = (int32_t)rd32(umap + 8 * (uint32_t)st);
-        wr32(reg + 8, (uint32_t)st);
+static void eh_unwind(CPU *c, uint32_t func_info, uint32_t registration, int32_t target) {
+    uint32_t state_count = rd32(func_info + 4), unwind_map = rd32(func_info + 8);
+    int32_t state = (int32_t)rd32(registration + 8);
+    for (int guard = 0; state != target && state >= 0 && (uint32_t)state < state_count && unwind_map && guard < 4096;
+         guard++) {
+        uint32_t action = rd32(unwind_map + 8 * (uint32_t)state + 4);
+        state = (int32_t)rd32(unwind_map + 8 * (uint32_t)state);
+        wr32(registration + 8, (uint32_t)state);
         if (action)
-            eh_call(c, action, reg + 12);
+            eh_call(c, action, registration + 12);
     }
-    wr32(reg + 8, (uint32_t)st);
+    wr32(registration + 8, (uint32_t)state);
 }
 CSHIM(crt__CxxThrowException) {   // (object, ThrowInfo *{attributes, unwind fn, forward compat, CatchableTypeArray *})
     if (!(rt_game.features & RT_F_CXX_EH)) {   // off: as the translator's weak stub for an unimplemented import
-        static const char *imp;
-        if (!imp) {
-            imp = "MSVCR!_CxxThrowException";   // the "dll!name" the stub would pass
+        static const char *import_name;
+        if (!import_name) {
+            import_name = "MSVCR!_CxxThrowException";   // the "dll!name" the stub would pass
             for (int i = 0; i < ngimports; i++) {
-                const char *b = strchr(gimports[i].name, '!');
-                if (b && !strcmp(b + 1, "_CxxThrowException")) {
-                    imp = gimports[i].name;
+                const char *bang = strchr(gimports[i].name, '!');
+                if (bang && !strcmp(bang + 1, "_CxxThrowException")) {
+                    import_name = gimports[i].name;
                     break;
                 }
             }
         }
-        unimpl_import(c, imp);
+        unimpl_import(c, import_name);
         return c->eax;
     }
-    uint32_t obj = ARG(0), ti = ARG(1), from = rd32(c->esp);
+    uint32_t object = ARG(0), throw_info = ARG(1), from = rd32(c->esp);
     const char *type = "?";
-    uint32_t cta = ti ? rd32(ti + 12) : 0, ntypes = cta ? rd32(cta) : 0;
-    if (ntypes) {
-        uint32_t ct = rd32(cta + 4), td = ct ? rd32(ct + 4) : 0;
-        if (td)
-            type = G2H(td + 8);
+    uint32_t catchable_types = throw_info ? rd32(throw_info + 12) : 0;
+    uint32_t type_count = catchable_types ? rd32(catchable_types) : 0;
+    if (type_count) {
+        uint32_t catchable_type = rd32(catchable_types + 4);
+        uint32_t type_descriptor = catchable_type ? rd32(catchable_type + 4) : 0;
+        if (type_descriptor)
+            type = G2H(type_descriptor + 8);
     }
-    char msg[1024] = "";   // a thrown string (wchar_t * / char *, e.g. Unreal's appThrowf)
-    if (obj && (!strcmp(type, ".PA_W") || !strcmp(type, ".PB_W"))) {
-        uint32_t sp = rd32(obj);
-        size_t k = 0;
-        if (sp)
-            for (const uint16_t *w = G2H(sp); *w && k + 1 < sizeof msg; w++)
-                msg[k++] = *w < 0x80 ? (char)*w : '?';
-        msg[k] = 0;
-    } else if (obj && (!strcmp(type, ".PAD") || !strcmp(type, ".PBD"))) {
-        uint32_t sp = rd32(obj);
-        if (sp)
-            snprintf(msg, sizeof msg, "%s", (char *)G2H(sp));
+    char message[1024] = "";   // a thrown string (wchar_t * / char *, e.g. Unreal's appThrowf)
+    if (object && (!strcmp(type, ".PA_W") || !strcmp(type, ".PB_W"))) {
+        uint32_t string = rd32(object);
+        size_t length = 0;
+        if (string)
+            for (const uint16_t *character = G2H(string); *character && length + 1 < sizeof message; character++)
+                message[length++] = *character < 0x80 ? (char)*character : '?';
+        message[length] = 0;
+    } else if (object && (!strcmp(type, ".PAD") || !strcmp(type, ".PBD"))) {
+        uint32_t string = rd32(object);
+        if (string)
+            snprintf(message, sizeof message, "%s", (char *)G2H(string));
     }
     static int trace = -1;
     if (trace < 0)
         trace = getenv("RT_TRACE_EH") != NULL;
-    if (!ti) {
+    if (!throw_info) {
         guest_backtrace(c);
         rt_fatal("C++ rethrow (throw;) from 0x%x: not supported", from);
     }
-    for (uint32_t reg = rd32(c->fsbase); reg && reg != 0xFFFFFFFFu; reg = rd32(reg)) {
-        uint32_t fi = eh_funcinfo(rd32(reg + 4));
-        if (!fi)
+    for (uint32_t registration = rd32(c->fsbase); registration && registration != 0xFFFFFFFFu;
+         registration = rd32(registration)) {
+        uint32_t func_info = eh_funcinfo(rd32(registration + 4));
+        if (!func_info)
             continue;   // an SEH frame (__try): its filter would not take a C++ exception
-        int32_t state = (int32_t)rd32(reg + 8);
-        uint32_t ntry = rd32(fi + 12), tmap = rd32(fi + 16), ebp = reg + 12;
-        for (uint32_t k = 0; k < ntry && tmap; k++) {
-            uint32_t tb = tmap + 20 * k;
-            if (state < (int32_t)rd32(tb) || state > (int32_t)rd32(tb + 4))
+        int32_t state = (int32_t)rd32(registration + 8);
+        uint32_t try_count = rd32(func_info + 12), try_map = rd32(func_info + 16), ebp = registration + 12;
+        for (uint32_t try_index = 0; try_index < try_count && try_map; try_index++) {
+            uint32_t try_block = try_map + 20 * try_index;
+            if (state < (int32_t)rd32(try_block) || state > (int32_t)rd32(try_block + 4))
                 continue;
-            uint32_t ncatch = rd32(tb + 12), harr = rd32(tb + 16);
-            for (uint32_t j = 0; j < ncatch; j++) {
-                uint32_t h = harr + 16 * j, adj = rd32(h), htd = rd32(h + 4), disp = rd32(h + 8), fn = rd32(h + 12);
+            uint32_t catch_count = rd32(try_block + 12), handlers = rd32(try_block + 16);
+            for (uint32_t j = 0; j < catch_count; j++) {
+                uint32_t handler = handlers + 16 * j;
+                uint32_t adjectives = rd32(handler);
+                uint32_t handler_type = rd32(handler + 4);
+                uint32_t catch_object_offset = rd32(handler + 8);
+                uint32_t catch_funclet = rd32(handler + 12);
                 uint32_t match = 0;
-                int all = !htd || !*(const char *)G2H(htd + 8);
-                for (uint32_t q = 0; !all && q < ntypes; q++) {
-                    uint32_t ct = rd32(cta + 4 + 4 * q), td = ct ? rd32(ct + 4) : 0;
-                    if (td && (td == htd || !strcmp(G2H(td + 8), G2H(htd + 8)))) {
-                        match = ct;
+                int catches_all = !handler_type || !*(const char *)G2H(handler_type + 8);
+                for (uint32_t type_index = 0; !catches_all && type_index < type_count; type_index++) {
+                    uint32_t catchable_type = rd32(catchable_types + 4 + 4 * type_index);
+                    uint32_t type_descriptor = catchable_type ? rd32(catchable_type + 4) : 0;
+                    if (type_descriptor &&
+                        (type_descriptor == handler_type || !strcmp(G2H(type_descriptor + 8), G2H(handler_type + 8)))) {
+                        match = catchable_type;
                         break;
                     }
                 }
-                if (!all && !match)
+                if (!catches_all && !match)
                     continue;
                 // CatchableType: {properties, type, this displacement {mdisp, pdisp, vdisp}, size, copy ctor}
-                if (match && disp) {
-                    uint32_t src = obj + rd32(match + 8);
-                    if (adj & 8)
-                        wr32(ebp + disp, src);   // caught by reference
+                if (match && catch_object_offset) {
+                    uint32_t source = object + rd32(match + 8);
+                    if (adjectives & 8)
+                        wr32(ebp + catch_object_offset, source);   // caught by reference
                     else
-                        memmove(G2H(ebp + disp), G2H(src), rd32(match + 20));   // by value (bitwise)
+                        memmove(G2H(ebp + catch_object_offset), G2H(source), rd32(match + 20));   // by value (bitwise)
                 }
                 if (trace)
                     rt_log("[eh] %s%s%s thrown at 0x%x: caught by the frame at ebp 0x%x (state %d, handler 0x%x)", type,
-                           msg[0] ? ": " : "", msg, from, ebp, state, fn);
-                eh_unwind(c, fi, reg, (int32_t)rd32(tb));
-                wr32(reg + 8, rd32(tb + 4) + 1);   // the catch block's own state range starts after tryHigh
-                wr32(c->fsbase, reg);   // inner frames are gone
-                uint32_t cont = eh_call(c, fn, ebp);
-                RtEh *f = rt_eh_top;
-                while (f && f->esp <= reg)
-                    f = f->prev;   // the innermost wrapper whose call holds this registration
-                if (!f)
+                           message[0] ? ": " : "", message, from, ebp, state, catch_funclet);
+                eh_unwind(c, func_info, registration, (int32_t)rd32(try_block));
+                // the catch block's own state range starts after tryHigh
+                wr32(registration + 8, rd32(try_block + 4) + 1);
+                wr32(c->fsbase, registration);   // inner frames are gone
+                uint32_t continuation = eh_call(c, catch_funclet, ebp);
+                RtEh *frame = rt_eh_top;
+                while (frame && frame->esp <= registration)
+                    frame = frame->prev;   // the innermost wrapper whose call holds this registration
+                if (!frame)
                     rt_fatal("C++ exception (%s) caught at ebp 0x%x, but no host frame for it (thrown from 0x%x)", type,
                              ebp, from);
                 c->ebp = ebp;
                 c->esp = rd32(ebp - 0x10);
-                rt_eh_top = f;
-                f->cont = cont;
-                _longjmp(f->jb, 1);
+                rt_eh_top = frame;
+                frame->cont = continuation;
+                _longjmp(frame->jb, 1);
             }
         }
-        eh_unwind(c, fi, reg, -1);   // not caught here: this frame's objects are destroyed on the way out
+        // not caught here: this frame's objects are destroyed on the way out
+        eh_unwind(c, func_info, registration, -1);
     }
-    if (msg[0])
-        fprintf(stderr, "[crt] thrown message: %s\n", msg);
+    if (message[0])
+        fprintf(stderr, "[crt] thrown message: %s\n", message);
     guest_backtrace(c);
     rt_fatal("C++ exception thrown (%s) from 0x%x: no handler", type, from);
 }
@@ -2194,16 +2211,16 @@ CSHIM(crt___Xout_of_range_std__YAXPBD_Z) {
     rt_fatal("std::out_of_range: %s", STR(0) ? STR(0) : "?");
 }
 CSHIM(crt___Syserror_map_std__YAPBDH_Z) {
-    static uint32_t s;
-    if (!s)
-        s = gstrdup("unknown error");
-    return s;
+    static uint32_t message;
+    if (!message)
+        message = gstrdup("unknown error");
+    return message;
 }
 CSHIM(crt___Winerror_map_std__YAPBDH_Z) {
-    static uint32_t s;
-    if (!s)
-        s = gstrdup("unknown error");
-    return s;
+    static uint32_t message;
+    if (!message)
+        message = gstrdup("unknown error");
+    return message;
 }
 
 // ---------------- batch 7 (Blacklight: Retribution's DLLs): MSVCR90 / MSVCR100 ----------------
@@ -2248,77 +2265,77 @@ CSHIM(crt__chmod) {
 CSHIM(crt__setmode) {
     return 0x4000;   // previous mode: _O_TEXT
 }
-static uint32_t file_handle(FILE *f) {   // a host FILE* -> the guest's FILE value
-    if (!f)
+static uint32_t file_handle(FILE *file) {   // a host FILE* -> the guest's FILE value
+    if (!file)
         return 0;
     for (int i = 1; i < NFILES; i++)
         if (!files[i]) {
-            files[i] = f;
+            files[i] = file;
             return FILE_G(i);
         }
-    fclose(f);
+    fclose(file);
     return 0;
 }
 CSHIM(crt__fdopen) {
-    char m[16];
-    snprintf(m, sizeof m, "%s", STR(1));
-    for (char *q = m; *q; q++)
-        if (*q == 't')
-            *q = 'b';
-    return file_handle(fdopen((int)ARG(0), m));
+    char mode[16];
+    snprintf(mode, sizeof mode, "%s", STR(1));
+    for (char *cursor = mode; *cursor; cursor++)
+        if (*cursor == 't')
+            *cursor = 'b';
+    return file_handle(fdopen((int)ARG(0), mode));
 }
 CSHIM(crt__fileno) {
-    FILE *f = ffile(ARG(0));
-    return f ? (uint32_t)fileno(f) : 0xFFFFFFFFu;
+    FILE *file = host_file(ARG(0));
+    return file ? (uint32_t)fileno(file) : 0xFFFFFFFFu;
 }
 CSHIM(crt_feof) {
-    FILE *f = ffile(ARG(0));
-    return f ? (uint32_t)feof(f) : 0;
+    FILE *file = host_file(ARG(0));
+    return file ? (uint32_t)feof(file) : 0;
 }
 CSHIM(crt_ferror) {
-    FILE *f = ffile(ARG(0));
-    return f ? (uint32_t)ferror(f) : 0;
+    FILE *file = host_file(ARG(0));
+    return file ? (uint32_t)ferror(file) : 0;
 }
 CSHIM(crt__wfopen) {
     void I_crt_fopen(CPU *);
-    char p[1024], m[16];
-    w_to_utf8(WSTR(0), p, sizeof p);
-    w_to_utf8(WSTR(1), m, sizeof m);
-    uint32_t a[2] = { gstrdup(p), gstrdup(m) };
-    uint32_t f = crt_call(c, I_crt_fopen, 2, a);
-    gfree(a[0]);
-    gfree(a[1]);
-    return f;
+    char path[1024], mode[16];
+    w_to_utf8(WSTR(0), path, sizeof path);
+    w_to_utf8(WSTR(1), mode, sizeof mode);
+    uint32_t arguments[2] = { gstrdup(path), gstrdup(mode) };
+    uint32_t file = crt_call(c, I_crt_fopen, 2, arguments);
+    gfree(arguments[0]);
+    gfree(arguments[1]);
+    return file;
 }
 CSHIM(crt_vfprintf) {
-    FILE *f = ffile(ARG(0));
-    char *s = gfmt(STR(1), ARG(2), 0);
-    size_t n = strlen(s);
-    if (f)
-        fputs(s, f);
-    free(s);
-    return (uint32_t)n;
+    FILE *file = host_file(ARG(0));
+    char *text = gfmt(STR(1), ARG(2), 0);
+    size_t length = strlen(text);
+    if (file)
+        fputs(text, file);
+    free(text);
+    return (uint32_t)length;
 }
 // data exports (bound by rt_bind_crt_data*): the rest of what the DLL CRTs reach as variables
-void rt_bind_crt_data_tab(const GImport *im, int n) {
-    for (int i = 0; i < n && im[i].name; i++) {
-        const char *bang = strchr(im[i].name, '!');
-        if (!bang || strncasecmp(im[i].name, "msvcr", 5))
+void rt_bind_crt_data_tab(const GImport *imports, int count) {
+    for (int i = 0; i < count && imports[i].name; i++) {
+        const char *bang = strchr(imports[i].name, '!');
+        if (!bang || strncasecmp(imports[i].name, "msvcr", 5))
             continue;
-        const char *nm = bang + 1;
+        const char *name = bang + 1;
         uint32_t var = 0;
-        if (!strcmp(nm, "_acmdln")) {
+        if (!strcmp(name, "_acmdln")) {
             var = gcalloc(1, 4);
             wr32(var, gstrdup(rt_cmdline));
-        } else if (!strcmp(nm, "_commode") || !strcmp(nm, "_fmode") || !strcmp(nm, "_adjust_fdiv"))
+        } else if (!strcmp(name, "_commode") || !strcmp(name, "_fmode") || !strcmp(name, "_adjust_fdiv"))
             var = gcalloc(1, 4);
-        else if (!strcmp(nm, "_iob")) {
+        else if (!strcmp(name, "_iob")) {
             if (!iob)
                 iob = gcalloc(3, 32);
             var = iob;   // MSVCR90: FILE _iob[3]
         }
         if (var)
-            wr32(im[i].slot, var);
+            wr32(imports[i].slot, var);
     }
 }
 
@@ -2326,30 +2343,30 @@ void rt_bind_crt_data_tab(const GImport *im, int n) {
 // int_curr_symbol, currency_symbol, mon_decimal_point, mon_thousands_sep, mon_grouping, positive_sign, negative_sign),
 // eight chars (int_frac_digits .. n_sign_posn, CHAR_MAX = 127), then ten wchar_t * (_W_decimal_point ..).
 CSHIM(crt_localeconv) {
-    static uint32_t lc;
-    if (!lc) {
-        lc = gcalloc(1, 128);
+    static uint32_t conventions;
+    if (!conventions) {
+        conventions = gcalloc(1, 128);
         uint32_t dot = gstrdup("."), empty = gstrdup("");
         uint32_t wdot = gcalloc(2, 2), wempty = gcalloc(1, 2);
         wr16(wdot, '.');
         for (int i = 0; i < 10; i++)
-            wr32(lc + 4u * (uint32_t)i, i == 0 ? dot : empty);
+            wr32(conventions + 4u * (uint32_t)i, i == 0 ? dot : empty);
         for (int i = 0; i < 8; i++)
-            wr8(lc + 40 + (uint32_t)i, 127);
+            wr8(conventions + 40 + (uint32_t)i, 127);
         for (int i = 0; i < 10; i++)
-            wr32(lc + 48 + 4u * (uint32_t)i, i == 0 ? wdot : wempty);
+            wr32(conventions + 48 + 4u * (uint32_t)i, i == 0 ? wdot : wempty);
     }
-    return lc;
+    return conventions;
 }
 
 // ---------------- batch 3 (BLR Classic, Visual C++ 2008): MSVCR90 ----------------
 // What the 2008 runtime adds to the earlier batches: its startup (__p__fmode), the std::exception family MSVCP90
 // builds on, the locale queries MSVCP90's facets make, and a few older file and string functions.
 CSHIM(crt___p__fmode) {
-    static uint32_t p;
-    if (!p)
-        p = gcalloc(1, 4);
-    return p;
+    static uint32_t fmode;
+    if (!fmode)
+        fmode = gcalloc(1, 4);
+    return fmode;
 }
 CSHIM(crt__set_SSE2_enable) {
     return 1;
@@ -2383,15 +2400,15 @@ CSHIM(crt__realloc_crt) {
     return grealloc(ARG(0), ARG(1));
 }
 // std::exception {vtable, const char *what, int owns}; bad_cast derives from it with its own vtable
-static uint32_t exc_vt, badcast_vt;
+static uint32_t exception_vtable, bad_cast_vtable;
 static void exc_free(uint32_t self) {
     if (rd32(self + 8) && rd32(self + 4))
         gfree(rd32(self + 4));
     wr32(self + 4, 0);
     wr32(self + 8, 0);
 }
-static void exc_set(uint32_t self, uint32_t vt, uint32_t what, int copy) {
-    wr32(self, vt);
+static void exc_set(uint32_t self, uint32_t vtable, uint32_t what, int copy) {
+    wr32(self, vtable);
     if (copy && what) {
         wr32(self + 4, gstrdup((const char *)G2H(what)));
         wr32(self + 8, 1);
@@ -2404,8 +2421,8 @@ static void exc_what(CPU *c) {   // virtual const char *what() const (thiscall)
     static uint32_t unknown;
     if (!unknown)
         unknown = gstrdup("Unknown exception");
-    uint32_t w = rd32(c->ecx + 4);
-    c->eax = w ? w : unknown;
+    uint32_t what = rd32(c->ecx + 4);
+    c->eax = what ? what : unknown;
     c->esp += 4;
 }
 static void exc_vdtor(CPU *c) {   // virtual void *`scalar deleting destructor'(unsigned flags) (thiscall)
@@ -2416,28 +2433,28 @@ static void exc_vdtor(CPU *c) {   // virtual void *`scalar deleting destructor'(
     c->eax = self;
     c->esp += 8;
 }
-static uint32_t vt_of(uint32_t *vt) {
-    if (!*vt) {
-        *vt = gcalloc(2, 4);
-        wr32(*vt, rt_host_fn(exc_vdtor, "std::exception::~exception"));
-        wr32(*vt + 4, rt_host_fn(exc_what, "std::exception::what"));
+static uint32_t vtable_of(uint32_t *vtable) {
+    if (!*vtable) {
+        *vtable = gcalloc(2, 4);
+        wr32(*vtable, rt_host_fn(exc_vdtor, "std::exception::~exception"));
+        wr32(*vtable + 4, rt_host_fn(exc_what, "std::exception::what"));
     }
-    return *vt;
+    return *vtable;
 }
 SHIM(crt___0exception_std__QAE_XZ, 0) {
-    exc_set(c->ecx, vt_of(&exc_vt), 0, 0);
+    exc_set(c->ecx, vtable_of(&exception_vtable), 0, 0);
     return c->ecx;
 }
 SHIM(crt___0exception_std__QAE_ABQBD_Z, 1) {
-    exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0)), 1);
+    exc_set(c->ecx, vtable_of(&exception_vtable), rd32(ARG(0)), 1);
     return c->ecx;
 }
 SHIM(crt___0exception_std__QAE_ABQBDH_Z, 2) {
-    exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0)), 0);
+    exc_set(c->ecx, vtable_of(&exception_vtable), rd32(ARG(0)), 0);
     return c->ecx;
 }
 SHIM(crt___0exception_std__QAE_ABV01__Z, 1) {
-    exc_set(c->ecx, vt_of(&exc_vt), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0);
+    exc_set(c->ecx, vtable_of(&exception_vtable), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0);
     return c->ecx;
 }
 SHIM(crt___1exception_std__UAE_XZ, 0) {
@@ -2445,18 +2462,18 @@ SHIM(crt___1exception_std__UAE_XZ, 0) {
     return 0;
 }
 SHIM(crt__what_exception_std__UBEPBDXZ, 0) {
-    static uint32_t u;
-    if (!u)
-        u = gstrdup("Unknown exception");
-    uint32_t w = rd32(c->ecx + 4);
-    return w ? w : u;
+    static uint32_t unknown;
+    if (!unknown)
+        unknown = gstrdup("Unknown exception");
+    uint32_t what = rd32(c->ecx + 4);
+    return what ? what : unknown;
 }
 SHIM(crt___0bad_cast_std__QAE_PBD_Z, 1) {
-    exc_set(c->ecx, vt_of(&badcast_vt), ARG(0), 1);
+    exc_set(c->ecx, vtable_of(&bad_cast_vtable), ARG(0), 1);
     return c->ecx;
 }
 SHIM(crt___0bad_cast_std__QAE_ABV01__Z, 1) {
-    exc_set(c->ecx, vt_of(&badcast_vt), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0);
+    exc_set(c->ecx, vtable_of(&bad_cast_vtable), rd32(ARG(0) + 4), rd32(ARG(0) + 8) != 0);
     return c->ecx;
 }
 SHIM(crt___1bad_cast_std__UAE_XZ, 0) {
@@ -2470,24 +2487,25 @@ SHIM(crt___type_info_dtor_internal_method_type_info__QAEXXZ, 0) {
 // locator before the vtable gives the complete object and its class hierarchy; the target is the base whose type
 // descriptor matches (by pointer, else by decorated name)
 CSHIM(crt___RTDynamicCast) {
-    uint32_t obj = ARG(0), target = ARG(3);
-    if (!obj)
+    uint32_t object = ARG(0), target = ARG(3);
+    if (!object)
         return 0;
-    uint32_t col = rd32(rd32(obj) - 4);
-    if (!col)
+    uint32_t locator = rd32(rd32(object) - 4);
+    if (!locator)
         return 0;
-    uint32_t complete = obj - rd32(col + 4);
-    uint32_t chd = rd32(col + 16), n = rd32(chd + 8), arr = rd32(chd + 12);
-    const char *tname = (const char *)G2H(target + 8);
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t bcd = rd32(arr + 4 * i), td = rd32(bcd);
-        if (td != target && strcmp((const char *)G2H(td + 8), tname))
+    uint32_t complete = object - rd32(locator + 4);
+    uint32_t hierarchy = rd32(locator + 16), base_count = rd32(hierarchy + 8), base_array = rd32(hierarchy + 12);
+    const char *target_name = (const char *)G2H(target + 8);
+    for (uint32_t i = 0; i < base_count; i++) {
+        uint32_t base = rd32(base_array + 4 * i), type_descriptor = rd32(base);
+        if (type_descriptor != target && strcmp((const char *)G2H(type_descriptor + 8), target_name))
             continue;
-        int32_t mdisp = (int32_t)rd32(bcd + 8), pdisp = (int32_t)rd32(bcd + 12), vdisp = (int32_t)rd32(bcd + 16);
-        uint32_t r = complete + (uint32_t)mdisp;
+        int32_t mdisp = (int32_t)rd32(base + 8), pdisp = (int32_t)rd32(base + 12), vdisp = (int32_t)rd32(base + 16);
+        uint32_t result = complete + (uint32_t)mdisp;
         if (pdisp >= 0)
-            r = complete + (uint32_t)pdisp + rd32(rd32(complete + (uint32_t)pdisp) + (uint32_t)vdisp) + (uint32_t)mdisp;
-        return r;
+            result = complete + (uint32_t)pdisp + rd32(rd32(complete + (uint32_t)pdisp) + (uint32_t)vdisp) +
+                     (uint32_t)mdisp;
+        return result;
     }
     return 0;
 }
@@ -2499,10 +2517,10 @@ CSHIM(crt____lc_collate_cp_func) {
     return 1252;
 }
 CSHIM(crt____lc_handle_func) {
-    static uint32_t h;
-    if (!h)
-        h = gcalloc(6, 4);
-    return h;
+    static uint32_t locale_handles;
+    if (!locale_handles)
+        locale_handles = gcalloc(6, 4);
+    return locale_handles;
 }
 CSHIM(crt____mb_cur_max_func) {
     return 1;
@@ -2513,135 +2531,137 @@ CSHIM(crt____mb_cur_max_l_func) {
 // classification table for 0..255 (_UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 16, _CONTROL 32, _BLANK 64, _HEX 128,
 // alpha 0x100)
 CSHIM(crt___pctype_func) {
-    static uint32_t t;
-    if (!t) {
-        t = gcalloc(257, 2);
+    static uint32_t table;
+    if (!table) {
+        table = gcalloc(257, 2);
         for (int ch = 0; ch < 256; ch++) {
-            uint16_t f = 0;
+            uint16_t flags = 0;
             if (ch < 128) {
                 if (isupper(ch))
-                    f |= 0x101;
+                    flags |= 0x101;
                 if (islower(ch))
-                    f |= 0x102;
+                    flags |= 0x102;
                 if (isdigit(ch))
-                    f |= 4;
+                    flags |= 4;
                 if (isspace(ch))
-                    f |= 8;
+                    flags |= 8;
                 if (ispunct(ch))
-                    f |= 16;
+                    flags |= 16;
                 if (iscntrl(ch))
-                    f |= 32;
+                    flags |= 32;
                 if (ch == ' ' || ch == '\t')
-                    f |= 64;
+                    flags |= 64;
                 if (isxdigit(ch))
-                    f |= 128;
+                    flags |= 128;
             }
-            wr16(t + 2u * (uint32_t)ch, f);
+            wr16(table + 2u * (uint32_t)ch, flags);
         }
     }
-    return t;
+    return table;
 }
 CSHIM(crt__create_locale) {
-    uint32_t l = gcalloc(1, 8);
-    wr32(l, gcalloc(1, 0x100));
-    wr32(l + 4, gcalloc(1, 0x200));
-    return l;
+    uint32_t locale = gcalloc(1, 8);
+    wr32(locale, gcalloc(1, 0x100));
+    wr32(locale + 4, gcalloc(1, 0x200));
+    return locale;
 }
 CSHIM(crt__free_locale) {
     return 0;
 }
 CSHIM(crt_setlocale) {
-    static uint32_t cl;
-    if (!cl)
-        cl = gstrdup("C");
-    return cl;
+    static uint32_t c_locale_name;
+    if (!c_locale_name)
+        c_locale_name = gstrdup("C");
+    return c_locale_name;
 }
 static uint32_t map_case(uint32_t flags, uint32_t ch) {
     return (flags & 0x100) ? (uint32_t)tolower((int)ch) : (flags & 0x200) ? (uint32_t)toupper((int)ch) : ch;
 }
-// __crtLCMapStringA(locale, lcid, flags, src, n, dst, ndst, code page, error)
+// __crtLCMapStringA(locale, lcid, flags, src, length, dst, destination size, code page, error)
 CSHIM(crt___crtLCMapStringA) {
-    uint32_t flags = ARG(2), src = ARG(3), dst = ARG(5), nd = ARG(6);
-    int32_t n = (int32_t)ARG(4);
-    if (n < 0)
-        n = (int32_t)strlen((const char *)G2H(src)) + 1;
-    if (!nd)
-        return (uint32_t)n;
-    int32_t k = n < (int32_t)nd ? n : (int32_t)nd;
-    for (int32_t i = 0; i < k; i++)
+    uint32_t flags = ARG(2), src = ARG(3), dst = ARG(5), destination_size = ARG(6);
+    int32_t length = (int32_t)ARG(4);
+    if (length < 0)
+        length = (int32_t)strlen((const char *)G2H(src)) + 1;
+    if (!destination_size)
+        return (uint32_t)length;
+    int32_t count = length < (int32_t)destination_size ? length : (int32_t)destination_size;
+    for (int32_t i = 0; i < count; i++)
         wr8(dst + (uint32_t)i, (uint8_t)map_case(flags, rd8(src + (uint32_t)i)));
-    return (uint32_t)k;
+    return (uint32_t)count;
 }
-// __crtLCMapStringW(locale name or lcid, flags, src, n, dst, ndst)
+// __crtLCMapStringW(locale name or lcid, flags, src, length, dst, destination size)
 CSHIM(crt___crtLCMapStringW) {
-    uint32_t flags = ARG(1), src = ARG(2), dst = ARG(4), nd = ARG(5);
-    int32_t n = (int32_t)ARG(3);
-    if (n < 0)
-        n = (int32_t)w_len(G2H(src)) + 1;
-    if (!nd)
-        return (uint32_t)n;
-    int32_t k = n < (int32_t)nd ? n : (int32_t)nd;
-    for (int32_t i = 0; i < k; i++) {
+    uint32_t flags = ARG(1), src = ARG(2), dst = ARG(4), destination_size = ARG(5);
+    int32_t length = (int32_t)ARG(3);
+    if (length < 0)
+        length = (int32_t)w_len(G2H(src)) + 1;
+    if (!destination_size)
+        return (uint32_t)length;
+    int32_t count = length < (int32_t)destination_size ? length : (int32_t)destination_size;
+    for (int32_t i = 0; i < count; i++) {
         uint16_t ch = rd16(src + 2u * (uint32_t)i);
         wr16(dst + 2u * (uint32_t)i, ch < 128 ? (uint16_t)map_case(flags, ch) : ch);
     }
-    return (uint32_t)k;
+    return (uint32_t)count;
 }
-static uint32_t cmp3(int r) {
-    return r < 0 ? 1 : r > 0 ? 3 : 2;   // CSTR_LESS_THAN / EQUAL / GREATER_THAN
+static uint32_t compare_string_result(int difference) {
+    return difference < 0 ? 1 : difference > 0 ? 3 : 2;   // CSTR_LESS_THAN / EQUAL / GREATER_THAN
 }
-// __crtCompareStringA(locale, lcid, flags, s1, n1, s2, n2, code page)
+// __crtCompareStringA(locale, lcid, flags, left, left length, right, right length, code page)
 CSHIM(crt___crtCompareStringA) {
-    int32_t n1 = (int32_t)ARG(4), n2 = (int32_t)ARG(6);
-    const char *a = STR(3), *b = STR(5);
-    if (n1 < 0)
-        n1 = (int32_t)strlen(a);
-    if (n2 < 0)
-        n2 = (int32_t)strlen(b);
-    int r = (ARG(2) & 1) ? strncasecmp(a, b, (size_t)(n1 < n2 ? n1 : n2)) : memcmp(a, b, (size_t)(n1 < n2 ? n1 : n2));
-    return cmp3(r ? r : n1 - n2);
+    int32_t left_length = (int32_t)ARG(4), right_length = (int32_t)ARG(6);
+    const char *left = STR(3), *right = STR(5);
+    if (left_length < 0)
+        left_length = (int32_t)strlen(left);
+    if (right_length < 0)
+        right_length = (int32_t)strlen(right);
+    int difference = (ARG(2) & 1)
+                         ? strncasecmp(left, right, (size_t)(left_length < right_length ? left_length : right_length))
+                         : memcmp(left, right, (size_t)(left_length < right_length ? left_length : right_length));
+    return compare_string_result(difference ? difference : left_length - right_length);
 }
-// __crtCompareStringW(locale name or lcid, flags, s1, n1, s2, n2)
+// __crtCompareStringW(locale name or lcid, flags, left, left length, right, right length)
 CSHIM(crt___crtCompareStringW) {
-    int32_t n1 = (int32_t)ARG(3), n2 = (int32_t)ARG(5);
-    const uint16_t *a = WSTR(2), *b = WSTR(4);
-    if (n1 < 0)
-        n1 = (int32_t)w_len(a);
-    if (n2 < 0)
-        n2 = (int32_t)w_len(b);
-    for (int32_t i = 0; i < n1 && i < n2; i++)
-        if (a[i] != b[i])
-            return cmp3(a[i] < b[i] ? -1 : 1);
-    return cmp3(n1 - n2);
+    int32_t left_length = (int32_t)ARG(3), right_length = (int32_t)ARG(5);
+    const uint16_t *left = WSTR(2), *right = WSTR(4);
+    if (left_length < 0)
+        left_length = (int32_t)w_len(left);
+    if (right_length < 0)
+        right_length = (int32_t)w_len(right);
+    for (int32_t i = 0; i < left_length && i < right_length; i++)
+        if (left[i] != right[i])
+            return compare_string_result(left[i] < right[i] ? -1 : 1);
+    return compare_string_result(left_length - right_length);
 }
-// __crtGetStringTypeW(locale, info type, src, n, out types, code page, lcid): CT_CTYPE1 flags
+// __crtGetStringTypeW(locale, info type, src, length, out types, code page, lcid): CT_CTYPE1 flags
 CSHIM(crt___crtGetStringTypeW) {
     uint32_t src = ARG(2), out = ARG(4);
-    int32_t n = (int32_t)ARG(3);
-    if (n < 0)
-        n = (int32_t)w_len(G2H(src)) + 1;
-    for (int32_t i = 0; i < n; i++) {
-        uint16_t ch = rd16(src + 2u * (uint32_t)i), f = 0;
+    int32_t length = (int32_t)ARG(3);
+    if (length < 0)
+        length = (int32_t)w_len(G2H(src)) + 1;
+    for (int32_t i = 0; i < length; i++) {
+        uint16_t ch = rd16(src + 2u * (uint32_t)i), flags = 0;
         if (ch < 128) {
             if (isupper(ch))
-                f |= 0x101;
+                flags |= 0x101;
             if (islower(ch))
-                f |= 0x102;
+                flags |= 0x102;
             if (isdigit(ch))
-                f |= 4;
+                flags |= 4;
             if (isspace(ch))
-                f |= 8;
+                flags |= 8;
             if (ispunct(ch))
-                f |= 16;
+                flags |= 16;
             if (iscntrl(ch))
-                f |= 32;
+                flags |= 32;
             if (ch == ' ' || ch == '\t')
-                f |= 64;
+                flags |= 64;
             if (isxdigit(ch))
-                f |= 128;
+                flags |= 128;
         } else
-            f = 0x100;
-        wr16(out + 2u * (uint32_t)i, f);
+            flags = 0x100;
+        wr16(out + 2u * (uint32_t)i, flags);
     }
     return 1;
 }
@@ -2657,111 +2677,111 @@ CSHIM(crt__Gettnames) {
     return gcalloc(1, 0x200);
 }
 CSHIM(crt__Strftime) {   // (buf, size, format, struct tm *, time names)
-    struct tm t;
-    memset(&t, 0, sizeof t);
-    uint32_t g = ARG(3);
-    t.tm_sec = (int)rd32(g);
-    t.tm_min = (int)rd32(g + 4);
-    t.tm_hour = (int)rd32(g + 8);
-    t.tm_mday = (int)rd32(g + 12);
-    t.tm_mon = (int)rd32(g + 16);
-    t.tm_year = (int)rd32(g + 20);
-    t.tm_wday = (int)rd32(g + 24);
-    t.tm_yday = (int)rd32(g + 28);
-    return (uint32_t)strftime(G2H(ARG(0)), ARG(1), STR(2), &t);
+    struct tm host_tm;
+    memset(&host_tm, 0, sizeof host_tm);
+    uint32_t guest_tm = ARG(3);
+    host_tm.tm_sec = (int)rd32(guest_tm);
+    host_tm.tm_min = (int)rd32(guest_tm + 4);
+    host_tm.tm_hour = (int)rd32(guest_tm + 8);
+    host_tm.tm_mday = (int)rd32(guest_tm + 12);
+    host_tm.tm_mon = (int)rd32(guest_tm + 16);
+    host_tm.tm_year = (int)rd32(guest_tm + 20);
+    host_tm.tm_wday = (int)rd32(guest_tm + 24);
+    host_tm.tm_yday = (int)rd32(guest_tm + 28);
+    return (uint32_t)strftime(G2H(ARG(0)), ARG(1), STR(2), &host_tm);
 }
 // files
 CSHIM(crt__getcwd) {   // (buf, size): the game's current directory
     void I_kernel32_GetCurrentDirectoryA(CPU *);
-    uint32_t buf = ARG(0), n = ARG(1);
+    uint32_t buf = ARG(0), size = ARG(1);
     if (!buf) {
-        n = n ? n : 1024;
-        buf = gmalloc(n);
+        size = size ? size : 1024;
+        buf = gmalloc(size);
     }
-    uint32_t a[2] = { n, buf };
-    uint32_t len = crt_call(c, I_kernel32_GetCurrentDirectoryA, 2, a);
-    return len && len < n ? buf : 0;
+    uint32_t arguments[2] = { size, buf };
+    uint32_t len = crt_call(c, I_kernel32_GetCurrentDirectoryA, 2, arguments);
+    return len && len < size ? buf : 0;
 }
 CSHIM(crt__mkdir) {
-    char p[1024];
-    return (uint32_t)mkdir(rt_host_path(STR(0), p, sizeof p), 0755);
+    char host_path[1024];
+    return (uint32_t)mkdir(rt_host_path(STR(0), host_path, sizeof host_path), 0755);
 }
 CSHIM(crt__stat64) {
     return do_stat(STR(0), ARG(1), 1);
 }
 CSHIM(crt__fstat64) {
-    struct stat st;
-    if (fstat((int)ARG(0), &st))
+    struct stat host_stat;
+    if (fstat((int)ARG(0), &host_stat))
         return 0xFFFFFFFFu;
-    put_stat(ARG(1), &st, 1);
+    put_stat(ARG(1), &host_stat, 1);
     return 0;
 }
 CSHIM(crt__lseeki64) {
-    off_t r = lseek((int)ARG(0), (off_t)(int64_t)(ARG(1) | (uint64_t)ARG(2) << 32), (int)ARG(3));
-    c->edx = (uint32_t)((uint64_t)r >> 32);
-    return (uint32_t)r;
+    off_t offset = lseek((int)ARG(0), (off_t)(int64_t)(ARG(1) | (uint64_t)ARG(2) << 32), (int)ARG(3));
+    c->edx = (uint32_t)((uint64_t)offset >> 32);
+    return (uint32_t)offset;
 }
 CSHIM(crt_fopen_s) {   // (FILE **pf, path, mode) -> errno
     void I_crt_fopen(CPU *);
-    uint32_t a[2] = { ARG(1), ARG(2) };
-    uint32_t f = crt_call(c, I_crt_fopen, 2, a);
+    uint32_t arguments[2] = { ARG(1), ARG(2) };
+    uint32_t file = crt_call(c, I_crt_fopen, 2, arguments);
     if (ARG(0))
-        wr32(ARG(0), f);
-    return f ? 0 : 2;
+        wr32(ARG(0), file);
+    return file ? 0 : 2;
 }
 CSHIM(crt__wfsopen) {
     void I_crt__wfopen(CPU *);
-    uint32_t a[2] = { ARG(0), ARG(1) };
-    return crt_call(c, I_crt__wfopen, 2, a);
+    uint32_t arguments[2] = { ARG(0), ARG(1) };
+    return crt_call(c, I_crt__wfopen, 2, arguments);
 }
 CSHIM(crt_fgetc) {
-    FILE *f = ffile(ARG(0));
-    return f ? (uint32_t)fgetc(f) : 0xFFFFFFFFu;
+    FILE *file = host_file(ARG(0));
+    return file ? (uint32_t)fgetc(file) : 0xFFFFFFFFu;
 }
 CSHIM(crt_ungetc) {
-    FILE *f = ffile(ARG(1));
-    return f ? (uint32_t)ungetc((int)ARG(0), f) : 0xFFFFFFFFu;
+    FILE *file = host_file(ARG(1));
+    return file ? (uint32_t)ungetc((int)ARG(0), file) : 0xFFFFFFFFu;
 }
 CSHIM(crt_fgetwc) {
-    FILE *f = ffile(ARG(0));
-    if (!f)
+    FILE *file = host_file(ARG(0));
+    if (!file)
         return 0xFFFF;
-    int a = fgetc(f);
-    if (a == EOF)
+    int low = fgetc(file);
+    if (low == EOF)
         return 0xFFFF;
-    int b = fgetc(f);
-    return b == EOF ? 0xFFFF : (uint32_t)(a | b << 8);
+    int high = fgetc(file);
+    return high == EOF ? 0xFFFF : (uint32_t)(low | high << 8);
 }
 CSHIM(crt_fputwc) {
-    FILE *f = ffile(ARG(1));
-    if (!f)
+    FILE *file = host_file(ARG(1));
+    if (!file)
         return 0xFFFF;
-    fputc((int)(ARG(0) & 0xFF), f);
-    fputc((int)(ARG(0) >> 8 & 0xFF), f);
+    fputc((int)(ARG(0) & 0xFF), file);
+    fputc((int)(ARG(0) >> 8 & 0xFF), file);
     return ARG(0) & 0xFFFF;
 }
 CSHIM(crt_ungetwc) {
-    FILE *f = ffile(ARG(1));
-    if (!f)
+    FILE *file = host_file(ARG(1));
+    if (!file)
         return 0xFFFF;
-    fseeko(f, -2, SEEK_CUR);
+    fseeko(file, -2, SEEK_CUR);
     return ARG(0) & 0xFFFF;
 }
 CSHIM(crt_setvbuf) {
     return 0;
 }
 CSHIM(crt_fgetpos) {
-    FILE *f = ffile(ARG(0));
-    if (!f)
+    FILE *file = host_file(ARG(0));
+    if (!file)
         return 0xFFFFFFFFu;
-    wr64(ARG(1), (uint64_t)ftello(f));
+    wr64(ARG(1), (uint64_t)ftello(file));
     return 0;
 }
 CSHIM(crt_fsetpos) {
-    FILE *f = ffile(ARG(0));
-    if (!f)
+    FILE *file = host_file(ARG(0));
+    if (!file)
         return 0xFFFFFFFFu;
-    return (uint32_t)fseeko(f, (off_t)rd64(ARG(1)), SEEK_SET);
+    return (uint32_t)fseeko(file, (off_t)rd64(ARG(1)), SEEK_SET);
 }
 // strings and numbers
 CSHIM(crt_strlen) {
@@ -2771,11 +2791,11 @@ CSHIM(crt_wcslen) {
     return (uint32_t)w_len(WSTR(0));
 }
 CSHIM(crt_wcsnlen) {
-    uint32_t n = 0;
-    const uint16_t *s = WSTR(0);
-    while (n < ARG(1) && s[n])
-        n++;
-    return n;
+    uint32_t length = 0;
+    const uint16_t *string = WSTR(0);
+    while (length < ARG(1) && string[length])
+        length++;
+    return length;
 }
 CSHIM(crt_atol) {
     return (uint32_t)atol(STR(0));
@@ -2789,40 +2809,40 @@ CSHIM(crt_towupper) {
     return ch < 128 ? (uint32_t)toupper((int)ch) : ch;
 }
 CSHIM(crt__itoa) {   // (value, buf, radix)
-    char b[40];
-    int32_t v = (int32_t)ARG(0);
+    char text[40];
+    int32_t value = (int32_t)ARG(0);
     uint32_t radix = ARG(2);
     if (radix == 10)
-        snprintf(b, sizeof b, "%d", v);
+        snprintf(text, sizeof text, "%d", value);
     else {
-        uint32_t u = (uint32_t)v;
-        char t[40];
-        int k = 0;
+        uint32_t magnitude = (uint32_t)value;
+        char digits[40];
+        int count = 0;
         do {
-            t[k++] = "0123456789abcdefghijklmnopqrstuvwxyz"[u % radix];
-            u /= radix;
-        } while (u && k < 39);
-        for (int i = 0; i < k; i++)
-            b[i] = t[k - 1 - i];
-        b[k] = 0;
+            digits[count++] = "0123456789abcdefghijklmnopqrstuvwxyz"[magnitude % radix];
+            magnitude /= radix;
+        } while (magnitude && count < 39);
+        for (int i = 0; i < count; i++)
+            text[i] = digits[count - 1 - i];
+        text[count] = 0;
     }
-    memcpy(G2H(ARG(1)), b, strlen(b) + 1);
+    memcpy(G2H(ARG(1)), text, strlen(text) + 1);
     return ARG(1);
 }
 CSHIM(crt__ui64toa_s) {   // (value lo, hi, buf, size, radix)
-    uint64_t v = ARG(0) | (uint64_t)ARG(1) << 32;
+    uint64_t value = ARG(0) | (uint64_t)ARG(1) << 32;
     uint32_t radix = ARG(4);
-    char t[72];
-    int k = 0;
+    char digits[72];
+    int count = 0;
     do {
-        t[k++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % radix];
-        v /= radix;
-    } while (v && k < 70);
-    if ((uint32_t)k + 1 > ARG(3))
+        digits[count++] = "0123456789abcdefghijklmnopqrstuvwxyz"[value % radix];
+        value /= radix;
+    } while (value && count < 70);
+    if ((uint32_t)count + 1 > ARG(3))
         return 34;
-    for (int i = 0; i < k; i++)
-        wr8(ARG(2) + (uint32_t)i, (uint8_t)t[k - 1 - i]);
-    wr8(ARG(2) + (uint32_t)k, 0);
+    for (int i = 0; i < count; i++)
+        wr8(ARG(2) + (uint32_t)i, (uint8_t)digits[count - 1 - i]);
+    wr8(ARG(2) + (uint32_t)count, 0);
     return 0;
 }
 CSHIM(crt_memcpy_s) {
@@ -2840,18 +2860,18 @@ CSHIM(crt_memmove_s) {
     return 0;
 }
 CSHIM(crt_mbstowcs_s) {   // (size_t *converted, wchar_t *dst, size_t dst size, const char *src, size_t count)
-    const char *s = STR(3);
-    size_t n = strlen(s), lim = ARG(4) < n ? ARG(4) : n;
+    const char *source = STR(3);
+    size_t length = strlen(source), count = ARG(4) < length ? ARG(4) : length;
     if (ARG(1)) {
-        if (lim + 1 > ARG(2))
-            lim = ARG(2) ? ARG(2) - 1 : 0;
-        for (size_t i = 0; i < lim; i++)
-            wr16(ARG(1) + 2 * (uint32_t)i, (uint8_t)s[i]);
+        if (count + 1 > ARG(2))
+            count = ARG(2) ? ARG(2) - 1 : 0;
+        for (size_t i = 0; i < count; i++)
+            wr16(ARG(1) + 2 * (uint32_t)i, (uint8_t)source[i]);
         if (ARG(2))
-            wr16(ARG(1) + 2 * (uint32_t)lim, 0);
+            wr16(ARG(1) + 2 * (uint32_t)count, 0);
     }
     if (ARG(0))
-        wr32(ARG(0), (uint32_t)lim + 1);
+        wr32(ARG(0), (uint32_t)count + 1);
     return 0;
 }
 CSHIM(crt_rand_s) {
@@ -2860,22 +2880,22 @@ CSHIM(crt_rand_s) {
     return 0;
 }
 CSHIM(crt_vsprintf_s) {
-    char *s = gfmt(STR(2), ARG(3), 0);
-    uint32_t r = put_s(ARG(0), ARG(1), 0xFFFFFFFFu, s);
-    free(s);
-    return r;
+    char *text = gfmt(STR(2), ARG(3), 0);
+    uint32_t result = put_secure(ARG(0), ARG(1), 0xFFFFFFFFu, text);
+    free(text);
+    return result;
 }
 CSHIM(crt_vswprintf_s) {
-    char *s = wfmt(ARG(2), ARG(3));
-    uint32_t r = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, s, 0);
-    free(s);
-    return r;
+    char *text = format_wide(ARG(2), ARG(3));
+    uint32_t result = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, text, 0);
+    free(text);
+    return result;
 }
 CSHIM(crt__vswprintf_c_l) {
-    char *s = wfmt(ARG(2), ARG(4));
-    uint32_t r = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, s, 0);
-    free(s);
-    return r;
+    char *text = format_wide(ARG(2), ARG(4));
+    uint32_t result = put_w(ARG(0), ARG(1), 0xFFFFFFFFu, text, 0);
+    free(text);
+    return result;
 }
 // math: cdecl doubles in, result in st0
 RAWSHIM(crt_atan2) {
