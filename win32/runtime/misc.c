@@ -517,22 +517,6 @@ SHIM(user32_GetUserObjectInformationW, 5) {   // UOI_FLAGS: an interactive windo
     if (ARG(1) == 1 && ARG(3) >= 12) { wr32(ARG(2), 0); wr32(ARG(2) + 4, 0); wr32(ARG(2) + 8, 1); if (ARG(4)) wr32(ARG(4), 12); return 1; }
     if (ARG(4)) wr32(ARG(4), 0); return 0;
 }
-// CUDA runtime 4.1 (stdcall): no CUDA device, so PhysX keeps its CPU path. Kernel registration (done by
-// PhysXCore's static initializers) succeeds; everything else reports cudaErrorNoDevice (38).
-#define CUDA_NODEV(name, n) SHIM(cudart32_41_22_##name, n) { return 38; }
-SHIM(cudart32_41_22___cudaRegisterFatBinary, 1) { static uint32_t h; if (!h) h = gcalloc(1, 16); return h; }
-SHIM(cudart32_41_22___cudaUnregisterFatBinary, 1) { return 0; }
-SHIM(cudart32_41_22___cudaRegisterFunction, 10) { return 0; }
-SHIM(cudart32_41_22___cudaRegisterVar, 8) { return 0; }
-SHIM(cudart32_41_22___cudaRegisterTexture, 7) { return 0; }
-SHIM(cudart32_41_22_cudaGetLastError, 0) { return 38; }
-SHIM(cudart32_41_22_cudaGetErrorString, 1) { static uint32_t s; if (!s) s = gstrdup("no CUDA-capable device is detected"); return s; }
-SHIM(cudart32_41_22_cudaCreateChannelDesc, 6) { uint32_t r = ARG(0); if (r) memset(G2H(r), 0, 20); return r; }   // hidden result pointer first
-CUDA_NODEV(cudaBindTexture, 5) CUDA_NODEV(cudaConfigureCall, 8) CUDA_NODEV(cudaEventCreate, 1) CUDA_NODEV(cudaEventElapsedTime, 3)
-CUDA_NODEV(cudaEventQuery, 1) CUDA_NODEV(cudaEventRecord, 2) CUDA_NODEV(cudaEventSynchronize, 1) CUDA_NODEV(cudaFree, 1)
-CUDA_NODEV(cudaFreeHost, 1) CUDA_NODEV(cudaGetDeviceProperties, 2) CUDA_NODEV(cudaLaunch, 1) CUDA_NODEV(cudaMalloc, 2)
-CUDA_NODEV(cudaMallocHost, 2) CUDA_NODEV(cudaMemcpy, 4) CUDA_NODEV(cudaMemcpyAsync, 5) CUDA_NODEV(cudaMemcpyToSymbolAsync, 6)
-CUDA_NODEV(cudaMemset, 3) CUDA_NODEV(cudaSetupArgument, 3) CUDA_NODEV(cudaThreadSynchronize, 0) CUDA_NODEV(cudaUnbindTexture, 1)
 
 // ---------------- d3dx9_43 ----------------
 // D3DXMatrixInverse(D3DXMATRIX *out, float *determinant, const D3DXMATRIX *m) -> out, or NULL for a singular

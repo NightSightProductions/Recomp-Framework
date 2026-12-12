@@ -122,6 +122,10 @@ include $(W32)/sm3msl.mk
 include $(FW)/kosmickrisp/kosmickrisp.mk
 RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/w32/%.o,$(W32_RT_M)) \
            $(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP))
+# Stand-ins a game picks for Windows libraries a Mac doesn't have (runtime/optional/<name>.c): berkelium, cuda, nvtt,
+# teamspeak. Off by default: a game that defines these imports itself would link them twice.
+FW_OPTIONAL ?=
+RT_OBJ  += $(patsubst %,$(BUILD)/w32/optional/%.o,$(FW_OPTIONAL))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
 RT_OBJ  += $(BUILD)/w32/gamepad.o
 # the host's windows, and the screens and window placement of host/screen.h, which cocoa32.m is built on

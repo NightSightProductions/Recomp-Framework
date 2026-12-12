@@ -1,55 +1,8 @@
 // Libraries a game of the period links but can run without, answered the way a machine without them (or with
-// the feature off) would: an in-game browser that fails to start, voice chat that doesn't connect, movies that
-// don't open, no crash reporting. Every function here has its real argument count, so stdcall callers' stacks
-// stay balanced. Added for BLR Classic (Blacklight: Retribution v1.40).
+// the feature off) would: movies that don't open, images that don't load, no crash reporting, shaders that don't
+// compile at run time. Every function here has its real argument count, so stdcall callers' stacks stay balanced.
+// Libraries only one game links are in runtime/optional/ (FW_OPTIONAL in win32.mk).
 #include "rt32.h"
-
-// ---- Berkelium (Chromium in a DLL: the store and news pages) ----
-CSHIM(berkelium__init_Berkelium__YA_NU__WeakString__W_1__Z) { rt_log("[stubs] Berkelium::init: no browser"); return 0; }
-CSHIM(berkelium__update_Berkelium__YAXXZ) { return 0; }
-CSHIM(berkelium__destroy_Berkelium__YAXXZ) { return 0; }
-CSHIM(berkelium__create_Context_Berkelium__SAPAV12_XZ) { return 0; }
-CSHIM(berkelium__create_Window_Berkelium__SAPAV12_PBVContext_2__Z) { return 0; }
-SHIM(berkelium__destroy_Window_Berkelium__QAEXXZ, 0) { return 0; }
-
-// ---- TeamSpeak 3 client SDK (cdecl; unsigned int error codes, ERROR_ok = 0) ----
-#define TS3(name) CSHIM(ts3client_win32_ts3client_##name) { return 1; }   // ERROR_undefined
-TS3(allowWhispersFrom) TS3(createIdentity) TS3(destroyServerConnectionHandler) TS3(flushClientSelfUpdates)
-TS3(getChannelVariableAsString) TS3(getClientID) TS3(getClientLibVersion) TS3(getClientVariableAsString)
-TS3(getDefaultCaptureMode) TS3(getDefaultPlayBackMode) TS3(openCaptureDevice) TS3(openPlaybackDevice)
-TS3(requestMuteClients) TS3(requestUnmuteClients) TS3(setClientSelfVariableAsInt) TS3(setPlaybackConfigValue)
-TS3(setPreProcessorConfigValue) TS3(spawnNewServerConnectionHandler) TS3(startConnection) TS3(stopConnection)
-CSHIM(ts3client_win32_ts3client_initClientLib) { rt_log("[stubs] TeamSpeak: no voice chat"); return 1; }
-CSHIM(ts3client_win32_ts3client_destroyClientLib) { return 0; }
-CSHIM(ts3client_win32_ts3client_freeMemory) { return 0; }
-CSHIM(ts3client_win32_ts3client_getErrorMessage) {   // (code, char **message)
-    static uint32_t m; if (!m) m = gstrdup("voice chat is not available");
-    if (ARG(1)) wr32(ARG(1), m); return 0;
-}
-
-// ---- NVIDIA Texture Tools (thiscall classes with a private pointer): compression reports failure ----
-#define NVTT_CTOR(sym) SHIM(nvtt_##sym, 0) { wr32(c->ecx, 0); return c->ecx; }
-#define NVTT_VOID(sym, n) SHIM(nvtt_##sym, n) { return 0; }
-NVTT_CTOR(__0CompressionOptions_nvtt__QAE_XZ) NVTT_CTOR(__0Compressor_nvtt__QAE_XZ)
-NVTT_CTOR(__0InputOptions_nvtt__QAE_XZ) NVTT_CTOR(__0OutputOptions_nvtt__QAE_XZ)
-NVTT_VOID(__1CompressionOptions_nvtt__QAE_XZ, 0) NVTT_VOID(__1Compressor_nvtt__QAE_XZ, 0)
-NVTT_VOID(__1InputOptions_nvtt__QAE_XZ, 0) NVTT_VOID(__1OutputOptions_nvtt__QAE_XZ, 0)
-NVTT_VOID(_enableCudaAcceleration_Compressor_nvtt__QAEX_N_Z, 1)
-NVTT_VOID(_estimateSize_Compressor_nvtt__QBEHABUInputOptions_2_ABUCompressionOptions_2__Z, 2)
-NVTT_VOID(_process_Compressor_nvtt__QBE_NABUInputOptions_2_ABUCompressionOptions_2_ABUOutputOptions_2__Z, 3)
-NVTT_VOID(_setColorWeights_CompressionOptions_nvtt__QAEXMMMM_Z, 4)
-NVTT_VOID(_setErrorHandler_OutputOptions_nvtt__QAEXPAUErrorHandler_2__Z, 1)
-NVTT_VOID(_setFormat_CompressionOptions_nvtt__QAEXW4Format_2__Z, 1)
-NVTT_VOID(_setFormat_InputOptions_nvtt__QAEXW4InputFormat_2__Z, 1)
-NVTT_VOID(_setGamma_InputOptions_nvtt__QAEXMM_Z, 2)
-NVTT_VOID(_setMipmapData_InputOptions_nvtt__QAE_NPBXHHHHH_Z, 6)
-NVTT_VOID(_setMipmapGeneration_InputOptions_nvtt__QAEX_NH_Z, 2)
-NVTT_VOID(_setNormalMap_InputOptions_nvtt__QAEX_N_Z, 1)
-NVTT_VOID(_setOutputHandler_OutputOptions_nvtt__QAEXPAUOutputHandler_2__Z, 1)
-NVTT_VOID(_setOutputHeader_OutputOptions_nvtt__QAEX_N_Z, 1)
-NVTT_VOID(_setQuality_CompressionOptions_nvtt__QAEXW4Quality_2__Z, 1)
-NVTT_VOID(_setTextureLayout_InputOptions_nvtt__QAEXW4TextureType_2_HHH_Z, 4)
-NVTT_VOID(_setWrapMode_InputOptions_nvtt__QAEXW4WrapMode_2__Z, 1)
 
 // ---- Bink video (stdcall): no movie opens, so the game skips them ----
 SHIM(binkw32__BinkOpen_8, 2) { return 0; }
