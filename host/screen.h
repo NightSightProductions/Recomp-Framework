@@ -97,10 +97,16 @@ void host_window_bring_forward(HostWindow *window);
 void host_window_show_inactive(HostWindow *window);
 // The window in front, with the keyboard.
 void host_window_make_key(HostWindow *window);
+// The layer a window system made for a window (a CAMetalLayer on macOS) tagged as holding sRGB colours, so the system
+// converts them for the display.
+void host_layer_tag_srgb(void *layer);
 // The system's number for the window (screencapture -l takes it); 0 when it has none.
 int host_window_number(HostWindow *window);
 // The numbers of the app's windows that are shown, at most `max`; returns how many. Any thread.
 int host_visible_window_numbers(int *numbers, int max);
+// A PNG of the window with that system number, written to `path` (the system's screenshot tool, run without a shell, so
+// the path is taken as it is). Waits for it; returns its exit status, -1 when it couldn't be started. Any thread.
+int host_window_capture(int number, const char *path);
 
 // ---------------- the event being handled ----------------
 

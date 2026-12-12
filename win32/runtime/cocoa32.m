@@ -280,6 +280,24 @@ static int hud_key(Window *window, const HostKey *host_key) {
     return 1;
 }
 
+// RT_F2_WIN32_KEY_LPARAM: the left/right virtual keys too (GetKeyState(VK_LSHIFT) and friends)
+static void set_sided_modifier(uint8_t vk, uint8_t dik, int down) {
+    if (vk == VK_SHIFT)
+        rt_keys[dik == DIK_RSHIFT ? VK_RSHIFT : VK_LSHIFT] = (uint8_t)down;
+    else if (vk == VK_CONTROL)
+        rt_keys[dik == DIK_RCONTROL ? VK_RCONTROL : VK_LCONTROL] = (uint8_t)down;
+    else if (vk == VK_MENU)
+        rt_keys[dik == DIK_RMENU ? VK_RMENU : VK_LMENU] = (uint8_t)down;
+}
+// WM_KEYDOWN / WM_KEYUP's lParam bits 16-24: the Mac key code, or with RT_F2_WIN32_KEY_LPARAM the Windows scan code
+// (the DIK code is the set-1 scan code; codes >= 0x80 are "extended", bit 24). Games tell left from right
+// Shift/Ctrl/Alt by it (Unreal: MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX)); the Mac key code is wrong there (left Shift
+// is 0x38, which is Alt's scan code)
+static uint32_t key_scan_bits(uint16_t keycode, uint8_t dik) {
+    if (!(rt_game.features2 & RT_F2_WIN32_KEY_LPARAM))
+        return (uint32_t)keycode << 16;
+    return ((uint32_t)(dik & 0x7F) << 16) | (dik & 0x80 ? KEY_EXTENDED : 0);
+}
 static void key(Window *window, uint16_t keycode, int down) {
     uint8_t dik = dik_of(keycode);
     if (dik)
@@ -289,18 +307,10 @@ static void key(Window *window, uint16_t keycode, int down) {
         return;
     int repeat = down && rt_keys[vk];
     rt_keys[vk] = (uint8_t)down;
-    // the left/right virtual keys too (GetKeyState(VK_LSHIFT) and friends)
-    if (vk == VK_SHIFT)
-        rt_keys[dik == DIK_RSHIFT ? VK_RSHIFT : VK_LSHIFT] = (uint8_t)down;
-    else if (vk == VK_CONTROL)
-        rt_keys[dik == DIK_RCONTROL ? VK_RCONTROL : VK_LCONTROL] = (uint8_t)down;
-    else if (vk == VK_MENU)
-        rt_keys[dik == DIK_RMENU ? VK_RMENU : VK_LMENU] = (uint8_t)down;
-    // lParam bits 16-23: the Windows scan code (the DIK code is the set-1 scan code; codes >= 0x80 are "extended", bit
-    // 24). Games tell left from right Shift/Ctrl/Alt by it (Unreal: MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX)); the Mac
-    // key code must not go there (left Shift is 0x38, which is Alt's scan code)
-    uint32_t lparam = KEY_REPEAT_COUNT_ONE | ((uint32_t)(dik & 0x7F) << 16) | (dik & 0x80 ? KEY_EXTENDED : 0) |
-                      (repeat ? KEY_WAS_DOWN : 0) | (down ? 0 : KEY_RELEASE_BITS);
+    if (rt_game.features2 & RT_F2_WIN32_KEY_LPARAM)
+        set_sided_modifier(vk, dik, down);
+    uint32_t lparam = KEY_REPEAT_COUNT_ONE | key_scan_bits(keycode, dik) | (repeat ? KEY_WAS_DOWN : 0) |
+                      (down ? 0 : KEY_RELEASE_BITS);
     rt_post_message(window->hwnd, down ? WM_KEYDOWN : WM_KEYUP, vk, lparam);
 }
 // typed text: Windows turns key presses into WM_CHAR (TranslateMessage); games read chat and text boxes from those
@@ -415,8 +425,10 @@ static void mouse(Window *window, const HostMouseState *state, uint32_t message,
     rt_post_message(window->hwnd, WM_SETCURSOR, window->hwnd, HTCLIENT | (message << 16));
     rt_post_message(window->hwnd, message, 0, (uint32_t)(rt_mouse_x & 0xFFFF) | ((uint32_t)rt_mouse_y << 16));
 }
-// every button's drags count as motion
+// plain motion and left-button drags count as motion, with RT_F2_DRAG_MOTION every button's drags
 static void on_mouse_moved(void *context, double dx_points, double dy_points, const HostMouseState *state) {
+    if (!(rt_game.features2 & RT_F2_DRAG_MOTION) && state->drag > 0)
+        return;   // only plain motion and left-button drags count
     Window *window = context;
     // RT_F_MOUSE_PIXEL_DELTAS: deltas in the game's pixels (AppKit's are in points: x2 on a Retina screen), rounded at
     // any scale (on a 1x screen too: truncating drops slow, fractional moves)
@@ -809,11 +821,8 @@ static void setup_layer(CAMetalLayer *layer) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
     // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
-    if (feat(RT_F_SRGB_LAYER)) {
-        CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        layer.colorspace = color_space;
-        CGColorSpaceRelease(color_space);
-    }
+    if (feat(RT_F_SRGB_LAYER))
+        host_layer_tag_srgb((__bridge void *)layer);
     layer.framebufferOnly = NO;
     layer.maximumDrawableCount = 3;
 }
@@ -991,8 +1000,10 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
         }
         if (host_window_is_fullscreen(window->host) == (on != 0))
             return;
-        rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key);
-        if (on)   // centred on that display, no larger than it, before macOS fullscreen takes it there
+        if (rt_verbose)
+            rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key);
+        // centred on that display, no larger than it, before macOS fullscreen takes it there
+        if (on && (rt_game.features2 & RT_F2_FULLSCREEN_ON_DISPLAY))
             host_window_move_to_display(window->host, fullscreen_display(window));
         host_window_set_fullscreen(window->host, on);
         if (on && !rt_background() && feat(RT_F_BRING_FORWARD))
@@ -1187,22 +1198,6 @@ static void auto_until_load(unsigned short code, double every) {
         auto_until_load(code, every);
     });
 }
-// RT_TEST_FULLSCREEN_AT=<seconds> (debugging): toggles the game window's fullscreen then, and reports its layer
-static void test_fullscreen(double at) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        Window *window = first_window();
-        if (!window)
-            return;
-        layer_report(window, "before fullscreen");
-        host_window_set_fullscreen(window->host, !host_window_is_fullscreen(window->host));
-        HostWindow *host = window->host;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            Window *still_there = find_window_of_host(host);
-            if (still_there)
-                layer_report(still_there, "4 s later");
-        });
-    });
-}
 static void autokeys_start(void) {
     const char *until_load = getenv("RT_AUTO_UNTIL_LOAD");
     if (until_load) {
@@ -1231,9 +1226,6 @@ static void autokeys_start(void) {
         pthread_t thread;
         pthread_create(&thread, NULL, command_thread, NULL);
     }
-    const char *fullscreen_at = getenv("RT_TEST_FULLSCREEN_AT");
-    if (fullscreen_at)
-        test_fullscreen(atof(fullscreen_at));
 }
 // The mouse to x,y (the game's back-buffer pixels) in the game's main window, optionally clicked there (1 left, 2
 // right) after press_after seconds and released after release_after: the window messages and DirectInput state the
@@ -1333,10 +1325,9 @@ static void command_shot(const char *name) {
         Window *window = first_window();
         number = window ? host_window_number(window->host) : 0;
     });
-    char command[1200];
-    snprintf(command, sizeof command, "screencapture -x -o -l %d '%s/%s.png' 2>&1", number, dir && *dir ? dir : ".",
-             name);
-    int result = number ? system(command) : -1;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s.png", dir && *dir ? dir : ".", name);
+    int result = number ? host_window_capture(number, path) : -1;
     rt_log("[cmd] shot %s -> %d", name, result);
 }
 static void run_command(char *line) {
@@ -1461,15 +1452,14 @@ static void autokeys_schedule(const char *keys) {
 }
 
 // RT_SHOT_AT=5,20,60 (seconds after start), RT_SHOT_DIR=<folder>: saves a PNG of each of the game's own windows (and
-// only those: screencapture -l <window number>) at those times, for debugging what the game shows.
+// only those: host_window_capture) at those times, for debugging what the game shows.
 static void shoot_windows(unsigned at, const char *dir) {
     int numbers[64];
     int count = host_visible_window_numbers(numbers, 64);
     for (int index = 0; index < count; index++) {
-        char command[1024];
-        snprintf(command, sizeof command, "screencapture -x -o -l %d '%s/shot_%02us_w%d.png' 2>&1", numbers[index],
-                 dir && *dir ? dir : ".", at, index);
-        int result = system(command);
+        char path[1024];
+        snprintf(path, sizeof path, "%s/shot_%02us_w%d.png", dir && *dir ? dir : ".", at, index);
+        int result = host_window_capture(numbers[index], path);
         rt_log("[shot] %us: window %d -> shot_%02us_w%d.png (%d)", at, numbers[index], at, index, result);
     }
     if (!count)
@@ -1498,9 +1488,10 @@ static void *shot_thread(void *unused) {
 // ---- app ----
 // Coming back to the game: the window can become key before the app is active, when cursor_apply still declines to
 // hide and grab, and nothing applied it again (after Discord took focus the mouse stayed free, the game let go of it
-// on every button-up and lost the next press). It is applied when the app becomes active too.
+// on every button-up and lost the next press). With RT_F2_CURSOR_ON_ACTIVATE it is applied when the app becomes active
+// too.
 static void on_app_activated(int active) {
-    if (active)
+    if (active && (rt_game.features2 & RT_F2_CURSOR_ON_ACTIVATE))
         cursor_apply();
 }
 static const HostWindowNotices window_notices = {

@@ -79,8 +79,8 @@ void rt_dinput_queue_key_event(uint8_t dik, int down) {
     pthread_mutex_unlock(&key_mutex);
 }
 
-// ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..);
-// Unreal Engine 3 reads the mouse only this way. An event's time field holds its data. ----
+// ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..), with
+// RT_F2_DINPUT_MOUSE_BUFFER; Unreal Engine 3 reads the mouse only this way. An event's time field holds its data. ----
 #define MOUSE_EVENTS 1024
 static KeyEvent mouse_events[MOUSE_EVENTS];
 static int mouse_events_head;
@@ -93,6 +93,8 @@ static int trace_buttons(void) {
     return enabled;
 }
 static void mouse_event(uint32_t offset, uint32_t data) {
+    if (!(rt_game.features2 & RT_F2_DINPUT_MOUSE_BUFFER))
+        return;   // nothing reads the queue (GetDeviceData gives no mouse events)
     pthread_mutex_lock(&key_mutex);
     // motion on the same axis as the newest queued event adds to it (a game that reads the mouse through
     // GetDeviceState drains this queue rarely or never: Fallout: New Vegas); when full, the oldest event goes, so
@@ -294,7 +296,7 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *self, const ComMethod *m) {
         return DIERR_INVALIDPARAM;
     uint32_t want = rd32(count_addr);
     uint32_t got = 0;
-    if (device->kind == DEV_MOUSE) {
+    if (device->kind == DEV_MOUSE && (rt_game.features2 & RT_F2_DINPUT_MOUSE_BUFFER)) {
         wr32(count_addr, mouse_device_data(c, object_size, objects, want, flags));
         return DI_OK;
     }
@@ -414,7 +416,8 @@ static uint32_t di_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     }
     DiDev *device = calloc(1, sizeof *device);
     device->kind = kind;
-    rt_log("[dinput8] %s device created", kind == DEV_KEYBOARD ? "keyboard" : "mouse");
+    if (rt_verbose)
+        rt_log("[dinput8] %s device created", kind == DEV_KEYBOARD ? "keyboard" : "mouse");
     wr32(M(2), com_wrap(&device->base, &didev_cls));
     return DI_OK;
 }
