@@ -568,6 +568,8 @@ static uint64_t u_GetAuthSessionTicket(CPU *c, Call *call) {
     return ticket;
 }
 static uint64_t u_CancelAuthTicket(CPU *c, Call *call) {
+    if (!(rt_game.features & RT_F_STEAM_AUTH_TICKET))
+        return 0;   // off: no ticket was handed out
     if (client.online && client.CancelAuthTicket && A(0) != OFFLINE_AUTH_TICKET)
         client.CancelAuthTicket(client.user, A(0));
     return 0;
@@ -648,6 +650,18 @@ static const ImplRow impls[] = {
     { "ISteamUserStats", "UpdateAvgRateStat", ret1 },
 };
 
+// RT_F2_STEAM_INTERFACES: ISteamClient's methods (its GetISteam* calls return the interfaces) and the older SDK's
+// tables they hand out (the exact_only rows). Off, neither exists, as before: ISteamClient's methods return 0.
+static int steam_interfaces_on(void) {
+    return (rt_game.features2 & RT_F2_STEAM_INTERFACES) != 0;
+}
+static int impl_usable(const ImplRow *row) {
+    return steam_interfaces_on() || strcmp(row->iface, "ISteamClient") != 0;
+}
+static int table_usable(const SteamIface *table) {
+    return steam_interfaces_on() || !table->exact_only;
+}
+
 static void slot_call(CPU *c, uintptr_t context) {
     const SlotCtx *slot_ctx = (const SlotCtx *)context;
     const SteamSlot *slot = &slot_ctx->table->slots[slot_ctx->slot];
@@ -655,7 +669,8 @@ static void slot_call(CPU *c, uintptr_t context) {
     Impl fn = NULL;
     int found = 0;
     for (size_t i = 0; i < sizeof impls / sizeof *impls; i++)
-        if (!strcmp(impls[i].iface, slot_ctx->table->iface) && !strcmp(impls[i].method, slot->name)) {
+        if (!strcmp(impls[i].iface, slot_ctx->table->iface) && !strcmp(impls[i].method, slot->name) &&
+            impl_usable(&impls[i])) {
             fn = impls[i].fn;
             found = 1;
             break;
@@ -700,7 +715,7 @@ static void slot_call(CPU *c, uintptr_t context) {
 // find the table for a version string; a newer version of a known interface falls back to the newest we have
 static const SteamIface *find_iface(const char *version) {
     for (int i = 0; i < NSTEAM_IFACES; i++)
-        if (!strcasecmp(steam_ifaces[i].version, version))
+        if (!strcasecmp(steam_ifaces[i].version, version) && table_usable(&steam_ifaces[i]))
             return &steam_ifaces[i];
     // family match: same name without the trailing number ("SteamFriends018" -> "SteamFriends017"); exact_only rows
     // (older SDK versions added for one game) never match this way, so they don't change what other games get
@@ -804,7 +819,8 @@ CSHIM(steam_api_SteamInternal_CreateInterface) {
 }
 // callbacks the game registers (CCallbackBase objects): kept for when the client posts them; offline none fire
 CSHIM(steam_api_SteamAPI_RegisterCallback) {
-    rt_log("[steam] RegisterCallback(0x%x, %u)", ARG(0), ARG(1));
+    if (rt_verbose)
+        rt_log("[steam] RegisterCallback(0x%x, %u)", ARG(0), ARG(1));
     pthread_mutex_lock(&callbacks_mutex);
     if (ncallbacks < MAX_CALLBACKS) {
         callbacks[ncallbacks].object = ARG(0);
