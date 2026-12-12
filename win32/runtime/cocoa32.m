@@ -507,12 +507,12 @@ static void cursor_grab(int on) {
     if (off)
         return;
     Window *window = key_game_window();
-    int key_window_ours = window != NULL;
     if (on && !window) {   // not key (yet)
         window = visible_game_window();
         if (!window)
             on = 0;
     }
+    int key_window_ours = window != NULL;   // the visible window it falls back to counts as ours too
     if (on == cursor_grabbed)
         return;
     cursor_grabbed = on;
@@ -1503,8 +1503,6 @@ static void on_app_activated(int active) {
     if (active)
         cursor_apply();
 }
-// Quit (Cmd-Q) asks the game to close, as its window's close button does (WM_CLOSE), so it shuts down and saves the
-// way it does on Windows; a second Quit while it hasn't exited ends the process.
 static const HostWindowNotices window_notices = {
     .entered_fullscreen = on_entered_fullscreen,
     .leaving_fullscreen = on_leaving_fullscreen,
@@ -1513,6 +1511,8 @@ static const HostWindowNotices window_notices = {
     .will_move = on_will_move,
     .displays_changed = screens_changed,
 };
+// Quit (Cmd-Q) asks the game to close, as its window's close button does (WM_CLOSE), so it shuts down and saves the
+// way it does on Windows; a second Quit while it hasn't exited ends the process.
 static const HostApp app_setup = { .activated = on_app_activated, .second_quit_ends = 1, .fullscreen_menu_item = 1 };
 static void (*game_main)(void);
 #define GAME_THREAD_STACK_SIZE (256u << 20)   // translated frames are large; the guest recurses deeply at load
