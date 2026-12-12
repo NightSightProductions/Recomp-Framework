@@ -35,12 +35,40 @@ int rt_native_enabled(uint32_t address) {
 #include <math.h>
 #define ST0 (c->st[c->top & 7])
 #define ST1 (c->st[(c->top + 1) & 7])
-#define CRT1(name, expr) \
-    void N_crt_##name(CPU *c) { double x = ARGD(0); FPUSH(c, expr); } \
-    void N_crt_CI##name(CPU *c) { double x = ST0; ST0 = expr; }
-CRT1(sin, sin(x)) CRT1(cos, cos(x)) CRT1(tan, tan(x)) CRT1(asin, asin(x)) CRT1(acos, acos(x)) CRT1(atan, atan(x))
-CRT1(exp, exp(x)) CRT1(log, log(x)) CRT1(log10, log10(x)) CRT1(sqrt, sqrt(x))
-void N_crt_floor(CPU *c) { FPUSH(c, floor(ARGD(0))); }
-void N_crt_ceil(CPU *c) { FPUSH(c, ceil(ARGD(0))); }
-void N_crt_pow(CPU *c) { FPUSH(c, pow(ARGD(0), ARGD(2))); }
-void N_crt_CIpow(CPU *c) { double y = ST0, x = ST1; c->top = (c->top + 1) & 7; ST0 = pow(x, y); }
+// one math function of x: N_crt_<name> takes x as a double on the stack, N_crt_CI<name> in st0
+#define CRT_MATH_FUNCTION(name, expression)                                                                            \
+    void N_crt_##name(CPU *c) {                                                                                        \
+        double x = ARGD(0);                                                                                            \
+        FPUSH(c, expression);                                                                                          \
+    }                                                                                                                  \
+    void N_crt_CI##name(CPU *c) {                                                                                      \
+        double x = ST0;                                                                                                \
+        ST0 = expression;                                                                                              \
+    }
+CRT_MATH_FUNCTION(sin, sin(x))
+CRT_MATH_FUNCTION(cos, cos(x))
+CRT_MATH_FUNCTION(tan, tan(x))
+CRT_MATH_FUNCTION(asin, asin(x))
+CRT_MATH_FUNCTION(acos, acos(x))
+CRT_MATH_FUNCTION(atan, atan(x))
+CRT_MATH_FUNCTION(exp, exp(x))
+CRT_MATH_FUNCTION(log, log(x))
+CRT_MATH_FUNCTION(log10, log10(x))
+CRT_MATH_FUNCTION(sqrt, sqrt(x))
+
+void N_crt_floor(CPU *c) {
+    FPUSH(c, floor(ARGD(0)));
+}
+void N_crt_ceil(CPU *c) {
+    FPUSH(c, ceil(ARGD(0)));
+}
+void N_crt_pow(CPU *c) {
+    FPUSH(c, pow(ARGD(0), ARGD(2)));
+}
+// _CIpow: x in st1, y in st0; pops one and leaves x^y in st0
+void N_crt_CIpow(CPU *c) {
+    double y = ST0;
+    double x = ST1;
+    c->top = (c->top + 1) & 7;
+    ST0 = pow(x, y);
+}
