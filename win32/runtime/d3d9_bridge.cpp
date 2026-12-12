@@ -19,7 +19,6 @@
 // Backends: d3d9_metal.cpp (Direct3D 9 straight on Metal: no Vulkan), or DXVK, loaded by d3d9_dxvk.cpp in builds that
 // have it (D3D9_BACKEND=dxvk: DXVK unless RT_D3D9=metal). The bridge itself depends on no backend. A backend whose
 // locks return memory inside the guest window (d3d9_metal) is handed to the game as is: no staging copies.
-#include <time.h>
 #include <windows.h>
 #include <d3d9.h>
 #include <dlfcn.h>
@@ -246,65 +245,6 @@ void dump_shader(const char *kind, uint32_t guest_bytecode) {
 const int CREATE_VERTEX_SHADER_SLOT = 91;
 const int CREATE_PIXEL_SHADER_SLOT = 106;
 
-extern "C" void rt_note_present(void);   // rt32.c (RT_HITCH_TRACE)
-
-// RT_FRAME_LOG=<ms> (default 40): log every frame longer than that (with the shaders and textures created in it),
-// and a summary every 5 s: finds hitches
-struct FrameLog {
-    uint64_t last_present = 0;
-    uint64_t window_start = 0;
-    int frames = 0;
-    int slow = 0;
-    int shaders = 0;
-    int creates = 0;
-    double worst = 0;
-};
-const uint64_t FRAME_LOG_WINDOW_NS = 5000000000ull;
-void frame_log_present(FrameLog &log, double threshold_ms) {
-    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    if (log.last_present) {
-        double ms = (double)(now - log.last_present) / 1e6;
-        log.frames++;
-        if (ms > log.worst)
-            log.worst = ms;
-        if (ms > threshold_ms) {
-            log.slow++;
-            rt_log("[frame] %.0f ms (%d shaders, %d other resources created)", ms, log.shaders, log.creates);
-        }
-        if (now - log.window_start > FRAME_LOG_WINDOW_NS) {
-            rt_log("[frame] 5 s: %.1f fps, worst %.0f ms, %d over %.0f ms",
-                   log.frames / ((double)(now - log.window_start) / 1e9), log.worst, log.slow, threshold_ms);
-            log.window_start = now;
-            log.frames = 0;
-            log.slow = 0;
-            log.worst = 0;
-        }
-    } else
-        log.window_start = now;
-    log.last_present = now;
-    log.shaders = 0;
-    log.creates = 0;
-}
-void frame_log(const ComMethod *m) {
-    static int enabled = -1;
-    static double threshold_ms = 40;
-    if (enabled < 0) {
-        const char *env = getenv("RT_FRAME_LOG");
-        enabled = env != nullptr;
-        if (env && atof(env) > 0)
-            threshold_ms = atof(env);
-    }
-    if (!enabled)
-        return;
-    static FrameLog log;
-    if (m->vidx == CREATE_VERTEX_SHADER_SLOT || m->vidx == CREATE_PIXEL_SHADER_SLOT)
-        log.shaders++;
-    else if (m->name[0] == 'C' && !strncmp(m->name, "Create", 6))
-        log.creates++;
-    else if (!strcmp(m->name, "Present"))
-        frame_log_present(log, threshold_ms);
-}
-
 uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
     Wrap *wrapper = reinterpret_cast<Wrap *>(self);
     HostArg args[12] = { 0 };
@@ -319,9 +259,6 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
     int slot = 1;
     if (m->vidx == CREATE_VERTEX_SHADER_SLOT || m->vidx == CREATE_PIXEL_SHADER_SLOT)
         dump_shader(m->vidx == CREATE_VERTEX_SHADER_SLOT ? "vs" : "ps", M(1));
-    if (m->name[0] == 'P' && !strcmp(m->name, "Present"))
-        rt_note_present();
-    frame_log(m);
     for (const char *sig = m->sig; *sig; sig++, slot++) {
         uint32_t value = M(slot);
         switch (*sig) {

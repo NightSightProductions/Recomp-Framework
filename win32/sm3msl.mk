@@ -50,6 +50,8 @@ SHADER_INVARIANCE ?= 0
 # SM3_PP_FULL = 1: partial precision (_pp) converted at full precision (match the game's RT_F_PP_FULL). Off by default.
 SM3_PP_FULL ?= 0
 METAL_FLAGS ?= $(if $(filter 1,$(SHADER_INVARIANCE)),-fpreserve-invariance)
+# the runtime compiles the shaders it converts while the game runs the same way (mtl_render.m shader_compile_options)
+CFLAGS += $(if $(filter 1,$(SHADER_INVARIANCE)),-DRT_SHADER_INVARIANCE=1)
 shaders-msl: shaders-src
 	python3 $(W32)/tools/msl_batches.py $(SHADER_OUT) $(SHADER_OUT)/msl
 shaders: shaders-src

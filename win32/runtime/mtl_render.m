@@ -3,7 +3,6 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <MetalFX/MetalFX.h>
-#import <AppKit/NSScreen.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -12,6 +11,8 @@
 #include <stdlib.h>
 #include "rt32.h"
 #include "mtl_render.h"
+#include "host/process.h"
+#include "host/screen.h"
 
 id<MTLDevice> rt_metal_device(void);
 void *rt_window_layer(uint32_t hwnd);
@@ -156,8 +157,15 @@ static uint16_t count_consts(const char *msl, int is_vertex) {
 static int feat(uint32_t flag) {   // rt_game.features (rt32.h RT_F_*)
     return (rt_game.features & flag) != 0;
 }
-// the run-time shader cache folder, apart for each precision so a game that changes RT_F_PP_FULL never reads the other
-// kind. Full precision keeps the name it always had (FNV's caches, which were converted that way), 16-bit gets its own.
+static int feat2(uint32_t flag) {   // rt_game.features2 (rt32.h RT_F2_*)
+    return (rt_game.features2 & flag) != 0;
+}
+// The run-time shader cache folder. It was shader_cache_v2 until the converted vertex shaders started reading their
+// attribute scales as a float4 per input (sm3msl scale_inputs; a float each before, which scaled the z and w that
+// Metal fills in for a SHORT2): a shader cached under the old name has the old signature and would read the scales
+// wrongly, so the folder has a new name and those shaders are converted again. It is apart for each precision too, so
+// a game that changes RT_F_PP_FULL never reads the other kind: full precision is shader_cache_v4, 16-bit (the
+// default) shader_cache_v4_pp16.
 static void shader_cache_dir(char *dir, size_t size) {
     snprintf(dir, size, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "" : "_pp16");
 }
@@ -338,12 +346,16 @@ static id<MTLFunction> function_alpha(const Sm3ShaderInfo *shader, bool on) {
 // a shader the build didn't convert: SM3 -> MSL (sm3msl), compiled in the background, kept in <data dir>/shader_cache;
 // its bytecode also goes to <data dir>/shaders, so the next `make shaders` builds it into the metallib
 static NSMutableDictionary<NSString *, id<MTLLibrary>> *g_cache_libs;   // function name -> its cache library
-// D3D9 engines draw the same geometry with different vertex shaders and depth test EQUAL (multipass lighting):
-// positions must come out bit-identical, so [[invariant]] positions are honored (Metal ignores them otherwise).
-static MTLCompileOptions *invariant_options(void) {
-    MTLCompileOptions *o = [MTLCompileOptions new];
-    o.preserveInvariance = YES;
-    return o;
+// The options run-time shaders are compiled with. A game built with SHADER_INVARIANCE=1 (sm3msl.mk, which defines
+// RT_SHADER_INVARIANCE) draws the same geometry with different vertex shaders and depth test EQUAL (multipass
+// lighting): positions must come out bit-identical, so [[invariant]] positions are honoured, as in its offline build
+// (Metal ignores them otherwise).
+static MTLCompileOptions *shader_compile_options(void) {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+#ifdef RT_SHADER_INVARIANCE
+    options.preserveInvariance = YES;
+#endif
+    return options;
 }
 uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     uint32_t hash = sm3_hash(tokens, ntokens);
@@ -474,7 +486,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     }
     if (added)
         [device newLibraryWithSource:source
-                             options:invariant_options()
+                             options:shader_compile_options()
                    completionHandler:^(id<MTLLibrary> library, NSError *error) {
                        id<MTLFunction> compiled = [library newFunctionWithName:function_name];
                        if (!compiled)
@@ -1015,6 +1027,13 @@ int mtlr_fx_on = -1;
 static id<MTLFXSpatialScaler> fx;
 static id<MTLTexture> fx_out;
 static uint32_t fx_iw, fx_ih, fx_ow, fx_oh;
+// pixels per point of the main display (the first screen host_screens lists)
+static CGFloat main_screen_scale(void) {
+    HostScreen screen;
+    if (host_screens(&screen, 1) < 1)
+        return 1;
+    return screen.backing_scale;
+}
 // the size to present at: the window's pixels, fitted to the game's aspect (the game's own size when not upscaling)
 static CGSize fx_target(uint32_t w, uint32_t h) {
     // RT_F_METALFX_PRESENT turns it on by default; RT_METALFX=0/1 overrides either way
@@ -1025,7 +1044,7 @@ static CGSize fx_target(uint32_t w, uint32_t h) {
     if (!mtlr_fx_on || !layer)
         return CGSizeMake(w, h);
     extern float rt_cocoa_win_scale, rt_cocoa_panel_ratio;   // cocoa32.m: the game window's screen
-    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : NSScreen.mainScreen.backingScaleFactor;
+    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : main_screen_scale();
     if (scale < 1)
         scale = 1;
     CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
@@ -1316,8 +1335,7 @@ static const char *motion_src =
 // most: d3d9_metal.cpp (mark_skin) sets stencil bit 0x80 of the scene's depth where skinned meshes were drawn, and the
 // kernel marks those pixels, and any within RT_TAA_REACTIVE_RADIUS pixels (default 6: the trail behind something
 // moving), at strength RT_TAA_REACTIVE_VALUE (default 0.8). The first-person arms and weapon (fp) are left out.
-// RT_TAA_REACTIVE=0: no mask. RT_TAA_REACTIVE_STATS: the share of pixels marked, logged, and the mask written to
-// RT_SHOT_DIR/react_<n>.pgm every 120 frames (debugging: it waits for the GPU each frame).
+// RT_TAA_REACTIVE=0: no mask.
 // (Tried first: comparing each pixel's distance with last frame's. Thin static things (fences, wires) got marked while
 // the camera turned, and someone walking across the view keeps nearly the same distance, so only their edges showed.)
 static const char *motion_cam_src =
@@ -1330,8 +1348,7 @@ static const char *motion_cam_src =
     "                   texture2d<uint, access::read> stn [[texture(4)]], constant Cam &k [[buffer(0)]],\n"
     "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], constant uint "
     "&mask_on [[buffer(3)]],\n"
-    "                   constant float &rval [[buffer(4)]], constant int &rad [[buffer(5)]], device atomic_uint *cnt "
-    "[[buffer(6)]],\n"
+    "                   constant float &rval [[buffer(4)]], constant int &rad [[buffer(5)]],\n"
     "                   uint2 p [[thread_position_in_grid]]) {\n"
     "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
     "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
@@ -1346,7 +1363,7 @@ static const char *motion_cam_src =
     "            int2 s = clamp(qi + int2(round(float2(cos(a), sin(a)) * float(rad))), int2(0), lim);\n"
     "            hit = (stn.read(uint2(s)).r & 0x80u) != 0;\n"
     "        }\n"
-    "        if (hit) { m = half(rval); atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed); }\n"
+    "        if (hit) m = half(rval);\n"
     "    }\n"
     "    react.write(half4(m, 0, 0, 0), p);\n"
     "    float z = dep.read(q);\n"
@@ -1372,7 +1389,6 @@ static id<MTLTexture> tfx_react;
 static int tfx_reactive = -1;
 const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene_upscale: 33 floats (see motion_cam_src)
 static void scratch_depth_is_read(MtlTex t);
-float mtlr_mv_sign = 1;   // debugging: the motion vectors' sign as MetalFX reads them (d3d9_metal.cpp taa.cfg mvsign)
 // the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
 float mvj_x, mvj_y;
 // Scalers for configurations the scene left, kept for when it comes back. A game can alternate between two (FNV draws
@@ -1630,56 +1646,6 @@ scaler_ready:
             dummy_react = [device newTextureWithDescriptor:x];
         }
         int react_on = by_cam && tfx_react && stn_view;
-        // RT_TAA_REACTIVE_STATS (debugging): the share of pixels the previous frame's mask marked, every 120 frames, and
-        // the mask itself to RT_SHOT_DIR/react_<n>.pgm. Waits for the GPU, before this frame's encoders.
-        static id<MTLBuffer> react_cnt;
-        static int stats = -1, frames, counted;
-        static uint64_t marked, seen;
-        if (stats < 0)
-            stats = getenv("RT_TAA_REACTIVE_STATS") != NULL;
-        if (!react_cnt)
-            react_cnt = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        if (stats && counted) {
-            mtlr_wait_idle();
-            ensure_command_buffer();
-            end_encoder();
-            marked += *(uint32_t *)react_cnt.contents;
-            seen += (uint64_t)iw * ih;
-            if (++frames % 120 == 0) {
-                rt_log("[mtl] reactive mask: %.2f%% of pixels over the last 120 frames",
-                       seen ? 100.0 * (double)marked / (double)seen : 0.0);
-                marked = seen = 0;
-            }
-            if (frames % 120 == 1 && getenv("RT_SHOT_DIR")) {
-                static int dumps;
-                id<MTLBuffer> rb = [device newBufferWithLength:(NSUInteger)iw * ih
-                                                       options:MTLResourceStorageModeShared];
-                id<MTLBlitCommandEncoder> be = [command_buffer blitCommandEncoder];
-                [be copyFromTexture:tfx_react
-                                 sourceSlice:0
-                                 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(iw, ih, 1)
-                                    toBuffer:rb
-                           destinationOffset:0
-                      destinationBytesPerRow:iw
-                    destinationBytesPerImage:(NSUInteger)iw * ih];
-                [be endEncoding];
-                mtlr_wait_idle();
-                ensure_command_buffer();
-                end_encoder();
-                char path[1200];
-                snprintf(path, sizeof path, "%s/react_%02d.pgm", getenv("RT_SHOT_DIR"), dumps++);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fprintf(f, "P5\n%u %u\n255\n", iw, ih);
-                    fwrite(rb.contents, 1, (size_t)iw * ih, f);
-                    fclose(f);
-                }
-            }
-        }
-        *(uint32_t *)react_cnt.contents = 0;
-        counted = react_on;
         id<MTLComputeCommandEncoder> ce = [command_buffer computeCommandEncoder];
         [ce setComputePipelineState:by_cam ? motion_cam_pso : motion_pso];
         uint32_t has_fp = zf && zf->tex ? 1 : 0;
@@ -1710,7 +1676,6 @@ scaler_ready:
             [ce setBytes:&mask_on length:4 atIndex:3];
             [ce setBytes:&rval length:4 atIndex:4];
             [ce setBytes:&rad length:4 atIndex:5];
-            [ce setBuffer:react_cnt offset:0 atIndex:6];
         }
         [ce dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [ce endEncoding];
@@ -1722,8 +1687,8 @@ scaler_ready:
         tfx.outputTexture = out;
         tfx.inputContentWidth = iw;
         tfx.inputContentHeight = ih;
-        tfx.motionVectorScaleX = mtlr_mv_sign * (float)iw;
-        tfx.motionVectorScaleY = mtlr_mv_sign * (float)ih;
+        tfx.motionVectorScaleX = (float)iw;
+        tfx.motionVectorScaleY = (float)ih;
         tfx.jitterOffsetX = jx;
         tfx.jitterOffsetY = jy;
         tfx.depthReversed = NO;
@@ -2303,6 +2268,13 @@ static int pso_async(const PsoKey *key) {
     });
     return 1;
 }
+// a pipeline keyed with a constant-step stream (rate 0xFF: RT_F2_METAL_CONSTANT_STREAMS)
+static int has_constant_stream(const PsoKey *key) {
+    for (int stream = 0; stream < 15; stream++)
+        if (key->rates[stream] == 0xFF)
+            return 1;
+    return 0;
+}
 void mtlr_prewarm(void) {
     if (!active)
         return;
@@ -2327,6 +2299,10 @@ void mtlr_prewarm(void) {
             skipped++;
             continue;
         }
+        if (!feat2(RT_F2_METAL_CONSTANT_STREAMS) && has_constant_stream(&record.key)) {
+            skipped++;   // recorded with RT_F2_METAL_CONSTANT_STREAMS on: a draw without it never asks for this one
+            continue;
+        }
         PsoKey key = record.key;
         key.layout = record.count ? mtlr_vertex_layout(record.elements, record.count) : 0;
         if (archive_fresh)
@@ -2347,49 +2323,55 @@ void mtlr_prewarm(void) {
 static void cache_new_shaders(void) {
     if (getenv("RT_METAL_NO_AUTOCACHE"))
         return;
-    char cdir[1100];
-    shader_cache_dir(cdir, sizeof cdir);
-    NSString *dir = @(cdir);
+    char cache_folder[1100];
+    shader_cache_dir(cache_folder, sizeof cache_folder);
+    NSString *folder = @(cache_folder);
     NSMutableArray<NSString *> *missing = [NSMutableArray new];
-    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
-        if (![f hasSuffix:@".metal"])
+    for (NSString *file_name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
+        if (![file_name hasSuffix:@".metal"])
             continue;
-        NSString *nm = [f stringByDeletingPathExtension];
-        if (!g_cache_libs[nm])
-            [missing addObject:nm];
+        NSString *function_name = [file_name stringByDeletingPathExtension];
+        if (!g_cache_libs[function_name])
+            [missing addObject:function_name];
     }
     if (!missing.count)
         return;
-    if (system("xcrun -sdk macosx -f metal >/dev/null 2>&1") != 0) {
+    if (host_run_shell("xcrun -sdk macosx -f metal >/dev/null 2>&1") != 0) {
         rt_log("[mtl] %lu shaders not in the shader cache; no Metal Toolchain (xcrun metal) to add them: they compile "
                "at run time",
                (unsigned long)missing.count);
         return;
     }
     long stamp = (long)time(NULL);
-    NSString *list = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"new_%ld.txt", stamp]];
+    NSString *list = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"new_%ld.txt", stamp]];
     [[[missing componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:list
                                                                                atomically:YES
                                                                                  encoding:NSUTF8StringEncoding
                                                                                     error:nil];
+    // the offline build's flag (sm3msl.mk SHADER_INVARIANCE), so these match the shaders compiled at run time
+#ifdef RT_SHADER_INVARIANCE
+    const char *metal_flags = "-fpreserve-invariance";
+#else
+    const char *metal_flags = "";
+#endif
     // compile (parallel, skipping AIR that is newer than its source), link in batches of 250 (metallib slows down
     // badly with thousands of inputs), and rename into place only when complete
     char shell_command[4096];
     snprintf(shell_command, sizeof shell_command,
              "cd '%s' && mkdir -p air && "
              "nice -n 15 xargs -P $(sysctl -n hw.ncpu) -I{} sh -c 'test air/{}.air -nt {}.metal || xcrun -sdk macosx "
-             "metal -fpreserve-invariance -c {}.metal -o air/{}.air 2>/dev/null' < new_%ld.txt; "
+             "metal %s -c {}.metal -o air/{}.air 2>/dev/null' < new_%ld.txt; "
              "split -l 250 new_%ld.txt air/new_%ld_ && for p in air/new_%ld_*; do "
              "nice -n 15 xcrun -sdk macosx metallib $(sed 's|.*|air/&.air|' $p | while read a; do test -f $a && echo "
              "$a; done) "
              "-o shaders_rt%ld_${p##*_}.metallib.tmp 2>/dev/null && mv shaders_rt%ld_${p##*_}.metallib.tmp "
              "shaders_rt%ld_${p##*_}.metallib; rm -f $p; done; rm -f new_%ld.txt",
-             dir.UTF8String, stamp, stamp, stamp, stamp, stamp, stamp, stamp, stamp);
-    double t0 = now_ms();
+             folder.UTF8String, metal_flags, stamp, stamp, stamp, stamp, stamp, stamp, stamp, stamp);
+    double started = now_ms();
     rt_log("[mtl] adding %lu new shaders to the shader cache in the background", (unsigned long)missing.count);
-    int rc = system(shell_command);
-    rt_log("[mtl] shader cache: %lu new shaders added (%.0f s, rc %d); used from the next launch",
-           (unsigned long)missing.count, (now_ms() - t0) / 1000, rc);
+    int status = host_run_shell(shell_command);
+    rt_log("[mtl] shader cache: %lu new shaders added (%.0f s, exit status %d); used from the next launch",
+           (unsigned long)missing.count, (now_ms() - started) / 1000, status);
 }
 static void *preload_main(void *arg) {
     (void)arg;
@@ -2600,6 +2582,21 @@ int mtlr_lookahead_end(void) {
     return lookahead_count;
 }
 
+// How long a draw waits for its pipeline while it compiles in the background: a whole look-ahead batch can be compiling
+// at once, so a second. RT_F2_METAL_SHORT_PIPELINE_WAIT: 30 ms, then the draw builds it itself, because background
+// builds stuck behind a busy compiler made draws wait the full second (1-second frames).
+static void pipeline_wait_deadline(struct timespec *deadline) {
+    clock_gettime(CLOCK_REALTIME, deadline);
+    if (!feat2(RT_F2_METAL_SHORT_PIPELINE_WAIT)) {
+        deadline->tv_sec += 1;
+        return;
+    }
+    deadline->tv_nsec += 30 * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
 static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     uint64_t hash = fnv1a(key, sizeof *key);
     pthread_mutex_lock(&pso_mutex);
@@ -2612,15 +2609,8 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
         count_fragment_setup(&setup, 1);
     }
     // being built in the background: wait for it, but not behind a long queue (then build it here as well)
-    // wait briefly, then build it here as well: online, background builds stuck behind a busy compiler made draws wait
-    // the full second this used to allow (1-second frames).
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += 30 * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
-    }
+    pipeline_wait_deadline(&deadline);
     int waited_for_build = 0;
     while (!pso && state == (void *)3) {   // only when compiling; merely queued: build it here now
         waited_for_build = 1;
@@ -2629,7 +2619,7 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
         pso = (__bridge id<MTLRenderPipelineState>)map_get(&pso_map, key, sizeof *key, hash);
         state = map_get(&pso_state, key, sizeof *key, hash);
     }
-    if (waited_for_build && !pso) {
+    if (waited_for_build && !pso && feat2(RT_F2_METAL_SHORT_PIPELINE_WAIT)) {
         static int logged;
         if (logged++ < 20 || logged % 100 == 0)
             rt_log("[mtl] pipeline %08x/%08x still compiling in the background after 30 ms: building it here (%d)",
@@ -3615,11 +3605,17 @@ static void fill_pso_key(PsoKey *key) {
     // only the streams the layout reads (as mtlr_speculate keys them)
     for (int j = 0; j < layouts[key->layout].count; j++) {
         int stream = layouts[key->layout].elements[j].stream;
-        // a bound stream with stride 0 (D3D9: every vertex reads the same element, e.g. a default vertex color) is a
-        // constant-step layout: rate 0xFF.
-        if (stream < 15) {
+        if (stream >= 15)
+            continue;
+        if (feat2(RT_F2_METAL_CONSTANT_STREAMS)) {
+            // a bound stream with stride 0 (D3D9: every vertex reads the same element, e.g. a default vertex color)
+            // is a constant-step layout: rate 0xFF.
             key->strides[stream] = bound.streams[stream].addr != 0;
             key->rates[stream] = bound.streams[stream].stride ? (uint8_t)bound.streams[stream].rate : 0xFF;
+        } else {
+            // a stream with stride 0 counts as unbound: its inputs read the buffer of zeros
+            key->strides[stream] = bound.streams[stream].addr && bound.streams[stream].stride;
+            key->rates[stream] = (uint8_t)bound.streams[stream].rate;
         }
     }
 }
@@ -4150,7 +4146,10 @@ static void clear_viewport_with_quad(int flags, const float color[4], float dept
         ec_reset();
         ec.vis = vis;
     }
-    [encoder setRenderPipelineState:clear_pso_for((flags & MTLR_CLEAR_COLOR) != 0)];
+    // RT_F2_METAL_DEPTH_CLEARS: a clear of depth or stencil alone leaves the colour targets as they are, as in D3D9.
+    // Without it the clear pipeline writes every colour target (zeros when no colour was given).
+    int write_color = (flags & MTLR_CLEAR_COLOR) != 0 || !feat2(RT_F2_METAL_DEPTH_CLEARS);
+    [encoder setRenderPipelineState:clear_pso_for(write_color)];
     set_clear_depth_stencil(flags, stencil);
     [encoder setCullMode:MTLCullModeNone];
     [encoder setViewport:clear_rect_of(viewport)];
@@ -4160,20 +4159,27 @@ static void clear_viewport_with_quad(int flags, const float color[4], float dept
     float clear_color[4] = { color ? color[0] : 0, color ? color[1] : 0, color ? color[2] : 0, color ? color[3] : 0 };
     [encoder setVertexBytes:&z length:4 atIndex:0];
     [encoder setFragmentBytes:clear_color length:16 atIndex:0];
-    // depth/stencil only: color writes masked off
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+// Whether a clear of this viewport clears the whole target. RT_F2_METAL_DEPTH_CLEARS: give or take a pixel, because
+// temporal upscaling's jitter moves the scene's viewport by a fraction of one.
+static int viewport_is_whole_target(MTLViewport viewport, uint32_t width, uint32_t height) {
+    double left = viewport.originX - 0.5;
+    double top = viewport.originY - 0.5;
+    double right = left + viewport.width;
+    double bottom = top + viewport.height;
+    if (feat2(RT_F2_METAL_DEPTH_CLEARS))
+        return left < 1 && top < 1 && right > width - 1 && bottom > height - 1;
+    return left <= 0 && top <= 0 && right >= width && bottom >= height;
+}
 void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     if (!active || lookahead)
         return;
     uint32_t width, height;
     target_size(&width, &height);
     MTLViewport viewport = bound.viewport;
-    // the whole target, give or take a sub-pixel offset (temporal upscaling's jitter moves the scene's viewport)
-    int full = viewport.originX - 0.5 < 1 && viewport.originY - 0.5 < 1 &&
-               viewport.originX - 0.5 + viewport.width > width - 1 &&
-               viewport.originY - 0.5 + viewport.height > height - 1;
+    int full = viewport_is_whole_target(viewport, width, height);
     int open = encoder && !bound.targets_dirty && !memcmp(enc_color, bound.color, sizeof enc_color) &&
                !memcmp(&enc_depth, &bound.depth, sizeof enc_depth);
     if (!open && !getenv_cached_noclear_defer()) {
