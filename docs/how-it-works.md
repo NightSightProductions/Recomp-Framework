@@ -34,7 +34,7 @@ game.c + win64/runtime/ ────────────clang──▶ runti
 | `win64/tests/` | Differential instruction fuzzer (`insn_fuzz.py`, MMX: `mmx_fuzz.py`), offline Vulkan shader harness |
 | `win64/template/` | Skeleton of a game project |
 | `win64/win64.mk` | Build rules included by game projects (`recomp.mk` includes it, for projects that use the old path) |
-| `host/` | The layer between the runtimes and the OS, one header per concern (time, timers, waiting, windows, displays, sound, mouse, clipboard, dialogs, TLS, processes, hashing): `host/macos` (what the games use), `host/sdl3` (the start of Windows and Linux) and `host/ios` (experimental); `tests/host` checks them |
+| `host/` | The layer between the runtimes and the OS, one header per concern (time, timers, waiting, windows, displays, screens and window placement (macOS only so far), sound, mouse, clipboard, dialogs, TLS, processes, hashing): `host/macos` (what the games use), `host/sdl3` (the start of Windows and Linux) and `host/ios` (experimental); `tests/host` checks them |
 | `tools/ir/` | The start of a shared IR: an instruction's semantics written once and emitted as C for each target, used by a game that sets `RECOMP_IR=1` |
 | `tools/make_app.py`, `tools/app_icon.py` | App bundle packaging |
 | `tools/studio/` | Recomp Studio, the SDK's window (Dear ImGui on SDL3): projects, builds, exports, iOS devices, debug switches, traces and the running game in its viewport; `recomp studio` builds and opens it. macOS; Windows and Linux builds are experimental |

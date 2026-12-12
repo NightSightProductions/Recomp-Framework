@@ -10,6 +10,7 @@
 #include "host/mouse.h"
 #include "host/window.h"
 #include "host/macos/ui_thread.h"
+#include "host/macos/window_internal.h"
 
 static int windows_exist;
 static BOOL covering_used;   // a window has covered the screen (host_window_place_covering)
@@ -510,6 +511,7 @@ static void read_modifiers(NSEvent *event, HostKey *key) {
 @property BOOL embedded;   // shown in the studio (embed_window): the window itself is never seen
 @property const HostWindowEvents *events;
 @property void *context;
+@property HostWindow *host;   // the HostWindow it is (host_window_of)
 @end
 @implementation HostNSWindow
 // An embedded window stays invisible whatever else sets its alpha (a game's own code can, for every window it has):
@@ -561,6 +563,16 @@ struct HostWindow {
 
 static HostNSWindow *ns_window(HostWindow *window) {
     return (__bridge HostNSWindow *)window->window;
+}
+
+NSWindow *host_ns_window(HostWindow *window) {
+    return window ? ns_window(window) : nil;
+}
+
+HostWindow *host_window_of(NSWindow *candidate) {
+    if (![candidate isKindOfClass:[HostNSWindow class]])
+        return NULL;
+    return ((HostNSWindow *)candidate).host;
 }
 
 // The menu bar and the Dock are hidden while a covering window is shown. macOS applies presentation options to the
@@ -806,6 +818,7 @@ HostWindow *host_window_new(int x, int y, int width, int height, HostWindowStyle
                                                                          defer:NO];
         cocoa_window.events = events;
         cocoa_window.context = context;
+        cocoa_window.host = window;
         cocoa_window.delegate = cocoa_window;
         cocoa_window.releasedWhenClosed = NO;
         cocoa_window.acceptsMouseMovedEvents = YES;
@@ -848,6 +861,7 @@ HostWindow *host_window_new(int x, int y, int width, int height, HostWindowStyle
 void host_window_free(HostWindow *window) {
     host_on_main(^{
         HostNSWindow *cocoa_window = (__bridge_transfer HostNSWindow *)window->window;
+        cocoa_window.host = NULL;   // freed below, while AppKit may still hold the window
         cocoa_window.delegate = nil;
         [cocoa_window orderOut:nil];
         [cocoa_window close];

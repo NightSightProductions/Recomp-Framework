@@ -124,8 +124,8 @@ RT_OBJ   = $(patsubst %.c,$(BUILD)/w32/%.o,$(W32_RT_C)) $(patsubst %.m,$(BUILD)/
            $(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
 RT_OBJ  += $(BUILD)/w32/gamepad.o
-# the host's windows, which cocoa32.m is built on
-HOST_EXTRA = window.m
+# the host's windows, and the screens and window placement of host/screen.h, which cocoa32.m is built on
+HOST_EXTRA = window.m screen.m
 include $(FW)/host/host.mk
 RT_OBJ  += $(HOST_OBJ)
 $(BUILD)/w32/gamepad.o: $(FW)/win64/runtime/gamepad.m

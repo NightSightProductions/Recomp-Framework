@@ -9,7 +9,7 @@ BUILD ?= build
 CC    ?= clang
 CFLAGS = -O1 -g -Wall -Wextra -I$(FW)
 # the pieces of the layer the test uses
-MACOS_SRC  = $(addprefix $(FW)/host/macos/,timer.c display.c audio.c hash.c mouse.c window.m embed.m)
+MACOS_SRC  = $(addprefix $(FW)/host/macos/,timer.c display.c audio.c hash.c mouse.c window.m screen.m embed.m)
 MACOS_LIBS = -framework CoreGraphics -framework CoreFoundation -framework AudioToolbox -framework CoreAudio \
              -framework AppKit -framework QuartzCore
 SDL3_SRC   = $(addprefix $(FW)/host/sdl3/,timer.c display.c audio.c hash.c wait.c mouse.c window.c)

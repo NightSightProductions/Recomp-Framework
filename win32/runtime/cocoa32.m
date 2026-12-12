@@ -4,19 +4,20 @@
 // GetAsyncKeyState reads.
 //
 // The opt-in window behaviours of rt_game.features (RT_F_CENTER_WINDOW, RT_F_PANEL_MODE, borderless fullscreen,
-// the mouse grab, the Metal HUD) need more of AppKit than host/window.h offers (screens, frames, display modes, the
-// event being handled): those parts call AppKit on the host window's NSWindow directly.
-#import <AppKit/AppKit.h>
+// the mouse grab, the Metal HUD) place windows on screens, switch display modes and look at the event being handled:
+// host/screen.h. The layer is Metal's, as the renderer's (mtl_render.m) is.
 #import <Foundation/Foundation.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
-#include <CoreGraphics/CoreGraphics.h>
 #include <ctype.h>
 #include <pthread.h>
 #include <strings.h>
 #include <unistd.h>
 #include "rt32.h"
 #include "host/display.h"
+#include "host/mouse.h"
+#include "host/process.h"
+#include "host/screen.h"
 #include "host/window.h"
 
 void rt_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
@@ -142,7 +143,6 @@ static void hud_apply(CAMetalLayer *layer);
 // The HUD then stays hidden until Cmd+Shift+H (hud_apply). RT_NO_METAL_HUD=1 skips this.
 // Built in only with METAL_HUD=1 (win32.mk: -DRT_METAL_HUD=1).
 #if RT_METAL_HUD
-#include <mach-o/dyld.h>
 __attribute__((constructor)) static void hud_env(int argc, char **argv) {
     (void)argc;
     if (getenv("MTL_HUD_ENABLED") || getenv("RT_NO_METAL_HUD"))
@@ -154,8 +154,7 @@ __attribute__((constructor)) static void hud_env(int argc, char **argv) {
             return;
     }
     char path[4096];
-    uint32_t path_size = sizeof path;
-    if (_NSGetExecutablePath(path, &path_size) != 0)
+    if (!host_executable_path(path, sizeof path))
         return;
     setenv("MTL_HUD_ENABLED", "1", 1);
     execv(path, argv);   // returns only on failure: carry on without the HUD
@@ -180,13 +179,10 @@ typedef struct {
     uint32_t hwnd;
     HostWindow *host;
     void *layer;   // the CAMetalLayer, owned by the host window
-    void *ns_window;   // the host window's NSWindow (not retained: the host window owns it)
-    // borderless fullscreen (RT_BORDERLESS_FULLSCREEN): the window covers its screen, its frame and style saved
+    // borderless fullscreen (RT_BORDERLESS_FULLSCREEN): the window covers its screen (host_window_cover)
     int covers;
-    NSRect saved_frame;
-    NSWindowStyleMask saved_style;
     int user_placed;   // the player has dragged the window (RT_F_CENTER_WINDOW stops centering)
-    int refit;   // the display's mode is being put back: saved_frame again once it has been
+    int refit;   // the display's mode is being put back: the kept frame again once it has been
 } Window;
 
 // the guest's windows, main thread only; they last until the game destroys them
@@ -199,15 +195,10 @@ static Window *find_window(uint32_t hwnd) {
             return windows[i];
     return NULL;
 }
-static NSWindow *ns_window_of(Window *window) {
-    return window ? (__bridge NSWindow *)window->ns_window : nil;
-}
-// the game's window that is this NSWindow; NULL for any other (main thread)
-static Window *find_window_of_ns(NSWindow *ns_window) {
-    if (!ns_window)
-        return NULL;
+// the game's window that is this host window; NULL for any other (main thread)
+static Window *find_window_of_host(HostWindow *host) {
     for (int i = 0; i < window_count; i++)
-        if (ns_window_of(windows[i]) == ns_window)
+        if (windows[i]->host == host)
             return windows[i];
     return NULL;
 }
@@ -245,21 +236,12 @@ static int trace_keys(void) {
     return trace;
 }
 static char last_key[96];
-// the modifier keys held, as AppKit has them (HostKey has no Command or Fn): the event being handled when it is a
-// key event, else the keyboard's state now
-static NSEventModifierFlags key_modifiers(void) {
-    NSEvent *event = NSApp.currentEvent;
-    if (event && (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp ||
-                  event.type == NSEventTypeFlagsChanged))
-        return event.modifierFlags;
-    return NSEvent.modifierFlags;
-}
 static void note_key(const HostKey *host_key, const char *what) {
-    NSEventModifierFlags modifiers = key_modifiers();
+    uint32_t modifiers = host_key_modifiers();
     snprintf(last_key, sizeof last_key, "%s code %u%s%s%s%s%s", what, host_key->keycode,
-             modifiers & NSEventModifierFlagCommand ? " cmd" : "", modifiers & NSEventModifierFlagControl ? " ctrl" : "",
-             modifiers & NSEventModifierFlagOption ? " opt" : "", modifiers & NSEventModifierFlagShift ? " shift" : "",
-             modifiers & NSEventModifierFlagFunction ? " fn" : "");
+             modifiers & HOST_MODIFIER_COMMAND ? " cmd" : "", modifiers & HOST_MODIFIER_CONTROL ? " ctrl" : "",
+             modifiers & HOST_MODIFIER_OPTION ? " opt" : "", modifiers & HOST_MODIFIER_SHIFT ? " shift" : "",
+             modifiers & HOST_MODIFIER_FUNCTION ? " fn" : "");
     if (trace_keys())
         rt_log("[keys] %s", last_key);
 }
@@ -276,8 +258,7 @@ static void hud_apply(CAMetalLayer *layer) {
 }
 // Cmd+Shift+H (the HUD) and Cmd+Shift+U (MetalFX upscaling): 1 when the key was one of them
 static int hud_key(Window *window, const HostKey *host_key) {
-    NSEventModifierFlags modifiers = key_modifiers() & NSEventModifierFlagDeviceIndependentFlagsMask;
-    if (modifiers != (NSEventModifierFlagCommand | NSEventModifierFlagShift))
+    if (host_key_modifiers() != (HOST_MODIFIER_COMMAND | HOST_MODIFIER_SHIFT))
         return 0;
     if (host_key->keycode == MAC_KEY_U) {
         extern int mtlr_fx_on;
@@ -342,7 +323,7 @@ static void key_pressed(Window *window, const HostKey *host_key) {
     if (feat(RT_F_METAL_HUD) && hud_key(window, host_key))
         return;
     key(window, host_key->keycode, 1);
-    if (!feat(RT_F_WM_CHAR) || (key_modifiers() & NSEventModifierFlagCommand))
+    if (!feat(RT_F_WM_CHAR) || (host_key_modifiers() & HOST_MODIFIER_COMMAND))
         return;
     post_typed_text(window, host_key);
 }
@@ -401,26 +382,25 @@ static void client_position(Window *window, const HostMouseState *state, CGSize 
         *y = state->y;
         return;
     }
-    NSWindow *ns_window = ns_window_of(window);
-    NSEvent *event = NSApp.currentEvent;
-    if (ns_window && event && event.window == ns_window) {
-        NSView *view = ns_window.contentView;
-        NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
-        NSSize size = view.bounds.size;
-        *x = (int)(point.x / size.width * client.width);
-        *y = (int)((size.height - point.y) / size.height * client.height);
+    double x_fraction;
+    double y_fraction;
+    if (host_event_position(window->host, &x_fraction, &y_fraction)) {
+        *x = (int)(x_fraction * client.width);
+        *y = (int)(y_fraction * client.height);
         return;
     }
-    // no AppKit event (the studio's input, RT_EMBED): the host's position, scaled
+    // no event of the window's (the studio's input, RT_EMBED): the host's position, scaled
     *x = drawable.width > 0 ? (int)(state->x * client.width / drawable.width) : state->x;
     *y = drawable.height > 0 ? (int)(state->y * client.height / drawable.height) : state->y;
 }
 // The Mac pointer is parked in the middle of the window while grabbed: the game's pointer (menus) follows the mouse's
 // movement instead, kept inside the window. Before, it stayed in the middle: a dead menu.
 static void follow_movement(Window *window, CGSize client, double dx_points, double dy_points) {
-    NSSize size = ns_window_of(window).contentView.bounds.size;
-    double scale_x = client.width / (size.width > 0 ? size.width : 1);
-    double scale_y = client.height / (size.height > 0 ? size.height : 1);
+    double width;
+    double height;
+    host_window_content_points(window->host, &width, &height);
+    double scale_x = client.width / (width > 0 ? width : 1);
+    double scale_y = client.height / (height > 0 ? height : 1);
     rt_mouse_x = (int)fmin(fmax(rt_mouse_x + dx_points * scale_x, 0), client.width - 1);
     rt_mouse_y = (int)fmin(fmax(rt_mouse_y + dy_points * scale_y, 0), client.height - 1);
 }
@@ -441,8 +421,8 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
     // RT_F_MOUSE_PIXEL_DELTAS: deltas in the game's pixels (AppKit's are in points: x2 on a Retina screen), rounded at
     // any scale (on a 1x screen too: truncating drops slow, fractional moves)
     int pixel_deltas = feat(RT_F_MOUSE_PIXEL_DELTAS);
-    CGFloat backing_scale = ns_window_of(window).backingScaleFactor;
-    CGFloat scale = pixel_deltas && backing_scale > 0 ? backing_scale : 1;
+    double backing_scale = host_window_backing_scale(window->host);
+    double scale = pixel_deltas && backing_scale > 0 ? backing_scale : 1;
     int dx = pixel_deltas ? (int)lround(dx_points * scale) : (int)dx_points;
     int dy = pixel_deltas ? (int)lround(dy_points * scale) : (int)dy_points;
     __atomic_add_fetch(&rt_mouse_dx, dx, __ATOMIC_RELAXED);
@@ -456,13 +436,11 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
 // bounced back at the end). The direction is the system's (natural scrolling included).
 static int wheel_notches(double dy_points, int precise) {
     static double accumulated;
-    NSEvent *event = NSApp.currentEvent;
-    if (event && event.type == NSEventTypeScrollWheel) {
-        if (event.momentumPhase != NSEventPhaseNone)
-            return 0;
-        if (event.phase == NSEventPhaseBegan)
-            accumulated = 0;
-    }
+    int phase = host_event_scroll_phase();
+    if (phase == HOST_SCROLL_MOMENTUM)
+        return 0;
+    if (phase == HOST_SCROLL_BEGAN)
+        accumulated = 0;
     if (!precise)
         return dy_points > 0 ? 1 : dy_points < 0 ? -1 : 0;
     if ((dy_points > 0 && accumulated < 0) || (dy_points < 0 && accumulated > 0))
@@ -507,15 +485,20 @@ static void on_mouse_button(void *context, int button, int down, const HostMouse
 // the Mac pointer is parked in the middle of the game window and detached from the mouse, so it cannot wander out
 // of the window and click another app. Movement deltas still arrive. RT_NO_MOUSE_GRAB=1 turns this off.
 // a visible game window of the active app, for a grab before one is key
-static NSWindow *visible_game_window(void) {
-    if (!NSApp.isActive)
-        return nil;
-    for (int i = 0; i < window_count; i++) {
-        NSWindow *ns_window = ns_window_of(windows[i]);
-        if (ns_window.isVisible && ns_window.occlusionState & NSWindowOcclusionStateVisible)
-            return ns_window;
-    }
-    return nil;
+static Window *visible_game_window(void) {
+    if (!host_app_is_active())
+        return NULL;
+    for (int i = 0; i < window_count; i++)
+        if (host_window_on_screen(windows[i]->host))
+            return windows[i];
+    return NULL;
+}
+// the game's window that is the key window; NULL when another is (or none)
+static Window *key_game_window(void) {
+    for (int i = 0; i < window_count; i++)
+        if (host_window_is_key(windows[i]->host))
+            return windows[i];
+    return NULL;
 }
 static void cursor_grab(int on) {
     static int off = -1;
@@ -523,10 +506,11 @@ static void cursor_grab(int on) {
         off = getenv("RT_NO_MOUSE_GRAB") != NULL || !feat(RT_F_MOUSE_GRAB);
     if (off)
         return;
-    NSWindow *ns_window = NSApp.keyWindow;
-    if (on && !find_window_of_ns(ns_window)) {   // not key (yet)
-        ns_window = visible_game_window();
-        if (!ns_window)
+    Window *window = key_game_window();
+    int key_window_ours = window != NULL;
+    if (on && !window) {   // not key (yet)
+        window = visible_game_window();
+        if (!window)
             on = 0;
     }
     if (on == cursor_grabbed)
@@ -534,17 +518,18 @@ static void cursor_grab(int on) {
     cursor_grabbed = on;
     if (getenv("RT_TRACE_KEYS"))
         rt_log("[cocoa] mouse %s (cursor shown by the game: %d, key window ours: %d, app active: %d)",
-               on ? "grabbed" : "released", cursor_count >= 0 && !cursor_null, find_window_of_ns(ns_window) != NULL,
-               NSApp.isActive);
+               on ? "grabbed" : "released", cursor_count >= 0 && !cursor_null, key_window_ours,
+               host_app_is_active());
     if (!on) {
-        CGAssociateMouseAndMouseCursorPosition(true);
+        host_mouse_follow(1);
         rt_user32_capture_lost();
         return;
     }
-    NSRect frame = [ns_window convertRectToScreen:ns_window.contentView.frame];
-    CGFloat main_height = NSScreen.screens.firstObject.frame.size.height;   // CG: origin at the main screen's top left
-    CGWarpMouseCursorPosition(CGPointMake(NSMidX(frame), main_height - NSMidY(frame)));
-    CGAssociateMouseAndMouseCursorPosition(false);
+    double middle_x;
+    double middle_y;
+    host_window_content_middle(window->host, &middle_x, &middle_y);
+    host_mouse_warp(middle_x, middle_y);
+    host_mouse_follow(0);
 }
 static void cursor_apply(void) {   // main thread: hidden while the game hides it (ShowCursor < 0 or SetCursor(NULL))
     int hide = (cursor_count < 0 || cursor_null || cursor_fullscreen || cursor_exclusive) && host_app_is_active();
@@ -560,10 +545,10 @@ static void cursor_apply(void) {   // main thread: hidden while the game hides i
 
 // ---- windows ----
 
-static void panel_mode_enter(NSScreen *screen);
+static void panel_mode_enter(uint32_t display);
 static int panel_mode_leave(void);
-static void screen_info(NSWindow *ns_window);
-static void layer_report(NSWindow *ns_window, const char *when);
+static void screen_info(Window *window);
+static void layer_report(Window *window, const char *when);
 
 static void on_close(void *context) {
     Window *window = context;
@@ -573,18 +558,14 @@ static void on_close(void *context) {
 // parked the pointer in the middle of the window and detached it while AppKit was dragging, so the window jumped and
 // slid off the screen. The first click in the game's view grabs it (on_mouse_button).
 static int title_bar_click(Window *window) {
-    NSWindow *ns_window = ns_window_of(window);
-    NSEvent *event = NSApp.currentEvent;
-    if (!feat(RT_F_CENTER_WINDOW) || !ns_window || !event || event.window != ns_window ||
-        event.type != NSEventTypeLeftMouseDown)
-        return 0;
-    NSView *content = ns_window.contentView;
-    return !NSPointInRect(event.locationInWindow, [content convertRect:content.bounds toView:nil]);
+    return feat(RT_F_CENTER_WINDOW) && host_event_is_title_bar_press(window->host);
 }
 static void focus_lost(Window *window) {
-    if (getenv("RT_TRACE_KEYS"))
-        rt_log("[cocoa] game window lost focus (now in front: %s)",
-               NSWorkspace.sharedWorkspace.frontmostApplication.localizedName.UTF8String ?: "?");
+    if (getenv("RT_TRACE_KEYS")) {
+        char frontmost[128];
+        host_frontmost_app_name(frontmost, sizeof frontmost);
+        rt_log("[cocoa] game window lost focus (now in front: %s)", frontmost);
+    }
     if (cursor_hidden) {   // the cursor comes back over other apps
         host_cursor_show(1);
         cursor_hidden = 0;
@@ -622,42 +603,34 @@ static const HostWindowEvents window_events = {
     .key = on_key,
 };
 
-// the layer the game draws to: the view's, or with RT_F2_FIT_DRAWABLE the one fitted inside it
-static CAMetalLayer *drawn_layer_of(NSView *view) {
-    CALayer *layer = view.layer;
-    if ([layer isKindOfClass:[CAMetalLayer class]])
-        return (CAMetalLayer *)layer;
-    return (CAMetalLayer *)layer.sublayers.firstObject;
-}
-static void layer_report(NSWindow *ns_window, const char *when) {
-    CAMetalLayer *layer = drawn_layer_of(ns_window.contentView);
-    rt_log("[cocoa] %s: window %.0fx%.0f pt, layer bounds %.0fx%.0f scale %.1f, drawable %.0fx%.0f, gravity %s, "
-           "fullscreen %d",
-           when, ns_window.frame.size.width, ns_window.frame.size.height, layer.bounds.size.width,
-           layer.bounds.size.height, layer.contentsScale, layer.drawableSize.width, layer.drawableSize.height,
-           layer.contentsGravity.UTF8String, (ns_window.styleMask & NSWindowStyleMaskFullScreen) != 0);
+static void layer_report(Window *window, const char *when) {
+    char window_text[512];
+    char layer_text[512];
+    host_window_describe(window->host, window_text, sizeof window_text);
+    host_layer_describe(window->layer, layer_text, sizeof layer_text);
+    rt_log("[cocoa] %s: %s; %s; fullscreen %d", when, window_text, layer_text,
+           host_window_is_fullscreen(window->host));
 }
 
 // The game's window comes to the front of every app's windows, and the app becomes the active one
 // (RT_F_BRING_FORWARD). A request to activate can be turned down when another app is in front (an app started from
 // the Finder whose first window, the settings window, has closed since): the window is ordered front regardless, and
 // the request is made again for a few seconds while the app is still not active.
-static void bring_forward(NSWindow *ns_window) {
-    void (^go)(void) = ^{
-        [ns_window orderFrontRegardless];
-        [ns_window makeKeyWindow];
-        [NSApp activateIgnoringOtherApps:YES];
-        [NSRunningApplication.currentApplication activateWithOptions:NSApplicationActivateAllWindows];
-    };
-    go();
-    for (int k = 1; k <= 4; k++)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(k * 0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (NSApp.isActive && ns_window.isKeyWindow)
+#define BRING_FORWARD_RETRIES 4
+#define BRING_FORWARD_RETRY_SECONDS 0.6
+static void bring_forward(Window *window) {
+    HostWindow *host = window->host;
+    host_window_bring_forward(host);
+    for (int retry = 1; retry <= BRING_FORWARD_RETRIES; retry++) {
+        int64_t delay = (int64_t)(retry * BRING_FORWARD_RETRY_SECONDS * NSEC_PER_SEC);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+            if (!find_window_of_host(host) || host_window_in_front(host))
                 return;
             rt_log("[cocoa] the game's window is not in front yet (app active %d, key %d): asking again",
-                   NSApp.isActive, ns_window.isKeyWindow);
-            go();
+                   host_app_is_active(), host_window_is_key(host));
+            host_window_bring_forward(host);
         });
+    }
 }
 // Fullscreen is macOS's own (a fullscreen space) unless RT_BORDERLESS_FULLSCREEN is set: then the window loses its
 // frame and covers the screen instead, with the Dock and the menu bar hidden. macOS turns Game Mode on for a game app
@@ -679,10 +652,8 @@ static int window_is_fullscreen(Window *window) {
 // is resized once by the compositor, and the window server can't hand it to the display directly (Metal's HUD reads
 // "Composited"; no variable refresh). Windows' exclusive fullscreen changes the display's mode to the game's; here,
 // fullscreen switches a display in a scaled mode to the mode with its panel's own pixels, at the same refresh rate and
-// HiDPI scale, until fullscreen ends. The change is made for this process only (kCGConfigureForAppOnly): macOS puts the
-// player's mode back when the game quits, crashes included. host/display.h has no display mode switching: CoreGraphics
-// directly.
-#define DISPLAY_MODE_NATIVE_FLAG 0x02000000   // kDisplayModeNativeFlag (IOGraphicsTypes.h)
+// HiDPI scale, until fullscreen ends (host_display_use_panel_pixels). The change is made for this process only: macOS
+// puts the player's mode back when the game quits, crashes included.
 static int panel_mode_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -691,145 +662,51 @@ static int panel_mode_on(void) {
     }
     return on;
 }
-static CGDirectDisplayID screen_display(NSScreen *screen) {
-    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
-}
-static CFArrayRef all_modes(CGDirectDisplayID display) {
-    NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes : @YES};
-    return CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options);
-}
-// the panel's pixels: the largest of the display's native modes (kDisplayModeNativeFlag); 0 when it lists none
-static int panel_pixels(CGDirectDisplayID display, int *panel_width, int *panel_height) {
-    int best_width = 0;
-    int best_height = 0;
-    CFArrayRef modes = all_modes(display);
-    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        if (!(CGDisplayModeGetIOFlags(mode) & DISPLAY_MODE_NATIVE_FLAG))
-            continue;
-        int width = (int)CGDisplayModeGetPixelWidth(mode);
-        int height = (int)CGDisplayModeGetPixelHeight(mode);
-        if ((long)width * height > (long)best_width * best_height) {
-            best_width = width;
-            best_height = height;
-        }
-    }
-    if (modes)
-        CFRelease(modes);
-    *panel_width = best_width;
-    *panel_height = best_height;
-    return best_width > 0;
-}
-// how well a mode with the panel's pixels suits the desktop: usable for the desktop first, then the current HiDPI
-// scale, then the current refresh rate, then the faster
-static double panel_mode_score(CGDisplayModeRef mode, int panel_width, double scale, double hz) {
-    double mode_hz = CGDisplayModeGetRefreshRate(mode);
-    return (CGDisplayModeIsUsableForDesktopGUI(mode) ? 1000 : 0) +
-           (fabs(CGDisplayModeGetWidth(mode) * scale - panel_width) < 1 ? 100 : 0) +
-           (fabs(mode_hz - hz) < 0.5 ? 10 : 0) + mode_hz / 1000;
-}
-// the mode to switch display to (retained), or NULL when its current mode already has the panel's pixels: one with
-// exactly the panel's pixels, usable for the desktop, preferably at the current HiDPI scale and refresh rate
-static CGDisplayModeRef panel_pick(CGDirectDisplayID display) {
-    int panel_width;
-    int panel_height;
-    if (!panel_pixels(display, &panel_width, &panel_height))
-        return NULL;
-    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
-    if (!current)
-        return NULL;
-    size_t current_pixel_width = CGDisplayModeGetPixelWidth(current);
-    size_t current_pixel_height = CGDisplayModeGetPixelHeight(current);
-    size_t current_width = CGDisplayModeGetWidth(current);
-    double hz = CGDisplayModeGetRefreshRate(current);
-    double scale = current_width ? (double)current_pixel_width / current_width : 1;
-    CGDisplayModeRelease(current);
-    if ((int)current_pixel_width == panel_width && (int)current_pixel_height == panel_height)
-        return NULL;
-    CGDisplayModeRef best = NULL;
-    double best_score = -1;
-    CFArrayRef modes = all_modes(display);
-    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        if ((int)CGDisplayModeGetPixelWidth(mode) != panel_width ||
-            (int)CGDisplayModeGetPixelHeight(mode) != panel_height)
-            continue;
-        double mode_hz = CGDisplayModeGetRefreshRate(mode);
-        if (hz > 0 && mode_hz > 0 && mode_hz < hz - 0.5)
-            continue;   // never a slower refresh (a TV with 4K only at 30 Hz)
-        double score = panel_mode_score(mode, panel_width, scale, hz);
-        if (score > best_score) {
-            best_score = score;
-            best = mode;
-        }
-    }
-    if (best)
-        CGDisplayModeRetain(best);
-    if (modes)
-        CFRelease(modes);
-    if (best)
-        rt_log("[cocoa] display %u: mode %zux%zu (%zux%zu pixels, %.0f Hz); the panel is %dx%d: switching to %zux%zu "
-               "(%dx%d pixels, %.0f Hz)",
-               display, current_width,
-               current_width ? (size_t)(current_pixel_height * current_width / current_pixel_width) : 0,
-               current_pixel_width, current_pixel_height, hz, panel_width, panel_height, CGDisplayModeGetWidth(best),
-               CGDisplayModeGetHeight(best), panel_width, panel_height, CGDisplayModeGetRefreshRate(best));
-    return best;
-}
-static CGDirectDisplayID panel_switched;   // the display switched, 0 when none
-static void panel_mode_enter(NSScreen *screen) {
-    if (!panel_mode_on() || panel_switched)
+static uint32_t panel_switched;   // the display switched, 0 when none
+static void panel_mode_enter(uint32_t display) {
+    if (!panel_mode_on() || panel_switched || !display)
         return;
-    if (!screen)
-        screen = NSScreen.mainScreen;
-    if (!screen)
+    HostPanelSwitch report;
+    int result = host_display_use_panel_pixels(display, &report);
+    if (result == 0)
         return;
-    CGDirectDisplayID display = screen_display(screen);
-    CGDisplayModeRef mode = panel_pick(display);
-    if (!mode)
+    if (result < 0) {
+        rt_log("[cocoa] display %u: the mode switch failed (%d)", display, report.error);
         return;
-    CGDisplayConfigRef config;
-    CGError error = CGBeginDisplayConfiguration(&config);
-    if (error == kCGErrorSuccess) {
-        CGConfigureDisplayWithDisplayMode(config, display, mode, NULL);
-        error = CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly);
     }
-    CGDisplayModeRelease(mode);
-    if (error == kCGErrorSuccess)
-        panel_switched = display;
-    else
-        rt_log("[cocoa] display %u: the mode switch failed (%d)", display, error);
+    rt_log("[cocoa] display %u: mode %dx%d (%dx%d pixels, %.0f Hz); the panel is %dx%d: switched to %dx%d (%dx%d "
+           "pixels, %.0f Hz)",
+           display, report.width, report.height, report.pixel_width, report.pixel_height, report.refresh_hz,
+           report.panel_width, report.panel_height, report.new_width, report.new_height, report.panel_width,
+           report.panel_height, report.new_refresh_hz);
+    panel_switched = display;
 }
-// RT_DISPLAY=<name> (NSScreen.localizedName, as macOS's Displays settings show it): the display the game's window opens
-// on and goes fullscreen on. Unset, or no display of that name connected: the one the player is using. (A settings
-// window can offer the connected displays by name.)
-static NSScreen *chosen_screen(void) {
+#define MAX_SCREENS 16
+// the display named name (HostScreen.name); 0 when none of that name is connected
+static uint32_t display_named(const char *name) {
+    HostScreen screens[MAX_SCREENS];
+    int count = host_screens(screens, MAX_SCREENS);
+    for (int i = 0; i < count; i++)
+        if (!strcmp(screens[i].name, name))
+            return screens[i].id;
+    return 0;
+}
+// RT_DISPLAY=<name> (as macOS's Displays settings show it): the display the game's window opens on and goes fullscreen
+// on. Unset, or no display of that name connected: 0, the one the player is using. (A settings window can offer the
+// connected displays by name.)
+static uint32_t chosen_display(void) {
     const char *env = getenv("RT_DISPLAY");
     if (!env || !*env)
-        return nil;
-    NSString *name = @(env);
-    for (NSScreen *screen in NSScreen.screens)
-        if ([screen.localizedName isEqualToString:name])
-            return screen;
+        return 0;
+    uint32_t display = display_named(env);
     static int warned;
-    if (!warned++)
+    if (!display && !warned++)
         rt_log("[cocoa] RT_DISPLAY: no display named \"%s\" is connected", env);
-    return nil;
+    return display;
 }
-static NSScreen *fullscreen_screen(NSWindow *ns_window) {
-    return chosen_screen() ?: ns_window.screen ?: NSScreen.mainScreen;
-}
-// the window, centred on screen, no larger than its visible area (before macOS fullscreen takes it there)
-static void move_to_screen(NSWindow *ns_window, NSScreen *screen) {
-    if (!screen || ns_window.screen == screen)
-        return;
-    NSRect visible = screen.visibleFrame;
-    NSRect frame = ns_window.frame;
-    frame.size.width = MIN(frame.size.width, visible.size.width);
-    frame.size.height = MIN(frame.size.height, visible.size.height);
-    frame.origin.x = NSMidX(visible) - frame.size.width / 2;
-    frame.origin.y = NSMidY(visible) - frame.size.height / 2;
-    [ns_window setFrame:frame display:YES];
+static uint32_t fullscreen_display(Window *window) {
+    uint32_t chosen = chosen_display();
+    return chosen ? chosen : host_window_display(window->host);
 }
 // back to the player's own mode; 1 when it had been switched
 static int panel_mode_leave(void) {
@@ -837,105 +714,82 @@ static int panel_mode_leave(void) {
         return 0;
     rt_log("[cocoa] display %u: back to its own mode", panel_switched);
     panel_switched = 0;
-    CGRestorePermanentDisplayConfiguration();
+    host_displays_restore_modes();
     return 1;
 }
 // the game window's screen, for mtl_render's present size: its backing scale, and its panel's pixels per backing pixel
 // (below 1 on a scaled mode drawn larger than the panel)
 float rt_cocoa_win_scale;
 float rt_cocoa_panel_ratio = 1;
-static void screen_info(NSWindow *ns_window) {
-    NSScreen *screen = ns_window.screen ?: NSScreen.mainScreen;
-    if (!screen)
+// the screen of the display, 0 when it isn't connected
+static int find_screen(uint32_t display, HostScreen *found) {
+    HostScreen screens[MAX_SCREENS];
+    int count = host_screens(screens, MAX_SCREENS);
+    for (int i = 0; i < count; i++)
+        if (screens[i].id == display) {
+            *found = screens[i];
+            return 1;
+        }
+    return 0;
+}
+static void screen_info(Window *window) {
+    uint32_t display = host_window_display(window->host);
+    HostScreen screen;
+    if (!display || !find_screen(display, &screen))
         return;
     int panel_width;
     int panel_height;
-    double backing_width = screen.frame.size.width * screen.backingScaleFactor;
+    double backing_width = screen.backing_width;
     float ratio = 1;
-    if (panel_pixels(screen_display(screen), &panel_width, &panel_height) && backing_width > 0)
+    if (host_display_panel_pixels(display, &panel_width, &panel_height) && backing_width > 0)
         ratio = (float)(panel_width / backing_width);
-    rt_cocoa_win_scale = (float)screen.backingScaleFactor;
+    rt_cocoa_win_scale = (float)screen.backing_scale;
     rt_cocoa_panel_ratio = ratio < 1 ? ratio : 1;
 }
 
-// RT_F_CENTER_WINDOW: the window in the middle of its screen's usable area (below the menu bar, beside the Dock).
-// NSWindow's own -center (host_window_center) puts it a third of the way down, not in the middle.
-static NSRect usable_area(NSWindow *ns_window) {
-    return (ns_window.screen ?: NSScreen.mainScreen).visibleFrame;
-}
-// on screen (nil: the window's own). A resize can leave the window hanging off its screen, and AppKit then counts it
-// on another one: the caller passes the screen it was on before.
-static void center_window(NSWindow *ns_window, NSScreen *screen) {
-    NSRect area = screen ? screen.visibleFrame : usable_area(ns_window);
-    NSRect frame = ns_window.frame;
-    frame.origin.x = round(NSMidX(area) - frame.size.width / 2);
-    frame.origin.y = round(NSMidY(area) - frame.size.height / 2);
-    if (NSMaxY(frame) > NSMaxY(area))   // taller than the area: the title bar stays reachable
-        frame.origin.y = NSMaxY(area) - frame.size.height;
-    if (frame.origin.x < NSMinX(area))
-        frame.origin.x = NSMinX(area);
-    [ns_window setFrameOrigin:frame.origin];
-}
-// the title bar on the screen (where the player can grab it), the window's top left kept otherwise
-static void keep_title_bar_reachable(NSWindow *ns_window) {
-    NSRect area = usable_area(ns_window);
-    NSRect frame = ns_window.frame;
-    NSPoint top_left = NSMakePoint(frame.origin.x, NSMaxY(frame));
-    if (top_left.y > NSMaxY(area))
-        top_left.y = NSMaxY(area);
-    if (top_left.y - 40 < NSMinY(area))
-        top_left.y = NSMinY(area) + 40;
-    if (top_left.x + frame.size.width < NSMinX(area) + 80)
-        top_left.x = NSMinX(area) + 80 - frame.size.width;
-    if (top_left.x > NSMaxX(area) - 80)
-        top_left.x = NSMaxX(area) - 80;
-    [ns_window setFrameTopLeftPoint:top_left];
-}
 // a drag of the title bar (not a move the runtime made): the player has placed the window, and it stays there
 static void window_will_move(Window *window) {
-    NSEventType type = NSApp.currentEvent.type;
     if (!feat(RT_F_CENTER_WINDOW) || window_is_fullscreen(window))
         return;
-    if (type != NSEventTypeLeftMouseDown && type != NSEventTypeLeftMouseDragged)
+    if (!host_event_is_left_drag())
         return;
     window->user_placed = 1;
     if (cursor_grabbed)
         cursor_grab(0);   // the pointer moves with the drag (a click in the view grabs it again)
 }
 
-// The host window is its own delegate: the window notifications ours need (fullscreen, screen, moves) are observed.
-// Delivered at once (no queue), as a delegate's would be, so NSApp.currentEvent is the event that caused them.
-static void observe_window(NSNotificationName name, void (^handle)(Window *window, NSWindow *ns_window)) {
-    [[NSNotificationCenter defaultCenter] addObserverForName:name
-                                                      object:nil
-                                                       queue:nil
-                                                  usingBlock:^(NSNotification *notification) {
-                                                      NSWindow *ns_window = notification.object;
-                                                      Window *window = find_window_of_ns(ns_window);
-                                                      if (window)
-                                                          handle(window, ns_window);
-                                                  }];
+// What happens to the game's windows (host_windows_notify), as it happens
+static void on_entered_fullscreen(HostWindow *host) {
+    Window *window = find_window_of_host(host);
+    if (!window)
+        return;
+    layer_report(window, "entered fullscreen");
+    panel_mode_enter(host_window_display(host));
 }
-static void observe_windows(void) {
-    observe_window(NSWindowDidEnterFullScreenNotification, ^(Window *window, NSWindow *ns_window) {
-        layer_report(ns_window, "entered fullscreen");
-        panel_mode_enter(ns_window.screen);
-    });
-    observe_window(NSWindowDidChangeScreenNotification, ^(Window *window, NSWindow *ns_window) {
-        screen_info(ns_window);
-    });
-    observe_window(NSWindowWillExitFullScreenNotification, ^(Window *window, NSWindow *ns_window) {
-        rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key);
-        panel_mode_leave();
-    });
-    observe_window(NSWindowDidExitFullScreenNotification, ^(Window *window, NSWindow *ns_window) {
-        layer_report(ns_window, "left fullscreen");
-        rt_log("[cocoa] left fullscreen; last key event: %s", last_key);
-    });
-    observe_window(NSWindowWillMoveNotification, ^(Window *window, NSWindow *ns_window) {
+static void on_leaving_fullscreen(HostWindow *host) {
+    if (!find_window_of_host(host))
+        return;
+    rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key);
+    panel_mode_leave();
+}
+static void on_left_fullscreen(HostWindow *host) {
+    Window *window = find_window_of_host(host);
+    if (!window)
+        return;
+    layer_report(window, "left fullscreen");
+    rt_log("[cocoa] left fullscreen; last key event: %s", last_key);
+}
+static void on_changed_display(HostWindow *host) {
+    Window *window = find_window_of_host(host);
+    if (window)
+        screen_info(window);
+}
+static void on_will_move(HostWindow *host) {
+    Window *window = find_window_of_host(host);
+    if (window)
         window_will_move(window);
-    });
 }
+static void screens_changed(void);
 
 // a titled window that can go fullscreen in a space of its own; the game's frame is scaled to it at its aspect, with
 // black bars, as Windows scaling does
@@ -948,17 +802,6 @@ static const HostWindowStyle window_style = {
     .first_click_only_activates = 1,
 };
 
-// the NSWindow host_window_new made: the one showing the layer, else (RT_EMBED: the layer is the studio's) the window
-// that wasn't there before
-static NSWindow *new_ns_window(NSArray<NSWindow *> *before, CAMetalLayer *layer) {
-    for (NSWindow *candidate in NSApp.windows)
-        if (drawn_layer_of(candidate.contentView) == layer)
-            return candidate;
-    for (NSWindow *candidate in NSApp.windows)
-        if (![before containsObject:candidate])
-            return candidate;
-    return nil;
-}
 static void setup_layer(CAMetalLayer *layer) {
     if (feat(RT_F_METAL_HUD))
         hud_apply(layer);
@@ -976,23 +819,21 @@ static void setup_layer(CAMetalLayer *layer) {
 }
 // placed (RT_DISPLAY's screen, RT_F_CENTER_WINDOW, or the host's place) and shown
 static void show_new_window(Window *window) {
-    NSWindow *ns_window = ns_window_of(window);
-    NSScreen *chosen = chosen_screen();   // RT_DISPLAY
+    uint32_t chosen = chosen_display();   // RT_DISPLAY
     if (chosen)
-        center_window(ns_window, chosen);
+        host_window_center_on(window->host, chosen);
     else if (feat(RT_F_CENTER_WINDOW))
-        center_window(ns_window, nil);
+        host_window_center_on(window->host, 0);
     else
         host_window_center(window->host);
     if (rt_background()) {   // RT_BACKGROUND=1: shown, but neither focused nor brought forward (scripted runs)
-        [ns_window orderFrontRegardless];
-        [ns_window makeFirstResponder:ns_window.contentView];
+        host_window_show_inactive(window->host);
         rt_post_message(window->hwnd, WM_ACTIVATE, WA_ACTIVE, 0);   // the game runs as if it had the focus
         return;
     }
     host_window_show(window->host, 1, 1);
     if (feat(RT_F_BRING_FORWARD))
-        bring_forward(ns_window);
+        bring_forward(window);
 }
 
 // called from the game thread; returns the window's CAMetalLayer (retained)
@@ -1002,18 +843,16 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int he
     dispatch_sync(dispatch_get_main_queue(), ^{
         Window *window = calloc(1, sizeof *window);
         window->hwnd = hwnd;
-        NSArray<NSWindow *> *before = NSApp.windows;
         HostWindowStyle style = window_style;
         style.fitted_drawable = (rt_game.features2 & RT_F2_FIT_DRAWABLE) != 0;
         window->host = host_window_new(0, 0, width, height, style, title_copy, &window_events, window);
         layer = (__bridge CAMetalLayer *)host_window_layer(window->host);
-        window->ns_window = (__bridge void *)new_ns_window(before, layer);
         setup_layer(layer);
         window->layer = (__bridge void *)layer;
         show_new_window(window);
         windows = realloc(windows, (size_t)(window_count + 1) * sizeof *windows);
         windows[window_count++] = window;
-        screen_info(ns_window_of(window));
+        screen_info(window);
         layer.drawableSize = CGSizeMake(width, height);
     });
     free(title_copy);
@@ -1022,11 +861,15 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int he
 
 // the game's main window: key again when another window goes away
 static void focus_main(void) {
-    NSWindow *ns_window = ns_window_of(first_window());
-    if (!ns_window || !ns_window.isVisible || rt_background())
+    Window *window = first_window();
+    if (!window || rt_background())
         return;
-    [ns_window makeKeyAndOrderFront:nil];
-    [ns_window makeFirstResponder:ns_window.contentView];
+    int minimized;
+    int zoomed;
+    int visible;
+    host_window_state(window->host, &minimized, &zoomed, &visible);
+    if (visible)
+        host_window_make_key(window->host);
 }
 void rt_cocoa_set_visible(uint32_t hwnd, int visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1072,16 +915,6 @@ int rt_cocoa_drawable_size(void *layer, int *width, int *height) {
 // and kept its width, and the game's picture, scaled to fit that wide strip, sat in its middle, its left a black band
 // and its right off the screen. The window is scaled down to fit instead, the game's shape kept (the back buffer keeps
 // its size; the layer scales it).
-static NSSize fit_to_screen(NSWindow *ns_window, NSScreen *screen, NSSize size) {
-    NSRect area = (screen ?: NSScreen.mainScreen).visibleFrame;
-    NSSize chrome = NSMakeSize(ns_window.frame.size.width - ns_window.contentLayoutRect.size.width,
-                               ns_window.frame.size.height - ns_window.contentLayoutRect.size.height);
-    double fit =
-        fmin((area.size.width - chrome.width) / size.width, (area.size.height - chrome.height) / size.height);
-    if (fit < 1 && fit > 0)
-        size = NSMakeSize(floor(size.width * fit), floor(size.height * fit));
-    return size;
-}
 void rt_cocoa_set_size(uint32_t hwnd, int width, int height) {
     dispatch_async(dispatch_get_main_queue(), ^{
         Window *window = find_window(hwnd);
@@ -1090,68 +923,56 @@ void rt_cocoa_set_size(uint32_t hwnd, int width, int height) {
         // RT_F_CENTER_WINDOW: the game sizes its window after making it (FNV: to iSize W/H). A larger window grew past
         // the edge of its screen (and AppKit could count it on another screen), its title bar out of reach: centered
         // again instead, or (once the player has moved it) its top left kept.
-        NSWindow *ns_window = ns_window_of(window);
-        int place = feat(RT_F_CENTER_WINDOW) && ns_window && !window_is_fullscreen(window);
-        NSPoint top_left = NSMakePoint(ns_window.frame.origin.x, NSMaxY(ns_window.frame));
-        NSScreen *screen = ns_window.screen;   // before the resize (it can move the window to another screen's count)
-        NSSize size = NSMakeSize(width, height);
+        int place = feat(RT_F_CENTER_WINDOW) && !window_is_fullscreen(window);
+        double left;
+        double top;
+        host_window_top_left(window->host, &left, &top);
+        uint32_t display = host_window_display(window->host);   // before the resize (it can move it to another's count)
+        double fitted_width = width;
+        double fitted_height = height;
         if (place)
-            size = fit_to_screen(ns_window, screen, size);
-        host_window_resize(window->host, (int)size.width, (int)size.height);
+            host_window_fit_size(window->host, display, &fitted_width, &fitted_height);
+        host_window_resize(window->host, (int)fitted_width, (int)fitted_height);
         if (place && !window->user_placed)
-            center_window(ns_window, screen);
+            host_window_center_on(window->host, display);
         else if (place) {
-            [ns_window setFrameTopLeftPoint:top_left];
-            keep_title_bar_reachable(ns_window);
+            host_window_set_top_left(window->host, left, top);
+            host_window_keep_title_bar_reachable(window->host);
         }
         ((__bridge CAMetalLayer *)window->layer).drawableSize = CGSizeMake(width, height);
     });
 }
 
-// Borderless fullscreen (RT_BORDERLESS_FULLSCREEN): the window loses its frame and covers its screen. AppKit directly:
-// host_window_place_covering covers the main screen only and letterboxes the view rather than the layer, and the
-// window's frame and style are saved and put back exactly. (A window without a title bar takes the keyboard: the
-// host's window says it can.)
+// Borderless fullscreen (RT_BORDERLESS_FULLSCREEN): the window loses its frame and covers its screen
+// (host_window_cover: host_window_place_covering covers the main screen only and letterboxes the view rather than the
+// layer). (A window without a title bar takes the keyboard: the host's window says it can.)
 static void cover_screen(Window *window) {
-    NSWindow *ns_window = ns_window_of(window);
     rt_log("[cocoa] the game asks for fullscreen on: the window covers the screen (borderless)");
-    window->saved_frame = ns_window.frame;
-    window->saved_style = ns_window.styleMask;
     window->covers = 1;
-    NSScreen *screen = fullscreen_screen(ns_window);
-    panel_mode_enter(screen);   // the window is fitted to the screen again once its mode has changed
-    ns_window.styleMask = NSWindowStyleMaskBorderless;
-    NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
-    [ns_window setFrame:(screen ?: NSScreen.mainScreen).frame display:YES];
-    [ns_window makeKeyAndOrderFront:nil];
-    [ns_window makeFirstResponder:ns_window.contentView];
+    uint32_t display = fullscreen_display(window);
+    panel_mode_enter(display);   // the window is fitted to the screen again once its mode has changed
+    host_window_cover(window->host, display);
     if (!rt_background())
-        bring_forward(ns_window);
+        bring_forward(window);
 }
 static void uncover_screen(Window *window) {
-    NSWindow *ns_window = ns_window_of(window);
     rt_log("[cocoa] the game asks for fullscreen off: the window gets its frame back");
     window->covers = 0;
-    window->refit = panel_mode_leave();   // and the saved frame set again once the mode is back
-    NSApp.presentationOptions = NSApplicationPresentationDefault;
-    ns_window.styleMask = window->saved_style;
-    [ns_window setFrame:window->saved_frame display:YES];
-    [ns_window makeKeyAndOrderFront:nil];
-    [ns_window makeFirstResponder:ns_window.contentView];
+    window->refit = panel_mode_leave();   // and the kept frame set again once the mode is back
+    host_window_end_cover(window->host);
 }
 // a display's mode changed (RT_F_PANEL_MODE switching it, or the player): a borderless fullscreen window covers its
 // screen again, one leaving it gets its frame back, and the present size follows (screen_info)
 static void screens_changed(void) {
     for (int i = 0; i < window_count; i++) {
         Window *window = windows[i];
-        NSWindow *ns_window = ns_window_of(window);
         if (window->covers)
-            [ns_window setFrame:(ns_window.screen ?: NSScreen.mainScreen).frame display:YES];
+            host_window_cover_again(window->host);
         else if (window->refit) {
             window->refit = 0;
-            [ns_window setFrame:window->saved_frame display:YES];
+            host_window_restore_kept_frame(window->host);
         }
-        screen_info(ns_window);
+        screen_info(window);
     }
 }
 
@@ -1161,8 +982,7 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
         Window *window = find_window(hwnd);
         if (!window)
             return;
-        NSWindow *ns_window = ns_window_of(window);
-        if (borderless_fullscreen() && ns_window && !(ns_window.styleMask & NSWindowStyleMaskFullScreen)) {
+        if (borderless_fullscreen() && !host_window_is_fullscreen(window->host)) {
             if (on && !window->covers)
                 cover_screen(window);
             else if (!on && window->covers)
@@ -1172,11 +992,11 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
         if (host_window_is_fullscreen(window->host) == (on != 0))
             return;
         rt_log("[cocoa] the game asks for fullscreen %s (last key event: %s)", on ? "on" : "off", last_key);
-        if (on)
-            move_to_screen(ns_window, fullscreen_screen(ns_window));
+        if (on)   // centred on that display, no larger than it, before macOS fullscreen takes it there
+            host_window_move_to_display(window->host, fullscreen_display(window));
         host_window_set_fullscreen(window->host, on);
         if (on && !rt_background() && feat(RT_F_BRING_FORWARD))
-            bring_forward(ns_window);
+            bring_forward(window);
     });
     return 1;
 }
@@ -1245,41 +1065,37 @@ void rt_cocoa_screen_size(int *width, int *height) {
     host_active_screen_points(width, height);
 }
 // The display named name, or the largest, in pixels, with RT_F_PANEL_MODE at its panel's own pixels (fullscreen runs
-// there, whatever the desktop's scaled mode). host/display.h has neither displays' names nor their panels: AppKit and
-// CoreGraphics directly.
+// there, whatever the desktop's scaled mode). Any thread.
 static void named_screen_pixels(const char *name, int *width, int *height) {
-    __block int best_width = 0;
-    __block int best_height = 0;
-    void (^find)(void) = ^{
-        NSString *wanted = name && *name ? @(name) : nil;
-        NSArray<NSScreen *> *list = NSScreen.screens;
-        for (NSScreen *screen in NSScreen.screens)
-            if (wanted && [screen.localizedName isEqualToString:wanted])
-                list = @[ screen ];
-        for (NSScreen *screen in list) {
-            int screen_width = (int)(screen.frame.size.width * screen.backingScaleFactor);
-            int screen_height = (int)(screen.frame.size.height * screen.backingScaleFactor);
-            int panel_width;
-            int panel_height;
-            if (panel_mode_on() && panel_pixels(screen_display(screen), &panel_width, &panel_height)) {
-                screen_width = panel_width;
-                screen_height = panel_height;
-            }
-            if ((long)screen_width * screen_height > (long)best_width * best_height) {
-                best_width = screen_width;
-                best_height = screen_height;
-            }
+    HostScreen screens[MAX_SCREENS];
+    int count = host_screens(screens, MAX_SCREENS);
+    int first = 0;   // the screens looked at: all of them, or only the one named name
+    for (int i = 0; i < count; i++)
+        if (name && *name && !strcmp(screens[i].name, name)) {
+            first = i;
+            count = i + 1;
         }
-    };
-    if ([NSThread isMainThread])
-        find();
-    else
-        dispatch_sync(dispatch_get_main_queue(), find);
+    int best_width = 0;
+    int best_height = 0;
+    for (int i = first; i < count; i++) {
+        int screen_width = screens[i].backing_width;
+        int screen_height = screens[i].backing_height;
+        int panel_width;
+        int panel_height;
+        if (panel_mode_on() && host_display_panel_pixels(screens[i].id, &panel_width, &panel_height)) {
+            screen_width = panel_width;
+            screen_height = panel_height;
+        }
+        if ((long)screen_width * screen_height > (long)best_width * best_height) {
+            best_width = screen_width;
+            best_height = screen_height;
+        }
+    }
     *width = best_width;
     *height = best_height;
 }
 // a screen's size in pixels (Retina backing size; with RT_F_PANEL_MODE the panel's own): the desktop mode D3D-era games
-// cap their mode lists at. The display named name (NSScreen.localizedName); NULL or not connected: the largest
+// cap their mode lists at. The display named name (HostScreen.name); NULL or not connected: the largest
 void rt_cocoa_screen_pixels_of(const char *name, int *width, int *height) {
     int found_width;
     int found_height;
@@ -1377,11 +1193,13 @@ static void test_fullscreen(double at) {
         Window *window = first_window();
         if (!window)
             return;
-        NSWindow *ns_window = ns_window_of(window);
-        layer_report(ns_window, "before fullscreen");
+        layer_report(window, "before fullscreen");
         host_window_set_fullscreen(window->host, !host_window_is_fullscreen(window->host));
+        HostWindow *host = window->host;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            layer_report(ns_window, "4 s later");
+            Window *still_there = find_window_of_host(host);
+            if (still_there)
+                layer_report(still_there, "4 s later");
         });
     });
 }
@@ -1512,8 +1330,8 @@ static void command_shot(const char *name) {
     const char *dir = getenv("RT_SHOT_DIR");
     __block int number = 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        NSWindow *ns_window = ns_window_of(first_window());
-        number = ns_window ? (int)ns_window.windowNumber : 0;
+        Window *window = first_window();
+        number = window ? host_window_number(window->host) : 0;
     });
     char command[1200];
     snprintf(command, sizeof command, "screencapture -x -o -l %d '%s/%s.png' 2>&1", number, dir && *dir ? dir : ".",
@@ -1645,22 +1463,16 @@ static void autokeys_schedule(const char *keys) {
 // RT_SHOT_AT=5,20,60 (seconds after start), RT_SHOT_DIR=<folder>: saves a PNG of each of the game's own windows (and
 // only those: screencapture -l <window number>) at those times, for debugging what the game shows.
 static void shoot_windows(unsigned at, const char *dir) {
-    __block NSMutableArray<NSNumber *> *numbers = [NSMutableArray array];
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        for (NSWindow *ns_window in NSApp.windows)
-            if (ns_window.isVisible && ns_window.windowNumber > 0)
-                [numbers addObject:@(ns_window.windowNumber)];
-    });
-    int index = 0;
-    for (NSNumber *number in numbers) {
+    int numbers[64];
+    int count = host_visible_window_numbers(numbers, 64);
+    for (int index = 0; index < count; index++) {
         char command[1024];
-        snprintf(command, sizeof command, "screencapture -x -o -l %d '%s/shot_%02us_w%d.png' 2>&1", number.intValue,
+        snprintf(command, sizeof command, "screencapture -x -o -l %d '%s/shot_%02us_w%d.png' 2>&1", numbers[index],
                  dir && *dir ? dir : ".", at, index);
         int result = system(command);
-        rt_log("[shot] %us: window %d -> shot_%02us_w%d.png (%d)", at, number.intValue, at, index, result);
-        index++;
+        rt_log("[shot] %us: window %d -> shot_%02us_w%d.png (%d)", at, numbers[index], at, index, result);
     }
-    if (!numbers.count)
+    if (!count)
         rt_log("[shot] %us: no visible window", at);
 }
 static void *shot_thread(void *unused) {
@@ -1693,6 +1505,14 @@ static void on_app_activated(int active) {
 }
 // Quit (Cmd-Q) asks the game to close, as its window's close button does (WM_CLOSE), so it shuts down and saves the
 // way it does on Windows; a second Quit while it hasn't exited ends the process.
+static const HostWindowNotices window_notices = {
+    .entered_fullscreen = on_entered_fullscreen,
+    .leaving_fullscreen = on_leaving_fullscreen,
+    .left_fullscreen = on_left_fullscreen,
+    .changed_display = on_changed_display,
+    .will_move = on_will_move,
+    .displays_changed = screens_changed,
+};
 static const HostApp app_setup = { .activated = on_app_activated, .second_quit_ends = 1, .fullscreen_menu_item = 1 };
 static void (*game_main)(void);
 #define GAME_THREAD_STACK_SIZE (256u << 20)   // translated frames are large; the guest recurses deeply at load
@@ -1702,14 +1522,6 @@ static void *game_thread(void *unused) {
     return NULL;
 }
 
-// RT_F_NO_APP_NAP: a game: no App Nap (macOS stretches the timers and sleeps of an app in the background or covered by
-// other windows, and a frame limiter built on Sleep() then drops to a fraction of its rate).
-static void keep_app_awake(void) {
-    static id activity;
-    activity = [[NSProcessInfo processInfo]
-        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
-                          reason:@"game"];
-}
 
 void rt_cocoa_run(void (*main_function)(void)) {
     if (getenv("RT_SHOT_AT")) {
@@ -1717,15 +1529,11 @@ void rt_cocoa_run(void (*main_function)(void)) {
         pthread_create(&shot, NULL, shot_thread, NULL);
     }
     host_app_start(&app_setup);
+    // RT_F_NO_APP_NAP: a game: no App Nap (macOS stretches the timers and sleeps of an app in the background or
+    // covered by other windows, and a frame limiter built on Sleep() then drops to a fraction of its rate)
     if (feat(RT_F_NO_APP_NAP))
-        keep_app_awake();
-    observe_windows();
-    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                                                      object:nil
-                                                       queue:NSOperationQueue.mainQueue
-                                                  usingBlock:^(NSNotification *notification) {
-                                                      screens_changed();
-                                                  }];
+        host_app_keep_awake();
+    host_windows_notify(&window_notices);
     {   // controllers are known before the game first asks
         extern void gamepad_start(void);
         gamepad_start();
