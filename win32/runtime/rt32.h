@@ -184,6 +184,24 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // the child window under the cursor, in its coordinates, as on Windows
 #define RT_F2_FIT_DRAWABLE        (1u << 2)    // cocoa: the game's layer keeps its drawable's size and aspect, fitted in
                                                // the window on black (host fitted_drawable), mouse positions inside it
+#define RT_F2_METAL_DEPTH_CLEARS  (1u << 3)    // Metal: a depth/stencil-only clear quad leaves the colour targets alone,
+                                               // and a viewport within a pixel of the target counts as a full clear
+#define RT_F2_METAL_CONSTANT_STREAMS (1u << 4) // Metal: a bound vertex stream with stride 0 is a constant-step layout
+                                               // (every vertex reads the same element, as D3D9 does)
+#define RT_F2_METAL_SHORT_PIPELINE_WAIT (1u << 5) // Metal: a draw waits 30 ms (not 1 s) for a pipeline compiling in the
+                                               // background, then builds it itself
+#define RT_F2_WIN32_KEY_LPARAM    (1u << 6)    // cocoa: WM_KEYDOWN/UP's lParam carries the Windows scan code and the
+                                               // extended-key bit, and left/right Shift, Ctrl and Alt are told apart
+#define RT_F2_DRAG_MOTION         (1u << 7)    // cocoa: dragging with any mouse button moves the mouse as on Windows
+#define RT_F2_DINPUT_MOUSE_BUFFER (1u << 8)    // dinput8: the mouse's GetDeviceData returns buffered motion, wheel and
+                                               // button events (otherwise none: games read its state)
+#define RT_F2_DESTROY_CLOSES_WINDOW (1u << 9)  // user32: DestroyWindow closes the Mac window and drops its queued
+                                               // messages
+#define RT_F2_CHILD_WINDOW_LAYERS (1u << 10)   // user32: a child window presents through its top-level window's layer
+#define RT_F2_FULLSCREEN_ON_DISPLAY (1u << 11) // cocoa: going fullscreen moves the window to its display first
+#define RT_F2_CURSOR_ON_ACTIVATE  (1u << 12)   // cocoa: the game's cursor state is applied again when the app comes
+                                               // to the front
+#define RT_F2_STEAM_INTERFACES    (1u << 13)   // steam32: ISteamClient's GetISteam* calls return the interfaces
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
