@@ -1,4 +1,4 @@
-// host/process.h on macOS: dyld's executable path, and Mach's thread, host and VM queries.
+// host/process.h on macOS: dyld's executable path, Mach's thread, host and VM queries, and posix_spawn for commands.
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
@@ -6,6 +6,12 @@
 #include <mach/mach_vm.h>
 #endif
 #include "host/process.h"
+#if !TARGET_OS_IPHONE
+#include <errno.h>
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
 
 int host_executable_path(char *path, uint32_t size) {
     return _NSGetExecutablePath(path, &size) == 0;
@@ -81,4 +87,21 @@ int host_next_mapping(uint64_t *address, uint64_t *size, int *protection) {
     *size = length;
     *protection = info.protection;   // VM_PROT_READ/WRITE/EXECUTE are PROT_READ/WRITE/EXEC's values
     return 1;
+}
+
+int host_run_shell(const char *command) {
+#if TARGET_OS_IPHONE
+    (void)command;
+    return -1;   // an iOS app can't start other programs
+#else
+    char *arguments[] = { "sh", "-c", (char *)command, NULL };
+    pid_t child;
+    if (posix_spawn(&child, "/bin/sh", NULL, NULL, arguments, environ) != 0)
+        return -1;
+    int status;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR)
+            return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
 }

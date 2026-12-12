@@ -3,7 +3,6 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <MetalFX/MetalFX.h>
-#import <AppKit/NSScreen.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -12,6 +11,8 @@
 #include <stdlib.h>
 #include "rt32.h"
 #include "mtl_render.h"
+#include "host/process.h"
+#include "host/screen.h"
 
 id<MTLDevice> rt_metal_device(void);
 void *rt_window_layer(uint32_t hwnd);
@@ -1026,6 +1027,13 @@ int mtlr_fx_on = -1;
 static id<MTLFXSpatialScaler> fx;
 static id<MTLTexture> fx_out;
 static uint32_t fx_iw, fx_ih, fx_ow, fx_oh;
+// pixels per point of the main display (the first screen host_screens lists)
+static CGFloat main_screen_scale(void) {
+    HostScreen screen;
+    if (host_screens(&screen, 1) < 1)
+        return 1;
+    return screen.backing_scale;
+}
 // the size to present at: the window's pixels, fitted to the game's aspect (the game's own size when not upscaling)
 static CGSize fx_target(uint32_t w, uint32_t h) {
     // RT_F_METALFX_PRESENT turns it on by default; RT_METALFX=0/1 overrides either way
@@ -1036,7 +1044,7 @@ static CGSize fx_target(uint32_t w, uint32_t h) {
     if (!mtlr_fx_on || !layer)
         return CGSizeMake(w, h);
     extern float rt_cocoa_win_scale, rt_cocoa_panel_ratio;   // cocoa32.m: the game window's screen
-    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : NSScreen.mainScreen.backingScaleFactor;
+    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : main_screen_scale();
     if (scale < 1)
         scale = 1;
     CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
@@ -2328,7 +2336,7 @@ static void cache_new_shaders(void) {
     }
     if (!missing.count)
         return;
-    if (system("xcrun -sdk macosx -f metal >/dev/null 2>&1") != 0) {
+    if (host_run_shell("xcrun -sdk macosx -f metal >/dev/null 2>&1") != 0) {
         rt_log("[mtl] %lu shaders not in the shader cache; no Metal Toolchain (xcrun metal) to add them: they compile "
                "at run time",
                (unsigned long)missing.count);
@@ -2361,7 +2369,7 @@ static void cache_new_shaders(void) {
              folder.UTF8String, metal_flags, stamp, stamp, stamp, stamp, stamp, stamp, stamp, stamp);
     double started = now_ms();
     rt_log("[mtl] adding %lu new shaders to the shader cache in the background", (unsigned long)missing.count);
-    int status = system(shell_command);
+    int status = host_run_shell(shell_command);
     rt_log("[mtl] shader cache: %lu new shaders added (%.0f s, exit status %d); used from the next launch",
            (unsigned long)missing.count, (now_ms() - started) / 1000, status);
 }
