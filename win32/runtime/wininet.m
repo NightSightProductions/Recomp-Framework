@@ -1,99 +1,261 @@
-// WinINet (W functions) on NSURLSession: synchronous HTTP(S) requests. A request runs when HttpSendRequestW is
-// called and its whole body is kept for InternetReadFile. Async mode (INTERNET_FLAG_ASYNC) is not implemented: the
-// calls complete before they return. Added for BLR Classic.
-#import <Foundation/Foundation.h>
+// WinINet (W functions) on the host's HTTP client (host/http.h): synchronous HTTP(S) requests. A request runs when
+// HttpSendRequestW is called and its whole body is kept for InternetReadFile. Async mode (INTERNET_FLAG_ASYNC) is not
+// implemented: the calls complete before they return. Added for BLR Classic.
 #include "rt32.h"
+#include "host/http.h"
 
-typedef struct { int used, kind; char host[256]; uint16_t port; char verb[16], path[1024]; int secure;
-                 uint8_t *body; size_t len, pos; int status; } Inet;
+#define ERROR_INVALID_HANDLE 6
+#define ERROR_INTERNET_INVALID_URL 12005
+#define ERROR_INTERNET_UNRECOGNIZED_SCHEME 12006
+#define ERROR_INTERNET_INCORRECT_HANDLE_TYPE 12018
+#define ERROR_INTERNET_CANNOT_CONNECT 12029
+#define INTERNET_FLAG_SECURE 0x00800000u
+#define INTERNET_SCHEME_HTTP 3
+#define INTERNET_SCHEME_HTTPS 4
+
+// URL_COMPONENTSW: each part is a (pointer, length) pair; the scheme number and the port sit between them
+#define URL_SCHEME 4
+#define URL_SCHEME_NUMBER 12
+#define URL_HOST_NAME 16
+#define URL_PORT 24
+#define URL_USER_NAME 28
+#define URL_PASSWORD 36
+#define URL_PATH 44
+#define URL_EXTRA_INFO 52
+
+// One handle: a session (InternetOpen), a connection to a server (InternetConnect) or a request (HttpOpenRequest).
+typedef struct {
+    int used;
+    int kind;
+    char host[256];
+    uint16_t port;
+    char verb[16];
+    char path[1024];
+    int secure;
+    uint8_t *body;   // the response, whole
+    size_t len;
+    size_t pos;   // how much of it InternetReadFile has handed out
+    int status;
+} Inet;
 enum { K_SESSION = 1, K_CONNECT, K_REQUEST };
-static Inet inets[64];
-#define H_OF(i) (0x00CC0000u + (uint32_t)(i))
-static Inet *iget(uint32_t h) { uint32_t i = h - 0x00CC0000u; return i < 64 && inets[i].used ? &inets[i] : NULL; }
-static uint32_t inew(int kind) {
-    for (int i = 1; i < 64; i++) if (!inets[i].used) { memset(&inets[i], 0, sizeof inets[i]); inets[i].used = 1; inets[i].kind = kind; return H_OF(i); }
+#define MAX_HANDLES 64
+#define HANDLE_BASE 0x00CC0000u   // handles are this plus the slot, so a stray number isn't taken for one
+static Inet inets[MAX_HANDLES];
+
+static Inet *handle_object(uint32_t handle) {
+    uint32_t index = handle - HANDLE_BASE;
+    return index < MAX_HANDLES && inets[index].used ? &inets[index] : NULL;
+}
+
+// a new handle of `kind`; 0 when every slot is taken (slot 0 is never used, so no handle is HANDLE_BASE)
+static uint32_t new_handle(int kind) {
+    for (int i = 1; i < MAX_HANDLES; i++) {
+        if (!inets[i].used) {
+            memset(&inets[i], 0, sizeof inets[i]);
+            inets[i].used = 1;
+            inets[i].kind = kind;
+            return HANDLE_BASE + (uint32_t)i;
+        }
+    }
     return 0;
 }
-static int trace(void) { static int v = -1; if (v < 0) v = getenv("RT_NET_TRACE") != NULL; return v; }
-static void w8(uint32_t w, char *out, size_t n) { if (w) w_to_utf8((const uint16_t *)G2H(w), out, n); else if (n) out[0] = 0; }
+
+// RT_TRACE_NET=1: log each connection and request
+static int trace(void) {
+    static int trace_on = -1;
+    if (trace_on < 0)
+        trace_on = getenv("RT_TRACE_NET") != NULL;
+    return trace_on;
+}
+
+// a guest UTF-16 string (NULL: empty) as UTF-8
+static void guest_utf8(uint32_t wide, char *out, size_t size) {
+    if (wide)
+        w_to_utf8((const uint16_t *)G2H(wide), out, size);
+    else if (size)
+        out[0] = 0;
+}
 
 SHIM(wininet_InternetOpenW, 5) {   // (agent, access type, proxy, bypass, flags)
-    if (trace()) rt_log("[inet] InternetOpenW flags 0x%x", ARG(4));
-    return inew(K_SESSION);
+    if (trace())
+        rt_log("[inet] InternetOpenW flags 0x%x", ARG(4));
+    return new_handle(K_SESSION);
 }
+
 SHIM(wininet_InternetConnectW, 8) {   // (session, server, port, user, password, service, flags, context)
-    uint32_t h = inew(K_CONNECT); Inet *n = iget(h); if (!n) return 0;
-    w8(ARG(1), n->host, sizeof n->host); n->port = (uint16_t)ARG(2);
-    if (trace()) rt_log("[inet] InternetConnectW %s:%u", n->host, n->port);
-    return h;
+    uint32_t handle = new_handle(K_CONNECT);
+    Inet *connection = handle_object(handle);
+    if (!connection)
+        return 0;
+    guest_utf8(ARG(1), connection->host, sizeof connection->host);
+    connection->port = (uint16_t)ARG(2);
+    if (trace())
+        rt_log("[inet] InternetConnectW %s:%u", connection->host, connection->port);
+    return handle;
 }
+
 SHIM(wininet_HttpOpenRequestW, 8) {   // (connection, verb, object, version, referrer, accept types, flags, context)
-    Inet *cn = iget(ARG(0)); if (!cn) { LAST_ERROR = 6; return 0; }
-    uint32_t h = inew(K_REQUEST); Inet *r = iget(h); if (!r) return 0;
-    snprintf(r->host, sizeof r->host, "%s", cn->host); r->port = cn->port;
-    w8(ARG(1), r->verb, sizeof r->verb); if (!r->verb[0]) snprintf(r->verb, sizeof r->verb, "GET");
-    w8(ARG(2), r->path, sizeof r->path); r->secure = (ARG(6) & 0x00800000u) != 0 || r->port == 443;
-    return h;
-}
-SHIM(wininet_HttpSendRequestW, 5) {   // (request, headers, headers length, optional data, optional length)
-    Inet *r = iget(ARG(0)); if (!r) { LAST_ERROR = 6; return 0; }
-    if (!(rt_game.features & RT_F_NETWORK)) { LAST_ERROR = 12029; return 0; }   // network off: ERROR_INTERNET_CANNOT_CONNECT
-    char hdr[2048] = ""; w8(ARG(1), hdr, sizeof hdr);
-    char url[1400]; snprintf(url, sizeof url, "%s://%s:%u%s%s", r->secure ? "https" : "http", r->host, r->port ? r->port : (r->secure ? 443 : 80), r->path[0] == '/' ? "" : "/", r->path);
-    NSMutableURLRequest *q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithUTF8String:url]]];
-    if (!q) { LAST_ERROR = 12005; return 0; }   // ERROR_INTERNET_INVALID_URL
-    q.HTTPMethod = [NSString stringWithUTF8String:r->verb]; q.timeoutInterval = 15;
-    for (char *line = strtok(hdr, "\r\n"); line; line = strtok(NULL, "\r\n")) {
-        char *colon = strchr(line, ':'); if (!colon) continue; *colon = 0; char *v = colon + 1; while (*v == ' ') v++;
-        [q setValue:[NSString stringWithUTF8String:v] forHTTPHeaderField:[NSString stringWithUTF8String:line]];
+    Inet *connection = handle_object(ARG(0));
+    if (!connection) {
+        LAST_ERROR = ERROR_INVALID_HANDLE;
+        return 0;
     }
-    if (ARG(3) && ARG(4)) q.HTTPBody = [NSData dataWithBytes:G2H(ARG(3)) length:ARG(4)];
-    __block NSData *got = nil; __block NSInteger status = 0; __block NSError *err = nil;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [[NSURLSession.sharedSession dataTaskWithRequest:q completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
-        got = d; err = e; status = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-        dispatch_semaphore_signal(done);
-    }] resume];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    if (trace()) rt_log("[inet] %s %s -> %ld, %lu bytes%s", r->verb, url, (long)status, (unsigned long)got.length, err ? " (error)" : "");
-    if (err) { LAST_ERROR = 12029; return 0; }   // ERROR_INTERNET_CANNOT_CONNECT
-    free(r->body); r->len = got.length; r->pos = 0; r->status = (int)status;
-    r->body = malloc(r->len ? r->len : 1); if (r->len) memcpy(r->body, got.bytes, r->len);
+    uint32_t handle = new_handle(K_REQUEST);
+    Inet *request = handle_object(handle);
+    if (!request)
+        return 0;
+    snprintf(request->host, sizeof request->host, "%s", connection->host);
+    request->port = connection->port;
+    guest_utf8(ARG(1), request->verb, sizeof request->verb);
+    if (!request->verb[0])
+        snprintf(request->verb, sizeof request->verb, "GET");
+    guest_utf8(ARG(2), request->path, sizeof request->path);
+    request->secure = (ARG(6) & INTERNET_FLAG_SECURE) != 0 || request->port == 443;
+    return handle;
+}
+
+SHIM(wininet_HttpSendRequestW, 5) {   // (request, headers, headers length, optional data, optional length)
+    Inet *request = handle_object(ARG(0));
+    if (!request) {
+        LAST_ERROR = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    if (!(rt_game.features & RT_F_NETWORK)) {   // network off
+        LAST_ERROR = ERROR_INTERNET_CANNOT_CONNECT;
+        return 0;
+    }
+    char headers[2048] = "";
+    guest_utf8(ARG(1), headers, sizeof headers);
+    char url[1400];
+    uint16_t default_port = request->secure ? 443 : 80;
+    snprintf(url, sizeof url, "%s://%s:%u%s%s", request->secure ? "https" : "http", request->host,
+             request->port ? request->port : default_port, request->path[0] == '/' ? "" : "/", request->path);
+    HostHttpRequest http_request = {0};
+    http_request.method = request->verb;
+    http_request.url = url;
+    http_request.headers = headers;
+    if (ARG(3) && ARG(4)) {
+        http_request.body = G2H(ARG(3));
+        http_request.body_size = ARG(4);
+    }
+    http_request.timeout = 15;
+    // WinINet's synchronous mode: the call returns with the whole response
+    HostHttpResponse response = {0};
+    HostHttpResult result = host_http_request(&http_request, &response);
+    if (trace())
+        rt_log("[inet] %s %s -> %d, %lu bytes%s", request->verb, url, response.status,
+               (unsigned long)response.body_size, result == HOST_HTTP_OK ? "" : " (error)");
+    if (result == HOST_HTTP_INVALID_URL) {
+        LAST_ERROR = ERROR_INTERNET_INVALID_URL;
+        return 0;
+    }
+    if (result != HOST_HTTP_OK) {
+        LAST_ERROR = ERROR_INTERNET_CANNOT_CONNECT;
+        return 0;
+    }
+    free(request->body);
+    request->body = response.body;
+    request->len = response.body_size;
+    request->pos = 0;
+    request->status = response.status;
     return 1;
 }
+
 SHIM(wininet_InternetReadFile, 4) {   // (request, buffer, bytes wanted, bytes read*)
-    Inet *r = iget(ARG(0)); if (!r) { LAST_ERROR = 6; return 0; }
-    size_t n = r->len - r->pos; if (n > ARG(2)) n = ARG(2);
-    if (n) memcpy(G2H(ARG(1)), r->body + r->pos, n);
-    r->pos += n; if (ARG(3)) wr32(ARG(3), (uint32_t)n);
+    Inet *request = handle_object(ARG(0));
+    if (!request) {
+        LAST_ERROR = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    size_t count = request->len - request->pos;
+    if (count > ARG(2))
+        count = ARG(2);
+    if (count)
+        memcpy(G2H(ARG(1)), request->body + request->pos, count);
+    request->pos += count;
+    if (ARG(3))
+        wr32(ARG(3), (uint32_t)count);
     return 1;
 }
-SHIM(wininet_InternetCloseHandle, 1) { Inet *r = iget(ARG(0)); if (r) { free(r->body); r->used = 0; } return 1; }
-SHIM(wininet_InternetSetOptionW, 4) { return 1; }
-SHIM(wininet_InternetQueryOptionW, 4) { LAST_ERROR = 12018; return 0; }   // ERROR_INTERNET_INCORRECT_HANDLE_TYPE
-SHIM(wininet_InternetSetStatusCallbackW, 2) { return 0; }
+
+SHIM(wininet_InternetCloseHandle, 1) {
+    Inet *object = handle_object(ARG(0));
+    if (object) {
+        free(object->body);
+        object->used = 0;
+    }
+    return 1;
+}
+
+SHIM(wininet_InternetSetOptionW, 4) {
+    return 1;
+}
+
+SHIM(wininet_InternetQueryOptionW, 4) {
+    LAST_ERROR = ERROR_INTERNET_INCORRECT_HANDLE_TYPE;
+    return 0;
+}
+
+SHIM(wininet_InternetSetStatusCallbackW, 2) {
+    return 0;
+}
+
 // InternetCrackUrlW(url, length, flags, URL_COMPONENTSW *): a part whose pointer is NULL and length nonzero gets a
 // pointer into the URL and its length; a buffer gets a copy
-static void part(uint32_t uc, int off_ptr, uint32_t url, const uint16_t *start, size_t len) {
-    uint32_t p = rd32(uc + (uint32_t)off_ptr), n = rd32(uc + (uint32_t)off_ptr + 4);
-    if (!p) { if (n) { wr32(uc + (uint32_t)off_ptr, start ? url + (uint32_t)((const uint8_t *)start - (const uint8_t *)G2H(url)) : 0); wr32(uc + (uint32_t)off_ptr + 4, (uint32_t)len); } return; }
-    size_t k = len < n ? len : (n ? n - 1 : 0);
-    if (start) memcpy(G2H(p), start, 2 * k); wr16(p + 2 * (uint32_t)k, 0); wr32(uc + (uint32_t)off_ptr + 4, (uint32_t)k);
+static void url_part(uint32_t components, int field, uint32_t url, const uint16_t *start, size_t length) {
+    uint32_t pointer = rd32(components + (uint32_t)field);
+    uint32_t capacity = rd32(components + (uint32_t)field + 4);
+    if (!pointer) {
+        if (capacity) {
+            uint32_t guest_start = start ? url + (uint32_t)((const uint8_t *)start - (const uint8_t *)G2H(url)) : 0;
+            wr32(components + (uint32_t)field, guest_start);
+            wr32(components + (uint32_t)field + 4, (uint32_t)length);
+        }
+        return;
+    }
+    size_t copied = length < capacity ? length : (capacity ? capacity - 1 : 0);
+    if (start)
+        memcpy(G2H(pointer), start, 2 * copied);
+    wr16(pointer + 2 * (uint32_t)copied, 0);
+    wr32(components + (uint32_t)field + 4, (uint32_t)copied);
 }
+
 SHIM(wininet_InternetCrackUrlW, 4) {
-    uint32_t url = ARG(0), uc = ARG(3);
-    const uint16_t *u = (const uint16_t *)G2H(url); size_t L = ARG(1) ? ARG(1) : w_len(u);
-    size_t i = 0; while (i + 2 < L && !(u[i] == ':' && u[i + 1] == '/' && u[i + 2] == '/')) i++;
-    if (i + 2 >= L) { LAST_ERROR = 12006; return 0; }   // ERROR_INTERNET_UNRECOGNIZED_SCHEME
-    int secure = i == 5 && (u[4] == 's' || u[4] == 'S');
-    part(uc, 4, url, u, i); wr32(uc + 12, secure ? 4 : 3);   // INTERNET_SCHEME_HTTPS / HTTP
-    size_t hs = i + 3, he = hs; while (he < L && u[he] != '/' && u[he] != ':' && u[he] != '?') he++;
-    part(uc, 16, url, u + hs, he - hs);
-    uint16_t port = secure ? 443 : 80; size_t ps = he;
-    if (he < L && u[he] == ':') { port = 0; ps = he + 1; while (ps < L && u[ps] >= '0' && u[ps] <= '9') port = (uint16_t)(port * 10 + (u[ps++] - '0')); }
-    wr16(uc + 24, port);
-    part(uc, 28, url, NULL, 0); part(uc, 36, url, NULL, 0);
-    size_t qs = ps; while (qs < L && u[qs] != '?' && u[qs] != '#') qs++;
-    part(uc, 44, url, u + ps, qs - ps); part(uc, 52, url, u + qs, L - qs);
+    uint32_t url = ARG(0);
+    uint32_t components = ARG(3);
+    const uint16_t *text = (const uint16_t *)G2H(url);
+    size_t length = ARG(1) ? ARG(1) : w_len(text);
+    size_t scheme_length = 0;
+    while (scheme_length + 2 < length &&
+           !(text[scheme_length] == ':' && text[scheme_length + 1] == '/' && text[scheme_length + 2] == '/'))
+        scheme_length++;
+    if (scheme_length + 2 >= length) {
+        LAST_ERROR = ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+        return 0;
+    }
+    int secure = scheme_length == 5 && (text[4] == 's' || text[4] == 'S');
+    url_part(components, URL_SCHEME, url, text, scheme_length);
+    wr32(components + URL_SCHEME_NUMBER, secure ? INTERNET_SCHEME_HTTPS : INTERNET_SCHEME_HTTP);
+    size_t host_start = scheme_length + 3;
+    size_t host_end = host_start;
+    while (host_end < length && text[host_end] != '/' && text[host_end] != ':' && text[host_end] != '?')
+        host_end++;
+    url_part(components, URL_HOST_NAME, url, text + host_start, host_end - host_start);
+    uint16_t port = secure ? 443 : 80;
+    size_t path_start = host_end;
+    if (host_end < length && text[host_end] == ':') {
+        port = 0;
+        path_start = host_end + 1;
+        while (path_start < length && text[path_start] >= '0' && text[path_start] <= '9')
+            port = (uint16_t)(port * 10 + (text[path_start++] - '0'));
+    }
+    wr16(components + URL_PORT, port);
+    url_part(components, URL_USER_NAME, url, NULL, 0);
+    url_part(components, URL_PASSWORD, url, NULL, 0);
+    size_t query_start = path_start;
+    while (query_start < length && text[query_start] != '?' && text[query_start] != '#')
+        query_start++;
+    url_part(components, URL_PATH, url, text + path_start, query_start - path_start);
+    url_part(components, URL_EXTRA_INFO, url, text + query_start, length - query_start);
     return 1;
 }
