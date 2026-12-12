@@ -5,10 +5,14 @@
 #include <ctype.h>
 #include <strings.h>
 
-void rt_bind_crt_data(void);   // crt.c: MSVCR data exports (_acmdln, _commode, _fmode)
+void rt_bind_crt_data(void);   // crt.c: MSVCR data exports (_acmdln, _commode, _fmode, _iob)
 void rt_bind_imports(void) {
     for (int i = 0; i < ngimports; i++)
         wr32(gimports[i].slot, rt_host_fn(gimports[i].fn, gimports[i].name));
+    // A data export is a variable: the game reads through its slot (mov eax, [_fmode]) instead of calling it. The loop
+    // above gives those slots a host function's synthetic address like any import (0xFF000000 and up, where no
+    // variable is), so the game read whatever is there; for every game, they now point at a variable holding what the
+    // CRT's would. This corrects a wrong binding rather than changing a behaviour a game could rely on.
     rt_bind_crt_data();
 }
 

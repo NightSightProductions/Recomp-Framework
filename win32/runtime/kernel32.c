@@ -1645,7 +1645,7 @@ SHIM(kernel32_TlsAlloc, 0) {
     pthread_mutex_unlock(&tls_mu);
     return 0xFFFFFFFFu;   // TLS_OUT_OF_INDEXES
 }
-SHIM(kernel32_TlsFree, 1) { uint32_t i = ARG(0); if (i >= TLS_SLOTS) return 0; tls_used[i] = 0; return 1; }
+SHIM(kernel32_TlsFree, 1) { uint32_t i = ARG(0); if (i >= TLS_SLOTS) return 0; pthread_mutex_lock(&tls_mu); tls_used[i] = 0; pthread_mutex_unlock(&tls_mu); return 1; }
 // Windows clears a slot in every thread when it is freed (a reallocated index reads NULL everywhere): each slot has a
 // generation, bumped by TlsAlloc; a thread's value counts only if it was stored under the slot's current generation
 static __thread uint32_t tls_val_gen[TLS_SLOTS];

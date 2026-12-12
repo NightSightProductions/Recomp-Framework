@@ -822,8 +822,23 @@ CSHIM(crt___stdio_common_vswprintf) {
 }
 // (in all __stdio_common_* entry points the u64 options take stack slots 0-1, so the buffer is ARG(2))
 
+// sscanf_s and swscanf_s: the size of a %c, %s or %[ buffer (in characters) follows its pointer in the va_list.
+// A field that doesn't fit ends the scan, with the buffer emptied, as the secure CRT does. 0: no sizes (sscanf).
+static int scan_buffer_fits(uint32_t *ap, int sized_buffers, uint32_t dst, size_t needed, int wide) {
+    if (!sized_buffers)
+        return 1;
+    uint32_t capacity = rd32(*ap);
+    *ap += 4;
+    if (needed <= capacity)
+        return 1;
+    if (capacity && wide)
+        wr16(dst, 0);
+    else if (capacity)
+        wr8(dst, 0);
+    return 0;
+}
 // scanf: conversions write through guest pointers taken from the va_list (an array of pointers)
-static int gscan(const char *in, const char *fmt, uint32_t ap, int wide_args) {
+static int gscan(const char *in, const char *fmt, uint32_t ap, int wide_args, int sized_buffers) {
     const char *input = in;
     int assigned = 0;
     for (const char *format = fmt; *format;) {
@@ -898,6 +913,8 @@ static int gscan(const char *in, const char *fmt, uint32_t ap, int wide_args) {
             if (!suppress) {
                 uint32_t dst = rd32(ap);
                 ap += 4;
+                if (!scan_buffer_fits(&ap, sized_buffers, dst, count, wide_args && !is_short))
+                    break;
                 for (size_t i = 0; i < count; i++) {
                     if (wide_args && !is_short)
                         wr16(dst + 2 * (uint32_t)i, (uint8_t)input[i]);
@@ -941,7 +958,10 @@ static int gscan(const char *in, const char *fmt, uint32_t ap, int wide_args) {
             if (!suppress) {
                 uint32_t dst = rd32(ap);
                 ap += 4;
-                if ((wide_args && !is_short) || is_long) {
+                int wide_field = (wide_args && !is_short) || is_long;
+                if (!scan_buffer_fits(&ap, sized_buffers, dst, field_length + 1, wide_field))
+                    break;
+                if (wide_field) {
                     for (size_t i = 0; i <= field_length; i++)
                         wr16(dst + 2 * (uint32_t)i, (uint8_t)field[i]);
                 } else
@@ -994,7 +1014,7 @@ static int gscan(const char *in, const char *fmt, uint32_t ap, int wide_args) {
 }
 // __stdio_common_vsscanf(u64 options, const char *buf, size_t count, const char *fmt, locale, va_list)
 CSHIM(crt___stdio_common_vsscanf) {
-    return (uint32_t)gscan(STR(2), STR(4), ARG(6), 0);
+    return (uint32_t)gscan(STR(2), STR(4), ARG(6), 0, 0);
 }
 CSHIM(crt___stdio_common_vswscanf) {
     size_t input_length = w_len(WSTR(2));
@@ -1003,7 +1023,7 @@ CSHIM(crt___stdio_common_vswscanf) {
     char *format = malloc(format_length * 4 + 1);
     w_to_utf8(WSTR(2), in, input_length * 4 + 1);
     w_to_utf8(WSTR(4), format, format_length * 4 + 1);
-    int result = gscan(in, format, ARG(6), 1);
+    int result = gscan(in, format, ARG(6), 1, 0);
     free(in);
     free(format);
     return (uint32_t)result;
@@ -1199,29 +1219,11 @@ CSHIM(crt___getmainargs) {   // (int *argc, char ***argv, char ***envp, int expa
     return 0;
 }
 static uint32_t iob;   // FILE[3]: stdin, stdout, stderr (__iob_func, _iob)
-// data exports (_acmdln, _commode, _fmode): their IAT slots must hold a variable's address, not a function's
+void rt_bind_crt_data_tab(const GImport *imports, int count);
+// the exe's imports of the CRT's data exports (_acmdln, _commode, _fmode, _iob): their IAT slots must hold a
+// variable's address, not a function's
 void rt_bind_crt_data(void) {
-    for (int i = 0; i < ngimports; i++) {
-        const char *bang = strchr(gimports[i].name, '!');
-        if (!bang)
-            continue;
-        const char *name = bang + 1;
-        if (strncasecmp(gimports[i].name, "msvcr", 5))
-            continue;
-        uint32_t var = 0;
-        if (!strcmp(name, "_acmdln")) {
-            var = gcalloc(1, 4);
-            wr32(var, gstrdup(rt_cmdline));
-        } else if (!strcmp(name, "_commode") || !strcmp(name, "_fmode") || !strcmp(name, "_adjust_fdiv"))
-            var = gcalloc(1, 4);
-        else if (!strcmp(name, "_iob")) {
-            if (!iob)
-                iob = gcalloc(3, 32);
-            var = iob;   // MSVCR90: FILE _iob[3]
-        }
-        if (var)
-            wr32(gimports[i].slot, var);
-    }
+    rt_bind_crt_data_tab(gimports, ngimports);
 }
 
 // ---------------- MSVCR110/MSVCP110: printf/scanf, files, safe and wide strings, C++ exceptions ----------------
@@ -1370,20 +1372,20 @@ CSHIM(crt_wprintf) {
     free(text);
     return 0;
 }
-// scanf: the stack arguments after the format are the pointer array gscan expects.
-// ⚠ the _s forms take a buffer size after each %s/%c/%[ pointer; gscan does not skip those yet
+// scanf: the stack arguments after the format are the pointer array gscan expects; the _s forms put a buffer size
+// after each %c, %s and %[ pointer
 CSHIM(crt_sscanf) {
-    return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0);
+    return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0, 0);
 }
 CSHIM(crt_sscanf_s) {
-    return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0);
+    return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0, 1);
 }
 CSHIM(crt_swscanf_s) {
     size_t input_length = w_len(WSTR(0)), format_length = w_len(WSTR(1));
     char *input = malloc(input_length * 4 + 1), *format = malloc(format_length * 4 + 1);
     w_to_utf8(WSTR(0), input, input_length * 4 + 1);
     w_to_utf8(WSTR(1), format, format_length * 4 + 1);
-    int result = gscan(input, format, VA_AT(2), 1);
+    int result = gscan(input, format, VA_AT(2), 1, 1);
     free(input);
     free(format);
     return (uint32_t)result;
@@ -2316,7 +2318,7 @@ CSHIM(crt_vfprintf) {
     free(text);
     return (uint32_t)length;
 }
-// data exports (bound by rt_bind_crt_data*): the rest of what the DLL CRTs reach as variables
+// the CRT data exports in an import table (the exe's or a recompiled DLL's): each slot gets a variable of its own
 void rt_bind_crt_data_tab(const GImport *imports, int count) {
     for (int i = 0; i < count && imports[i].name; i++) {
         const char *bang = strchr(imports[i].name, '!');
