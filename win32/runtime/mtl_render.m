@@ -1316,8 +1316,7 @@ static const char *motion_src =
 // most: d3d9_metal.cpp (mark_skin) sets stencil bit 0x80 of the scene's depth where skinned meshes were drawn, and the
 // kernel marks those pixels, and any within RT_TAA_REACTIVE_RADIUS pixels (default 6: the trail behind something
 // moving), at strength RT_TAA_REACTIVE_VALUE (default 0.8). The first-person arms and weapon (fp) are left out.
-// RT_TAA_REACTIVE=0: no mask. RT_TAA_REACTIVE_STATS: the share of pixels marked, logged, and the mask written to
-// RT_SHOT_DIR/react_<n>.pgm every 120 frames (debugging: it waits for the GPU each frame).
+// RT_TAA_REACTIVE=0: no mask.
 // (Tried first: comparing each pixel's distance with last frame's. Thin static things (fences, wires) got marked while
 // the camera turned, and someone walking across the view keeps nearly the same distance, so only their edges showed.)
 static const char *motion_cam_src =
@@ -1330,8 +1329,7 @@ static const char *motion_cam_src =
     "                   texture2d<uint, access::read> stn [[texture(4)]], constant Cam &k [[buffer(0)]],\n"
     "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], constant uint "
     "&mask_on [[buffer(3)]],\n"
-    "                   constant float &rval [[buffer(4)]], constant int &rad [[buffer(5)]], device atomic_uint *cnt "
-    "[[buffer(6)]],\n"
+    "                   constant float &rval [[buffer(4)]], constant int &rad [[buffer(5)]],\n"
     "                   uint2 p [[thread_position_in_grid]]) {\n"
     "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
     "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
@@ -1346,7 +1344,7 @@ static const char *motion_cam_src =
     "            int2 s = clamp(qi + int2(round(float2(cos(a), sin(a)) * float(rad))), int2(0), lim);\n"
     "            hit = (stn.read(uint2(s)).r & 0x80u) != 0;\n"
     "        }\n"
-    "        if (hit) { m = half(rval); atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed); }\n"
+    "        if (hit) m = half(rval);\n"
     "    }\n"
     "    react.write(half4(m, 0, 0, 0), p);\n"
     "    float z = dep.read(q);\n"
@@ -1372,7 +1370,6 @@ static id<MTLTexture> tfx_react;
 static int tfx_reactive = -1;
 const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene_upscale: 33 floats (see motion_cam_src)
 static void scratch_depth_is_read(MtlTex t);
-float mtlr_mv_sign = 1;   // debugging: the motion vectors' sign as MetalFX reads them (d3d9_metal.cpp taa.cfg mvsign)
 // the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
 float mvj_x, mvj_y;
 // Scalers for configurations the scene left, kept for when it comes back. A game can alternate between two (FNV draws
@@ -1630,56 +1627,6 @@ scaler_ready:
             dummy_react = [device newTextureWithDescriptor:x];
         }
         int react_on = by_cam && tfx_react && stn_view;
-        // RT_TAA_REACTIVE_STATS (debugging): the share of pixels the previous frame's mask marked, every 120 frames, and
-        // the mask itself to RT_SHOT_DIR/react_<n>.pgm. Waits for the GPU, before this frame's encoders.
-        static id<MTLBuffer> react_cnt;
-        static int stats = -1, frames, counted;
-        static uint64_t marked, seen;
-        if (stats < 0)
-            stats = getenv("RT_TAA_REACTIVE_STATS") != NULL;
-        if (!react_cnt)
-            react_cnt = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-        if (stats && counted) {
-            mtlr_wait_idle();
-            ensure_command_buffer();
-            end_encoder();
-            marked += *(uint32_t *)react_cnt.contents;
-            seen += (uint64_t)iw * ih;
-            if (++frames % 120 == 0) {
-                rt_log("[mtl] reactive mask: %.2f%% of pixels over the last 120 frames",
-                       seen ? 100.0 * (double)marked / (double)seen : 0.0);
-                marked = seen = 0;
-            }
-            if (frames % 120 == 1 && getenv("RT_SHOT_DIR")) {
-                static int dumps;
-                id<MTLBuffer> rb = [device newBufferWithLength:(NSUInteger)iw * ih
-                                                       options:MTLResourceStorageModeShared];
-                id<MTLBlitCommandEncoder> be = [command_buffer blitCommandEncoder];
-                [be copyFromTexture:tfx_react
-                                 sourceSlice:0
-                                 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(iw, ih, 1)
-                                    toBuffer:rb
-                           destinationOffset:0
-                      destinationBytesPerRow:iw
-                    destinationBytesPerImage:(NSUInteger)iw * ih];
-                [be endEncoding];
-                mtlr_wait_idle();
-                ensure_command_buffer();
-                end_encoder();
-                char path[1200];
-                snprintf(path, sizeof path, "%s/react_%02d.pgm", getenv("RT_SHOT_DIR"), dumps++);
-                FILE *f = fopen(path, "wb");
-                if (f) {
-                    fprintf(f, "P5\n%u %u\n255\n", iw, ih);
-                    fwrite(rb.contents, 1, (size_t)iw * ih, f);
-                    fclose(f);
-                }
-            }
-        }
-        *(uint32_t *)react_cnt.contents = 0;
-        counted = react_on;
         id<MTLComputeCommandEncoder> ce = [command_buffer computeCommandEncoder];
         [ce setComputePipelineState:by_cam ? motion_cam_pso : motion_pso];
         uint32_t has_fp = zf && zf->tex ? 1 : 0;
@@ -1710,7 +1657,6 @@ scaler_ready:
             [ce setBytes:&mask_on length:4 atIndex:3];
             [ce setBytes:&rval length:4 atIndex:4];
             [ce setBytes:&rad length:4 atIndex:5];
-            [ce setBuffer:react_cnt offset:0 atIndex:6];
         }
         [ce dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [ce endEncoding];
@@ -1722,8 +1668,8 @@ scaler_ready:
         tfx.outputTexture = out;
         tfx.inputContentWidth = iw;
         tfx.inputContentHeight = ih;
-        tfx.motionVectorScaleX = mtlr_mv_sign * (float)iw;
-        tfx.motionVectorScaleY = mtlr_mv_sign * (float)ih;
+        tfx.motionVectorScaleX = (float)iw;
+        tfx.motionVectorScaleY = (float)ih;
         tfx.jitterOffsetX = jx;
         tfx.jitterOffsetY = jy;
         tfx.depthReversed = NO;
