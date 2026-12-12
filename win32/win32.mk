@@ -128,8 +128,9 @@ FW_OPTIONAL ?=
 RT_OBJ  += $(patsubst %,$(BUILD)/w32/optional/%.o,$(FW_OPTIONAL))
 # controllers: the shared GameController/XInput module of the 64-bit runtime (framework/runtime/gamepad.m)
 RT_OBJ  += $(BUILD)/w32/gamepad.o
-# the host's windows, and the screens and window placement of host/screen.h, which cocoa32.m is built on
-HOST_EXTRA = window.m screen.m
+# the host's windows, the screens and window placement of host/screen.h, which cocoa32.m is built on, and the HTTP
+# requests of host/http.h, which wininet.m makes
+HOST_EXTRA = window.m screen.m http.m
 include $(FW)/host/host.mk
 RT_OBJ  += $(HOST_OBJ)
 $(BUILD)/w32/gamepad.o: $(FW)/win64/runtime/gamepad.m
