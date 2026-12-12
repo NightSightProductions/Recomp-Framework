@@ -1503,10 +1503,57 @@ CSHIM(crt__fstat64i32) {
     put_stat(ARG(1), &st, 0);
     return 0;
 }
+// the folder functions, through the same path mapping as the ANSI ones
+// The folders above the game's own and its save folder exist on a PC (C:\Users\Player, above
+// C:\Users\Player\Documents), though nothing on the Mac stands for them: making one fails as for any folder that
+// exists, so a game that makes a path one folder at a time goes on to the folders it owns
+static int is_folder_above_mapped(const char *windows_path) {
+    const char *mapped[2] = { rt_game.docs_dir, rt_game.win_dir };
+    size_t length = strlen(windows_path);
+    while (length && (windows_path[length - 1] == '\\' || windows_path[length - 1] == '/'))
+        length--;
+    for (int i = 0; i < 2; i++)
+        if (length < strlen(mapped[i]) && !strncasecmp(mapped[i], windows_path, length) && mapped[i][length] == '\\')
+            return 1;
+    return 0;
+}
+// the Microsoft C runtime's errno values
+#define CRT_ENOENT 2
+#define CRT_EACCES 13
+#define CRT_EEXIST 17
+static void set_crt_errno(CPU *c, uint32_t value) {
+    wr32(c->fsbase + 0xF00, value);   // where _errno puts it
+}
+// Changing to a folder above the mapped ones succeeds and leaves the host's folder as it is: games test whether a
+// folder exists this way (Clickteam's INI object, before making each folder of its path)
+CSHIM(crt__wchdir) {
+    char path[1024];
+    char host[2048];
+    w_to_utf8(WSTR(0), path, sizeof path);
+    if (is_folder_above_mapped(path))
+        return 0;
+    if (!chdir(rt_host_path(path, host, sizeof host)))
+        return 0;
+    set_crt_errno(c, CRT_ENOENT);
+    return 0xFFFFFFFFu;
+}
 CSHIM(crt__wmkdir) {
-    char a[1024], p[1024];
-    w_to_utf8(WSTR(0), a, sizeof a);
-    return (uint32_t)mkdir(rt_host_path(a, p, sizeof p), 0755);
+    char path[1024];
+    char host[2048];
+    w_to_utf8(WSTR(0), path, sizeof path);
+    if (is_folder_above_mapped(path)) {
+        set_crt_errno(c, CRT_EEXIST);
+        return 0xFFFFFFFFu;
+    }
+    if (!mkdir(rt_host_path(path, host, sizeof host), 0755))
+        return 0;
+    if (errno == EEXIST)
+        set_crt_errno(c, CRT_EEXIST);
+    else if (errno == ENOENT)
+        set_crt_errno(c, CRT_ENOENT);
+    else
+        set_crt_errno(c, CRT_EACCES);
+    return 0xFFFFFFFFu;
 }
 CSHIM(crt__wutime64) {
     return 0;
@@ -2853,3 +2900,66 @@ RAWSHIM(crt_tan) {
 // clang-format off
 CI1(tan, tan(x))
 // clang-format on
+
+// ---------------- wide strings and _ftol (Clickteam Fusion's runtime) ----------------
+// _ftol: st0 truncated to a 64-bit integer in edx:eax, popped
+RAWSHIM(crt__ftol) {
+    double value = ST(0);
+    FPOP(c);
+    int64_t integer = (value != value || value >= 9223372036854775808.0 || value < -9223372036854775808.0)
+                          ? INT64_MIN
+                          : (int64_t)value;
+    c->eax = (uint32_t)integer;
+    c->edx = (uint32_t)((uint64_t)integer >> 32);
+}
+// wide-character strings
+static uint32_t wide_length(uint32_t string) {
+    uint32_t length = 0;
+    while (rd16(string + 2 * length))
+        length++;
+    return length;
+}
+CSHIM(crt_wcscpy) {
+    uint32_t length = wide_length(ARG(1));
+    memmove(G2H(ARG(0)), G2H(ARG(1)), 2 * (length + 1));
+    return ARG(0);
+}
+CSHIM(crt_wcscat) {
+    uint32_t end = ARG(0) + 2 * wide_length(ARG(0));
+    uint32_t length = wide_length(ARG(1));
+    memmove(G2H(end), G2H(ARG(1)), 2 * (length + 1));
+    return ARG(0);
+}
+// (destination, source, count): at most count characters appended, always terminated
+CSHIM(crt_wcsncat) {
+    uint32_t end = ARG(0) + 2 * wide_length(ARG(0));
+    uint32_t length = wide_length(ARG(1));
+    if (length > ARG(2))
+        length = ARG(2);
+    memmove(G2H(end), G2H(ARG(1)), 2 * length);
+    wr16(end + 2 * length, 0);
+    return ARG(0);
+}
+// (value, buffer, radix)
+CSHIM(crt__itow) {
+    char text[40];
+    int32_t value = (int32_t)ARG(0);
+    uint32_t radix = ARG(2);
+    if (radix == 10)
+        snprintf(text, sizeof text, "%d", value);
+    else {
+        uint32_t magnitude = (uint32_t)value;
+        char digits[40];
+        int count = 0;
+        do {
+            uint32_t digit = magnitude % radix;
+            digits[count++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+            magnitude /= radix;
+        } while (magnitude && count < 39);
+        for (int i = 0; i < count; i++)
+            text[i] = digits[count - 1 - i];
+        text[count] = 0;
+    }
+    utf8_to_w(text, (uint16_t *)G2H(ARG(1)), 40);
+    return ARG(1);
+}

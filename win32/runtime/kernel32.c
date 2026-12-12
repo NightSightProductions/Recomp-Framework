@@ -1129,6 +1129,10 @@ SHIM(kernel32_SetCurrentDirectoryA, 1) {
     snprintf(cwd_win, sizeof cwd_win, "%s", STR(0));
     return 1;
 }
+// the game's current directory (a Windows path), for the DLL search (rt32.c)
+const char *rt_current_directory(void) {
+    return cwd_win[0] ? cwd_win : rt_game.win_dir;
+}
 
 // ---------------- INI files ----------------
 static int ini_find(FILE *file, const char *section, const char *key, char *out, size_t size) {
@@ -1384,9 +1388,15 @@ SHIM(kernel32_GetCommandLineA, 0) {
 static int dll_known(const char *name);
 static uint32_t dll_load(const char *name);   // below (batch 2)
 const RtModule *rt_module_find(const char *name);   // rt32.c
-// a recompiled DLL is always found; system DLLs get handles only with RT_F_SYSTEM_DLL_HANDLES (off: 0, error 126)
+int rt_module_is_loaded(const RtModule *m);
+const char *rt_module_windows_path(const RtModule *m);
+uint32_t rt_module_load(CPU *c, const char *windows_path);
+// a recompiled DLL is found once loaded; system DLLs get handles only with RT_F_SYSTEM_DLL_HANDLES (off: 0, error 126)
 static int module_handle_known(const char *name) {
-    return rt_module_find(name) || ((rt_game.features & RT_F_SYSTEM_DLL_HANDLES) && dll_known(name));
+    const RtModule *m = rt_module_find(name);
+    if (m && rt_module_is_loaded(m))
+        return 1;
+    return (rt_game.features & RT_F_SYSTEM_DLL_HANDLES) && dll_known(name);
 }
 SHIM(kernel32_GetModuleHandleA, 1) {
     const char *name = STR(0);
@@ -1408,6 +1418,32 @@ SHIM(kernel32_GetModuleHandleW, 1) {
         return dll_load(name);
     LAST_ERROR = 126;   // ERROR_MOD_NOT_FOUND
     return 0;
+}
+// (flags, name or an address in the module, out handle): the handle, as GetModuleHandle gives it
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
+SHIM(kernel32_GetModuleHandleExW, 3) {
+    const RtModule *rt_module_containing(uint32_t address);   // rt32.c
+    uint32_t handle = gimage_base;
+    if (ARG(0) & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
+        const RtModule *m = rt_module_containing(ARG(1));
+        if (m)
+            handle = m->base;
+    } else if (ARG(1)) {
+        char name[260];
+        w_to_utf8(WSTR(1), name, sizeof name);
+        handle = 0;
+        if (!strcasecmp(name, rt_game.exe))
+            handle = gimage_base;
+        else if (module_handle_known(name))
+            handle = dll_load(name);
+    }
+    if (ARG(2))
+        wr32(ARG(2), handle);
+    if (!handle) {
+        LAST_ERROR = 126;   // ERROR_MOD_NOT_FOUND
+        return 0;
+    }
+    return 1;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
     char path[512];
@@ -1706,7 +1742,7 @@ static uint32_t dll_load(const char *n) {
     // dinput8.dll loads the real one from there)
     int system = strcasestr(n, "\\system32\\") || strcasestr(n, "\\syswow64\\");
     if (system) { const char *b = strrchr(n, '\\'); n = b ? b + 1 : n; }
-    if (!system) { const RtModule *m = rt_module_find(n); if (m) { if (trace) rt_log("[dll] LoadLibrary %s -> module at 0x%x", n, m->base); return m->base; } }
+    if (!system) { const RtModule *m = rt_module_find(n); if (m && rt_module_is_loaded(m)) { if (trace) rt_log("[dll] LoadLibrary %s -> module at 0x%x", n, m->base); return m->base; } }
     if (!dll_known(n)) { if (trace) rt_log("[dll] LoadLibrary %s -> not available", n); LAST_ERROR = 126; return 0; }
     for (int i = 0; i < ndlls; i++) if (!strcasecmp(dll_names[i], n)) return 0x7FF00000u + 0x10000u * (uint32_t)i;
     if (ndlls >= 64) { LAST_ERROR = 8; return 0; }
@@ -1714,9 +1750,11 @@ static uint32_t dll_load(const char *n) {
     if (trace) rt_log("[dll] LoadLibrary %s -> handle %d", n, ndlls);
     return 0x7FF00000u + 0x10000u * (uint32_t)ndlls++;
 }
-SHIM(kernel32_LoadLibraryA, 1) { return dll_load(STR(0)); }
-SHIM(kernel32_LoadLibraryExA, 3) { return dll_load(STR(0)); }
-SHIM(kernel32_LoadLibraryW, 1) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); return dll_load(n); }
+// a module not loaded yet loads now (RT_F2_MODULES_ON_LOAD), from the file named
+SHIM(kernel32_LoadLibraryA, 1) { rt_module_load(c, STR(0)); return dll_load(STR(0)); }
+SHIM(kernel32_LoadLibraryExA, 3) { rt_module_load(c, STR(0)); return dll_load(STR(0)); }
+SHIM(kernel32_LoadLibraryW, 1) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); rt_module_load(c, n); return dll_load(n); }
+SHIM(kernel32_LoadLibraryExW, 3) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); rt_module_load(c, n); return dll_load(n); }
 SHIM(kernel32_FreeLibrary, 1) { return 1; }
 SHIM(kernel32_GetProcAddress, 2) {
     uint32_t h = ARG(0), name = ARG(1);
@@ -1748,6 +1786,8 @@ SHIM(kernel32_GetProcAddress, 2) {
 SHIM(kernel32_GetModuleFileNameW, 3) {   // (module, buf, size): the exe (or a recompiled DLL) in the Windows install folder
     const RtModule *m = ARG(0) ? rt_module_at(ARG(0)) : NULL;
     char p[512]; snprintf(p, sizeof p, "%s\\%s", rt_game.win_dir, m ? m->name : rt_game.exe);
+    if (m && rt_module_windows_path(m))   // a module the game loaded from a file of its own
+        snprintf(p, sizeof p, "%s", rt_module_windows_path(m));
     uint16_t w[512]; utf8_to_w(p, w, 512);
     uint32_t n = ARG(2), len = (uint32_t)w_len(w); if (!n) return 0;
     if (len >= n) { len = n - 1; LAST_ERROR = 122; }
@@ -1828,7 +1868,8 @@ SHIM(kernel32_GetFullPathNameW, 4) {
     if (ARG(3)) { uint32_t last = 0; for (uint32_t i = 0; i < len; i++) if (w[i] == '\\') last = i + 1; wr32(ARG(3), ARG(2) + 2 * last); }
     return len;
 }
-SHIM(kernel32_GetTempPathW, 2) {
+// weak: C:\Temp\ maps to a folder that doesn't exist on the Mac; a game that writes temp files gives its own
+WEAK_SHIM(kernel32_GetTempPathW, 2) {
     uint16_t w[64]; utf8_to_w("C:\\Temp\\", w, 64); uint32_t len = (uint32_t)w_len(w);
     if (ARG(0) <= len) return len + 1;
     memcpy(G2H(ARG(1)), w, (len + 1) * 2); return len;
@@ -1932,43 +1973,7 @@ SHIM(kernel32_SystemTimeToFileTime, 2) {
 // IMAGE_RESOURCE_DIRECTORY (16 bytes; named count at +12, id count at +14) followed by 8-byte entries
 // {name or id, offset}; a high bit in the offset means "subdirectory", in the name "string at this offset"
 // (u16 length + UTF-16). The HRSRC returned is the guest address of the IMAGE_RESOURCE_DATA_ENTRY {rva, size, ...}.
-static uint32_t rsrc_root(uint32_t mod) {
-    uint32_t base = rd32(rt_peb + 0x08);
-    if (mod && mod != base) return 0;
-    uint32_t pe = base + rd32(base + 0x3C);
-    if (rd32(pe) != 0x4550) return 0;
-    uint32_t rva = rd32(pe + 0x18 + 0x60 + 2 * 8);   // optional header (PE32) data directory 2: resources
-    return rva ? base + rva : 0;
-}
-static uint32_t rsrc_find(uint32_t root, uint32_t dir, uint32_t key) {   // -> the matching entry's offset field, or 0
-    uint32_t named = rd16(dir + 12), ids = rd16(dir + 14);
-    int is_id = (key >> 16) == 0; uint32_t id = key;
-    const uint16_t *w = is_id ? NULL : (const uint16_t *)G2H(key);
-    if (w && w[0] == '#') { id = 0; for (w++; *w >= '0' && *w <= '9'; w++) id = id * 10 + (*w - '0'); is_id = 1; }
-    for (uint32_t i = 0; i < named + ids; i++) {
-        uint32_t e = dir + 16 + i * 8, n = rd32(e);
-        if (is_id) { if (!(n & 0x80000000u) && n == id) return rd32(e + 4); continue; }
-        if (!(n & 0x80000000u)) continue;
-        uint32_t str = root + (n & 0x7FFFFFFFu), len = rd16(str), k = 0;
-        for (; k < len && w[k] && towupper(w[k]) == towupper(rd16(str + 2 + k * 2)); k++) {}
-        if (k == len && !w[k]) return rd32(e + 4);
-    }
-    return 0;
-}
-SHIM(kernel32_FindResourceW, 3) {   // (module, name, type)
-    uint32_t root = rsrc_root(ARG(0)), o;
-    if (!root) { LAST_ERROR = 1812; return 0; }                                       // ERROR_RESOURCE_DATA_NOT_FOUND
-    if (!((o = rsrc_find(root, root, ARG(2))) & 0x80000000u)) { LAST_ERROR = 1813; return 0; }   // ERROR_RESOURCE_TYPE_NOT_FOUND
-    if (!((o = rsrc_find(root, root + (o & 0x7FFFFFFFu), ARG(1))) & 0x80000000u)) { LAST_ERROR = 1814; return 0; }   // ..._NAME_NOT_FOUND
-    uint32_t lang = root + (o & 0x7FFFFFFFu);
-    if (rd16(lang + 12) + rd16(lang + 14) == 0) { LAST_ERROR = 1815; return 0; }
-    o = rd32(lang + 16 + 4);                                                           // the first language
-    if (o & 0x80000000u) { LAST_ERROR = 1815; return 0; }
-    return root + o;
-}
-SHIM(kernel32_LoadResource, 2) { return ARG(1) ? rd32(rt_peb + 0x08) + rd32(ARG(1)) : 0; }   // (module, HRSRC) -> the data
-SHIM(kernel32_LockResource, 1) { return ARG(0); }
-SHIM(kernel32_SizeofResource, 2) { return ARG(1) ? rd32(ARG(1) + 4) : 0; }
+// FindResource, LoadResource, LockResource, SizeofResource: resources32.c, for the exe and the recompiled DLLs
 // FindFirstFileW/FindNextFileW: forward to the A versions, then widen the WIN32_FIND_DATA name fields
 void I_kernel32_FindFirstFileA(CPU *); void I_kernel32_FindNextFileA(CPU *);
 static void find_widen(uint32_t a, uint32_t w) {   // WIN32_FIND_DATAA (320 bytes) -> W (592 bytes)
@@ -2035,6 +2040,8 @@ SHIM(kernel32_GlobalMemoryStatus, 1) {   // MEMORYSTATUS: 32-bit counts, capped 
 SHIM(kernel32_GetModuleFileNameA, 3) {
     const RtModule *m = ARG(0) ? rt_module_at(ARG(0)) : NULL;
     char p[512]; snprintf(p, sizeof p, "%s\\%s", rt_game.win_dir, m ? m->name : rt_game.exe);
+    if (m && rt_module_windows_path(m))   // a module the game loaded from a file of its own
+        snprintf(p, sizeof p, "%s", rt_module_windows_path(m));
     uint32_t n = ARG(2), len = (uint32_t)strlen(p); if (!n) return 0;
     if (len >= n) { len = n - 1; LAST_ERROR = 122; }
     memcpy(G2H(ARG(1)), p, len); wr8(ARG(1) + len, 0); return len;

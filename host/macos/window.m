@@ -79,6 +79,7 @@ static void update_presentation(void);
 static HostNSWindow *embedded_window;
 static NSView *embedded_view;
 static CAMetalLayer *embedded_layer;
+static CALayer *embedded_root;   // for a scaled-drawable window: the studio's black layer, embedded_layer in it
 static void close_every_window(void);
 static const HostApp *app_setup;
 
@@ -236,12 +237,78 @@ void host_largest_screen_pixels(int *width, int *height) {
 @property double pixelsPerPoint;   // for a covering window's letterboxed view; 0: the pixel space's
 @property const HostWindowEvents *events;
 @property void *context;
+@property BOOL fittedDrawable;   // HostWindowStyle.fitted_drawable
+@property(strong) CAMetalLayer *gameLayer;   // fitted_drawable: the layer the runtime draws to, in the view's layer
 @end
+// A point in a scaled-drawable view (x and y from 0 to 1 across the view, from its top left) in the drawable's
+// pixels. The game layer fits the drawable in the view at its aspect, so a point over the black bars comes out below 0
+// or past the drawable's size, as a point outside a Windows client area does.
+static void fitted_drawable_point(double x, double y, NSSize view, CGSize drawable, int *out_x, int *out_y) {
+    double scale = fmin(view.width / drawable.width, view.height / drawable.height);
+    double left = (view.width - drawable.width * scale) / 2;
+    double top = (view.height - drawable.height * scale) / 2;
+    *out_x = (int)floor((x * view.width - left) / scale);
+    *out_y = (int)floor((y * view.height - top) / scale);
+}
+
+// A scaled drawable keeps the runtime's size: its layer is exactly the drawable's size in points at a contentsScale of
+// 1, and a transform scales it to fit its black superlayer, centred. A Vulkan driver sizes a swapchain from the layer
+// (bounds times contentsScale), so the swapchain's images stay the runtime's size, whatever the window's.
+static void fit_game_layer(CAMetalLayer *layer) {
+    CGSize area = layer.superlayer.bounds.size;
+    CGSize drawable = layer.drawableSize;
+    if (drawable.width < 1 || drawable.height < 1 || area.width < 1 || area.height < 1)
+        return;
+    double scale = fmin(area.width / drawable.width, area.height / drawable.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contentsScale = 1;
+    layer.bounds = CGRectMake(0, 0, drawable.width, drawable.height);
+    layer.position = CGPointMake(area.width / 2, area.height / 2);
+    layer.transform = CATransform3DMakeScale(scale, scale, 1);
+    [CATransaction commit];
+}
+// Fits a game layer again whenever its drawable changes size: the runtime may set it at any time, from any thread
+@interface GameLayerFitter : NSObject
+@end
+@implementation GameLayerFitter
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context {
+    CAMetalLayer *layer = object;
+    if (NSThread.isMainThread)
+        fit_game_layer(layer);
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{
+            fit_game_layer(layer);
+        });
+}
+@end
+static GameLayerFitter *game_layer_fitter;
+static CAMetalLayer *new_game_layer(CALayer *superlayer) {
+    if (!game_layer_fitter)
+        game_layer_fitter = [GameLayerFitter new];
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.contentsScale = 1;
+    layer.needsDisplayOnBoundsChange = NO;
+    superlayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    [superlayer addSublayer:layer];
+    [layer addObserver:game_layer_fitter forKeyPath:@"drawableSize" options:0 context:NULL];
+    return layer;
+}
+
 @implementation HostView
 - (BOOL)wantsUpdateLayer {
     return YES;
 }
 - (CALayer *)makeBackingLayer {
+    if (self.scaledDrawable && self.fittedDrawable) {   // a black layer, the game's layer fitted in it
+        CALayer *layer = [CALayer layer];
+        layer.needsDisplayOnBoundsChange = NO;
+        self.gameLayer = new_game_layer(layer);
+        return layer;
+    }
     CAMetalLayer *layer = [CAMetalLayer layer];
     if (self.scaledDrawable) {   // the drawable keeps the runtime's size, scaled to fit, the bars around it black
         layer.contentsGravity = kCAGravityResizeAspect;
@@ -250,6 +317,11 @@ void host_largest_screen_pixels(int *width, int *height) {
     } else
         layer.contentsScale = pixels_per_point();   // drawable = pixels
     return layer;
+}
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    if (self.gameLayer)
+        fit_game_layer(self.gameLayer);
 }
 - (void)viewDidChangeBackingProperties {
     if (self.scaledDrawable)
@@ -287,9 +359,9 @@ void host_largest_screen_pixels(int *width, int *height) {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (self.scaledDrawable) {   // the drawable's pixels, the view not flipped (y up)
         NSSize size = self.bounds.size;
-        CGSize drawable = ((CAMetalLayer *)self.layer).drawableSize;
-        state.x = (int)(point.x / size.width * drawable.width);
-        state.y = (int)((size.height - point.y) / size.height * drawable.height);
+        CGSize drawable = self.gameLayer ? self.gameLayer.drawableSize : ((CAMetalLayer *)self.layer).drawableSize;
+        fitted_drawable_point(point.x / size.width, (size.height - point.y) / size.height, size, drawable, &state.x,
+                              &state.y);
     } else {
         double scale = self.pixelsPerPoint > 0 ? self.pixelsPerPoint : pixels_per_point();
         state.x = (int)lround(point.x * scale);
@@ -541,7 +613,16 @@ static BOOL is_embedded(HostNSWindow *cocoa_window) {
 
 // The layer the window's content shows: the view's, or the studio's for the embedded window.
 static CALayer *content_layer(HostNSWindow *cocoa_window) {
-    return is_embedded(cocoa_window) ? embedded_layer : cocoa_window.view.layer;
+    if (is_embedded(cocoa_window))
+        return embedded_root ? embedded_root : embedded_layer;
+    return cocoa_window.view.layer;
+}
+// The layer the runtime draws to: the content layer, or for a scaled drawable the game layer in it
+static CAMetalLayer *drawn_layer(HostNSWindow *cocoa_window) {
+    if (is_embedded(cocoa_window))
+        return embedded_layer;
+    HostView *view = cocoa_window.view;
+    return view.gameLayer ? view.gameLayer : (CAMetalLayer *)view.layer;
 }
 
 static void send_to_studio(uint32_t type, int value) {
@@ -562,11 +643,14 @@ static void sync_embedded_layer(void) {
     if (!embedded_window)
         return;
     NSRect bounds = embedded_window.view.bounds;
+    CALayer *root = embedded_root ? embedded_root : embedded_layer;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    embedded_layer.bounds = bounds;
-    embedded_layer.position = CGPointZero;
+    root.bounds = bounds;
+    root.position = CGPointZero;
     [CATransaction commit];
+    if (embedded_root)
+        fit_game_layer(embedded_layer);
     CGSize drawable = embedded_layer.drawableSize;
     if (CGSizeEqualToSize(bounds.size, embedded_sent_size) && CGSizeEqualToSize(drawable, embedded_sent_drawable))
         return;
@@ -595,8 +679,7 @@ static HostMouseState embedded_mouse_state(const EmbedMessage *message) {
     double y = message->numbers[1];
     if (view.scaledDrawable) {
         CGSize drawable = embedded_layer.drawableSize;
-        state.x = (int)(x * drawable.width);
-        state.y = (int)(y * drawable.height);
+        fitted_drawable_point(x, y, view.bounds.size, drawable, &state.x, &state.y);
     } else {
         double scale = view.pixelsPerPoint > 0 ? view.pixelsPerPoint : pixels_per_point();
         state.x = (int)lround(x * view.bounds.size.width * scale);
@@ -673,14 +756,22 @@ static void embed_window(HostNSWindow *cocoa_window) {
     embedded_window = cocoa_window;
     embedded_view = cocoa_window.view;
     CALayer *view_layer = cocoa_window.view.layer;
-    embedded_layer = [CAMetalLayer layer];
-    embedded_layer.anchorPoint = CGPointZero;
-    embedded_layer.contentsScale = view_layer.contentsScale;
-    embedded_layer.contentsGravity = view_layer.contentsGravity;
-    embedded_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-    embedded_layer.needsDisplayOnBoundsChange = view_layer.needsDisplayOnBoundsChange;
+    if (cocoa_window.view.gameLayer) {
+        embedded_root = [CALayer layer];
+        embedded_root.anchorPoint = CGPointZero;
+        embedded_root.needsDisplayOnBoundsChange = NO;
+        embedded_layer = new_game_layer(embedded_root);
+        embedded_layer.drawableSize = cocoa_window.view.gameLayer.drawableSize;
+    } else {
+        embedded_layer = [CAMetalLayer layer];
+        embedded_layer.anchorPoint = CGPointZero;
+        embedded_layer.contentsScale = view_layer.contentsScale;
+        embedded_layer.contentsGravity = view_layer.contentsGravity;
+        embedded_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        embedded_layer.needsDisplayOnBoundsChange = view_layer.needsDisplayOnBoundsChange;
+    }
     embedded_context = [CAContext contextWithCGSConnection:CGSMainConnectionID() options:@{}];
-    embedded_context.layer = embedded_layer;
+    embedded_context.layer = embedded_root ? embedded_root : embedded_layer;
     cocoa_window.embedded = YES;
     cocoa_window.alphaValue = 0;
     cocoa_window.hasShadow = NO;
@@ -726,6 +817,7 @@ HostWindow *host_window_new(int x, int y, int width, int height, HostWindowStyle
         view.events = events;
         view.context = context;
         view.scaledDrawable = style.scaled_drawable != 0;
+        view.fittedDrawable = style.fitted_drawable != 0;
         view.firstClickOnlyActivates = style.first_click_only_activates != 0;
         view.wantsLayer = YES;
         if (style.scaled_drawable) {
@@ -892,7 +984,7 @@ void host_window_set_title(HostWindow *window, const char *title) {
 void *host_window_layer(HostWindow *window) {
     __block void *layer = NULL;
     host_on_main(^{
-        layer = (__bridge void *)content_layer(ns_window(window));
+        layer = (__bridge void *)drawn_layer(ns_window(window));
     });
     return layer;
 }

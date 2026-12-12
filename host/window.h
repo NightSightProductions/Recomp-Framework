@@ -69,6 +69,11 @@ typedef struct {
     int scaled_drawable;
     // the click that brings an inactive window forward isn't reported; 0: it is
     int first_click_only_activates;
+    // with scaled_drawable: the layer the runtime draws to (host_window_layer) is exactly the drawable's size, scaled
+    // to fit the content by a transform, so a Vulkan swapchain (sized from the layer) keeps the runtime's size and the
+    // picture its aspect in any window, fullscreen and on Retina screens. 0: the content's own layer, its contents
+    // scaled to fit
+    int fitted_drawable;
 } HostWindowStyle;
 
 typedef struct {

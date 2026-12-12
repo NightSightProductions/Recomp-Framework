@@ -22,6 +22,10 @@ void rt_log(const char *fmt, ...) {
     pthread_mutex_unlock(&log_mu);
     va_end(ap);
 }
+// A game project that has nothing to add defines no rt_game_on_fatal: this empty one stands in. The weak declaration
+// alone doesn't do: the macOS linker still wants a definition of a function that is called.
+__attribute__((weak)) void rt_game_on_fatal(void) {
+}
 void rt_fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -398,7 +402,20 @@ uint32_t rt_host_fn(gfn function, const char *name) {
 // same way, so its data matches the code. Imports between modules (and the exe's imports from them) are bound to
 // the exporting module's code; everything else goes to the shims. DllMain runs (DLL_PROCESS_ATTACH) before the
 // exe's entry point, in rt_modules order.
+// With RT_F2_MODULES_ON_LOAD, only the modules the exe imports load at startup; the others load when the game calls
+// LoadLibrary on them (rt_module_load), from the file it names, as a game that unpacks its DLLs at run time needs.
 __attribute__((weak)) const RtModule *const rt_modules[] = {0};
+#define MAX_MODULES 256
+static uint8_t module_loaded[MAX_MODULES];
+static uint8_t module_attach_state[MAX_MODULES];   // 0 not yet, 1 in progress (an import cycle), 2 done
+static char module_windows_path[MAX_MODULES][260];   // where a module loaded on demand was loaded from
+int rt_module_is_loaded(const RtModule *m);
+static int module_index(const RtModule *m) {
+    for (int i = 0; rt_modules[i] && i < MAX_MODULES; i++)
+        if (rt_modules[i] == m)
+            return i;
+    return -1;
+}
 static const RtModule *mod_containing(uint32_t a) {
     for (int i = 0; rt_modules[i]; i++) if (a >= rt_modules[i]->base && a < rt_modules[i]->base + rt_modules[i]->size) return rt_modules[i];
     return NULL;
@@ -414,18 +431,32 @@ const RtModule *rt_module_find(const char *name) {
     for (int i = 0; rt_modules[i]; i++) if (name_is(name, rt_modules[i]->name)) return rt_modules[i];
     return NULL;
 }
+// the loaded module whose image holds an address, or NULL
+const RtModule *rt_module_containing(uint32_t address) {
+    const RtModule *m = mod_containing(address);
+    return m && rt_module_is_loaded(m) ? m : NULL;
+}
 const RtModule *rt_module_at(uint32_t base) { for (int i = 0; rt_modules[i]; i++) if (rt_modules[i]->base == base) return rt_modules[i]; return NULL; }
+// Whether a module is in memory: always, unless the game loads its modules itself (RT_F2_MODULES_ON_LOAD)
+int rt_module_is_loaded(const RtModule *m) {
+    if (!(rt_game.features2 & RT_F2_MODULES_ON_LOAD))
+        return 1;
+    int i = module_index(m);
+    return i >= 0 && module_loaded[i];
+}
+// The Windows path a module was loaded from, or NULL for one loaded from the game folder at startup
+const char *rt_module_windows_path(const RtModule *m) {
+    int i = module_index(m);
+    return i >= 0 && module_windows_path[i][0] ? module_windows_path[i] : NULL;
+}
 uint32_t rt_module_export(const RtModule *m, const char *name, uint32_t ord) {
     for (int i = 0; i < m->nexports; i++)
         if (name ? (m->exports[i].name && !strcmp(m->exports[i].name, name)) : m->exports[i].ord == ord) return m->exports[i].va;
     return 0;
 }
-static void load_module(const RtModule *m) {
-    char p[1300]; snprintf(p, sizeof p, "%s/%s", rt_game_dir, m->name);
-    int fd = open(p, O_RDONLY);
-    if (fd < 0) rt_fatal("can't open the DLL %s: %s", p, strerror(errno));
+// Reads a module's image from an open file into its place, with its relocations applied
+static void load_module_file(const RtModule *m, int fd) {
     mprotect(G2H(m->base), (m->size + 0xFFF) & ~0xFFFu, PROT_READ | PROT_WRITE);
-    gvm_reserve(m->base, m->base + m->size);
     pread(fd, G2H(m->base), 0x1000, 0);
     for (int i = 0; i < m->nsections; i++) {
         const GSection *s = &m->sections[i];
@@ -449,6 +480,41 @@ static void load_module(const RtModule *m) {
     }
     rt_log("[rt] module %s at 0x%x (%d functions, %u relocations)", m->name, m->base, m->nfuncs, n);
 }
+static void load_module(const RtModule *m) {
+    char p[1300]; snprintf(p, sizeof p, "%s/%s", rt_game_dir, m->name);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) rt_fatal("can't open the DLL %s: %s", p, strerror(errno));
+    gvm_reserve(m->base, m->base + m->size);
+    load_module_file(m, fd);
+    module_loaded[module_index(m)] = 1;
+}
+// The modules imported by the exe, and the modules those import, marked in `needed`
+static void mark_module_imports(const GImport *imports, int count, uint8_t *needed) {
+    for (int k = 0; k < count; k++) {
+        char dll[128];
+        snprintf(dll, sizeof dll, "%.*s", (int)strcspn(imports[k].name, "!"), imports[k].name);
+        const RtModule *m = rt_module_find(dll);
+        int i = m ? module_index(m) : -1;
+        if (i < 0 || needed[i])
+            continue;
+        needed[i] = 1;
+        mark_module_imports(m->imports, m->nimports, needed);
+    }
+}
+// At startup: every module, or with RT_F2_MODULES_ON_LOAD the ones the exe needs (all their address ranges are kept
+// off the guest heap either way)
+static void load_startup_modules(void) {
+    uint8_t needed[MAX_MODULES] = {0};
+    int on_load = (rt_game.features2 & RT_F2_MODULES_ON_LOAD) != 0;
+    if (on_load)
+        mark_module_imports(gimports, ngimports, needed);
+    for (int i = 0; rt_modules[i] && i < MAX_MODULES; i++) {
+        if (!on_load || needed[i])
+            load_module(rt_modules[i]);
+        else
+            gvm_reserve(rt_modules[i]->base, rt_modules[i]->base + rt_modules[i]->size);
+    }
+}
 static void bind_one(const GImport *im, int host_too) {
     char dll[64]; const char *bang = strchr(im->name, '!');
     size_t k = bang ? (size_t)(bang - im->name) : 0; if (k >= sizeof dll) k = sizeof dll - 1;
@@ -467,6 +533,8 @@ static void bind_modules(void) {
     for (int i = 0; i < ngimports; i++) bind_one(&gimports[i], 0);                  // the exe's imports from modules
     void rt_bind_crt_data_tab(const GImport *im, int n);   // crt.c: CRT variables (_acmdln, _adjust_fdiv...)
     for (int j = 0; rt_modules[j]; j++) {
+        if (!module_loaded[j])
+            continue;
         for (int i = 0; i < rt_modules[j]->nimports; i++) bind_one(&rt_modules[j]->imports[i], 1);
         rt_bind_crt_data_tab(rt_modules[j]->imports, rt_modules[j]->nimports);
     }
@@ -474,7 +542,7 @@ static void bind_modules(void) {
 // DllMains run dependencies first, as Windows does: a DLL's static constructors may call into the DLLs it imports
 // (PhysXCore into cudart, whose CRT must be up first). Claude Opus - 2026-11-28
 static void attach_one(CPU *c, int i, uint8_t *state) {   // state: 0 not yet, 1 in progress (an import cycle), 2 done
-    if (state[i]) return;
+    if (state[i] || !module_loaded[i]) return;
     state[i] = 1;
     const RtModule *m = rt_modules[i];
     for (int k = 0; k < m->nimports; k++) {
@@ -488,8 +556,90 @@ static void attach_one(CPU *c, int i, uint8_t *state) {   // state: 0 not yet, 1
     rt_log("[rt] %s DllMain(PROCESS_ATTACH) -> %u", m->name, r);
 }
 static void attach_modules(CPU *c) {
-    uint8_t state[256] = {0};
-    for (int i = 0; rt_modules[i] && i < 256; i++) attach_one(c, i, state);
+    for (int i = 0; rt_modules[i] && i < MAX_MODULES; i++) attach_one(c, i, module_attach_state);
+}
+// LoadLibrary of a module not loaded yet (RT_F2_MODULES_ON_LOAD): its image from the file the game names (or the
+// game folder), then the modules it imports, its imports bound and its DllMain run, as Windows loads a DLL. Its base,
+// or 0 when it isn't one of the modules or its file can't be read.
+static pthread_mutex_t module_load_mutex;   // recursive: loading a module loads the modules it imports
+static pthread_once_t module_load_once = PTHREAD_ONCE_INIT;
+static void init_module_load_mutex(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&module_load_mutex, &attributes);
+}
+uint32_t rt_module_load(CPU *c, const char *windows_path) {
+    if (!(rt_game.features2 & RT_F2_MODULES_ON_LOAD) || !windows_path)
+        return 0;
+    const RtModule *m = rt_module_find(windows_path);
+    int i = m ? module_index(m) : -1;
+    if (i < 0)
+        return 0;
+    pthread_once(&module_load_once, init_module_load_mutex);
+    pthread_mutex_lock(&module_load_mutex);
+    if (module_loaded[i]) {
+        pthread_mutex_unlock(&module_load_mutex);
+        return m->base;
+    }
+    // a path is the file the game wrote or found. A bare name is looked for in the game's folder, then where the app
+    // ships its modules (its Resources, or next to the binary: a DLL the game itself unpacks later, from a copy the
+    // build unpacked the same way), then in the game's current directory
+    const char *rt_current_directory(void);   // kernel32.c
+    char found_path[600] = "";
+    char host[1300];
+    int has_folder = strchr(windows_path, '\\') || strchr(windows_path, '/') || strchr(windows_path, ':');
+    int fd = -1;
+    if (has_folder) {
+        snprintf(found_path, sizeof found_path, "%s", windows_path);
+        fd = open(rt_host_path(found_path, host, sizeof host), O_RDONLY);
+    } else {
+        const char *folders[3] = { rt_game_dir, NULL, rt_exe_dir };
+        char resources[1100];
+        snprintf(resources, sizeof resources, "%s/../Resources", rt_exe_dir);
+        folders[1] = resources;
+        for (int k = 0; k < 3 && fd < 0; k++) {
+            snprintf(host, sizeof host, "%s/%s", folders[k], m->name);
+            fd = open(host, O_RDONLY);
+        }
+        if (fd < 0) {
+            snprintf(found_path, sizeof found_path, "%s\\%s", rt_current_directory(), windows_path);
+            fd = open(rt_host_path(found_path, host, sizeof host), O_RDONLY);
+        }
+    }
+    if (fd < 0) {
+        rt_log("[rt] LoadLibrary %s: not found (last tried %s)", windows_path, host);
+        pthread_mutex_unlock(&module_load_mutex);
+        return 0;
+    }
+    load_module_file(m, fd);
+    module_loaded[i] = 1;
+    snprintf(module_windows_path[i], sizeof module_windows_path[i], "%s", found_path);
+    windows_path = found_path[0] ? found_path : windows_path;
+    has_folder = found_path[0] != 0;
+    // the modules it imports: from the same folder, as Windows looks next to the DLL first
+    for (int k = 0; k < m->nimports; k++) {
+        char dll[128];
+        snprintf(dll, sizeof dll, "%.*s", (int)strcspn(m->imports[k].name, "!"), m->imports[k].name);
+        const RtModule *dependency = rt_module_find(dll);
+        if (!dependency || module_loaded[module_index(dependency)])
+            continue;
+        char dependency_path[600];
+        const char *slash = strrchr(windows_path, '\\');
+        if (has_folder && slash)
+            snprintf(dependency_path, sizeof dependency_path, "%.*s\\%s", (int)(slash - windows_path), windows_path,
+                     dependency->name);
+        else
+            snprintf(dependency_path, sizeof dependency_path, "%s", dependency->name);
+        rt_module_load(c, dependency_path);
+    }
+    void rt_bind_crt_data_tab(const GImport *im, int n);   // crt.c: CRT variables (_acmdln, _adjust_fdiv...)
+    for (int k = 0; k < m->nimports; k++)
+        bind_one(&m->imports[k], 1);
+    rt_bind_crt_data_tab(m->imports, m->nimports);
+    attach_one(c, i, module_attach_state);
+    pthread_mutex_unlock(&module_load_mutex);
+    return m->base;
 }
 static int mod_dispatch(CPU *c, uint32_t t) {   // an indirect call into a module's code
     const RtModule *m = mod_containing(t); if (!m) return 0;
@@ -1394,7 +1544,7 @@ void rt_init(const char *image_path) {
     if ((rt_game.features & RT_F_CHDIR_GAME_DIR) && rt_game_dir[0] && chdir(rt_game_dir))
         rt_log("[rt] can't enter the game folder %s", rt_game_dir);
     load_image(image_path);
-    for (int i = 0; rt_modules[i]; i++) load_module(rt_modules[i]);   // before anything allocates guest memory
+    load_startup_modules();   // before anything allocates guest memory
     build_dispatch();
     process_init();
     rt_bind_imports();

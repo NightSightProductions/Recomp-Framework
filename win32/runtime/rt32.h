@@ -48,6 +48,15 @@ static inline uint32_t hg(const void *host_pointer) {   // host pointer into the
     }                                                                                                                  \
     static uint32_t sym##_body(CPU *c)
 #define CSHIM(sym) SHIM(sym, 0)
+// a shim that an opt-in part of the runtime may replace with a fuller one (gdi32.c's GDI over misc.c's stubs)
+#define WEAK_SHIM(sym, n)                                                                                              \
+    static uint32_t sym##_body(CPU *c);                                                                                \
+    __attribute__((weak)) void I_##sym(CPU *c) {                                                                       \
+        uint32_t r_ = sym##_body(c);                                                                                   \
+        c->eax = r_;                                                                                                   \
+        c->esp += 4u * (n);                                                                                            \
+    }                                                                                                                  \
+    static uint32_t sym##_body(CPU *c)
 // shims that set registers themselves (64-bit results in edx:eax, x87 results in st0)
 #define RAWSHIM(sym) void I_##sym(CPU *c)
 
@@ -116,7 +125,10 @@ typedef struct {
     uint32_t steam_app_id;   // Steam app ID (0: not a Steam game); steam32.c signs in through the Steam for Mac client
     uint32_t features;       // RT_F_* opt-in runtime behaviours (0: the runtime behaves as it always has)
     const RtDinputFilter *dinput_filter;   // 0: DirectInput reports the user's input as it is
+    uint32_t features2;   // RT_F2_*: more opt-in runtime behaviours (features has no bits left)
+    int display_width, display_height;   // the display the game sees (0: the Mac's screen), the frame scaled to fit
 } RtGame32;
+void rt_update_screen_size(void);   // rt_screen_w/h: the display's size (see display_width)
 
 // dinput8.c, for a game's own code: the user's key (a DIK scan code), and a buffered key event that changes no key's
 // state (a scripted tap)
@@ -165,6 +177,13 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // the title bar doesn't grab the mouse
 #define RT_F_PANEL_MODE           (1u << 30)   // cocoa: fullscreen on a scaled display mode switches that display to its
                                                // panel's own pixels until fullscreen ends (RT_PANEL_MODE=0/1 overrides)
+// rt_game.features2
+#define RT_F2_MODULES_ON_LOAD     (1u << 0)    // modules the exe doesn't import load when the game LoadLibrary's them,
+                                               // from the file it names (DLLs a game unpacks at run time)
+#define RT_F2_INPUT_ROUTING       (1u << 1)    // user32: keyboard messages go to the focus window and mouse messages to
+                                               // the child window under the cursor, in its coordinates, as on Windows
+#define RT_F2_FIT_DRAWABLE        (1u << 2)    // cocoa: the game's layer keeps its drawable's size and aspect, fitted in
+                                               // the window on black (host fitted_drawable), mouse positions inside it
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)

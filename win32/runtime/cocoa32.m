@@ -390,6 +390,12 @@ static CGSize client_size(Window *window) {
 // the mouse's position in client coordinates of that size
 static void client_position(Window *window, const HostMouseState *state, CGSize client, int *x, int *y) {
     CGSize drawable = ((__bridge CAMetalLayer *)window->layer).drawableSize;
+    // RT_F2_FIT_DRAWABLE: the host's position is in the fitted drawable's pixels (black bars outside it)
+    if ((rt_game.features2 & RT_F2_FIT_DRAWABLE) && drawable.width > 0 && drawable.height > 0) {
+        *x = (int)floor(state->x * client.width / drawable.width);
+        *y = (int)floor(state->y * client.height / drawable.height);
+        return;
+    }
     if (CGSizeEqualToSize(client, drawable)) {   // the host's position is in the drawable's pixels
         *x = state->x;
         *y = state->y;
@@ -616,8 +622,15 @@ static const HostWindowEvents window_events = {
     .key = on_key,
 };
 
+// the layer the game draws to: the view's, or with RT_F2_FIT_DRAWABLE the one fitted inside it
+static CAMetalLayer *drawn_layer_of(NSView *view) {
+    CALayer *layer = view.layer;
+    if ([layer isKindOfClass:[CAMetalLayer class]])
+        return (CAMetalLayer *)layer;
+    return (CAMetalLayer *)layer.sublayers.firstObject;
+}
 static void layer_report(NSWindow *ns_window, const char *when) {
-    CAMetalLayer *layer = (CAMetalLayer *)ns_window.contentView.layer;
+    CAMetalLayer *layer = drawn_layer_of(ns_window.contentView);
     rt_log("[cocoa] %s: window %.0fx%.0f pt, layer bounds %.0fx%.0f scale %.1f, drawable %.0fx%.0f, gravity %s, "
            "fullscreen %d",
            when, ns_window.frame.size.width, ns_window.frame.size.height, layer.bounds.size.width,
@@ -940,7 +953,7 @@ static const HostWindowStyle window_style = {
 // that wasn't there before
 static NSWindow *new_ns_window(NSArray<NSWindow *> *before, CAMetalLayer *layer) {
     for (NSWindow *candidate in NSApp.windows)
-        if (candidate.contentView.layer == layer)
+        if (drawn_layer_of(candidate.contentView) == layer)
             return candidate;
     for (NSWindow *candidate in NSApp.windows)
         if (![before containsObject:candidate])
@@ -991,7 +1004,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int he
         Window *window = calloc(1, sizeof *window);
         window->hwnd = hwnd;
         NSArray<NSWindow *> *before = NSApp.windows;
-        window->host = host_window_new(0, 0, width, height, window_style, title_copy, &window_events, window);
+        HostWindowStyle style = window_style;
+        style.fitted_drawable = (rt_game.features2 & RT_F2_FIT_DRAWABLE) != 0;
+        window->host = host_window_new(0, 0, width, height, style, title_copy, &window_events, window);
         layer = (__bridge CAMetalLayer *)host_window_layer(window->host);
         window->ns_window = (__bridge void *)new_ns_window(before, layer);
         setup_layer(layer);

@@ -385,19 +385,19 @@ CSHIM(xapofx1_5_CreateFX) { if (ARG(1)) wr32(ARG(1), 0); return 0x80004005u; }  
 
 // ---------------- batch 4 (Blacklight: Retribution): gdi32 and imm32 placeholders ----------------
 // The game draws with Direct3D; these cover window-creation and font probing. Handles are dummies.
-SHIM(gdi32_DeleteObject, 1) { return 1; }
-SHIM(gdi32_GetObjectW, 3) { if (ARG(2) && ARG(1)) memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
-SHIM(gdi32_TextOutW, 5) { return 1; }
-SHIM(gdi32_SetTextColor, 2) { return 0; }
-SHIM(gdi32_SetBkMode, 2) { return 1; }
-SHIM(gdi32_SetBkColor, 2) { return 0; }
-SHIM(gdi32_SelectObject, 2) { return 0x80001; }
-SHIM(gdi32_DeleteDC, 1) { return 1; }
+WEAK_SHIM(gdi32_DeleteObject, 1) { return 1; }
+WEAK_SHIM(gdi32_GetObjectW, 3) { if (ARG(2) && ARG(1)) memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
+WEAK_SHIM(gdi32_TextOutW, 5) { return 1; }
+WEAK_SHIM(gdi32_SetTextColor, 2) { return 0; }
+WEAK_SHIM(gdi32_SetBkMode, 2) { return 1; }
+WEAK_SHIM(gdi32_SetBkColor, 2) { return 0; }
+WEAK_SHIM(gdi32_SelectObject, 2) { return 0x80001; }
+WEAK_SHIM(gdi32_DeleteDC, 1) { return 1; }
 SHIM(gdi32_GetTextExtentPoint32W, 4) { wr32(ARG(3), 8 * ARG(2)); wr32(ARG(3) + 4, 16); return 1; }
-SHIM(gdi32_CreateCompatibleDC, 1) { return 0x80002; }
-SHIM(gdi32_CreateCompatibleBitmap, 3) { return 0x80003; }
-SHIM(gdi32_GetDIBits, 7) { return 0; }
-SHIM(gdi32_CreateFontIndirectW, 1) { return 0x80004; }
+WEAK_SHIM(gdi32_CreateCompatibleDC, 1) { return 0x80002; }
+WEAK_SHIM(gdi32_CreateCompatibleBitmap, 3) { return 0x80003; }
+WEAK_SHIM(gdi32_GetDIBits, 7) { return 0; }
+WEAK_SHIM(gdi32_CreateFontIndirectW, 1) { return 0x80004; }
 SHIM(gdi32_CreateDCA, 4) { return 0x80005; }
 SHIM(gdi32_ChoosePixelFormat, 2) { return 1; }
 SHIM(gdi32_SetPixelFormat, 3) { return 1; }
@@ -503,15 +503,15 @@ __attribute__((constructor)) static void register_delay_dlls(void) {
 SHIM(advapi32_RegisterEventSourceA, 2) { return 0x91001; }
 SHIM(advapi32_ReportEventA, 9) { return 1; }
 SHIM(advapi32_DeregisterEventSource, 1) { return 1; }
-SHIM(gdi32_BitBlt, 9) { return 1; }
+WEAK_SHIM(gdi32_BitBlt, 9) { return 1; }
 SHIM(gdi32_GetBitmapBits, 3) { return 0; }
-SHIM(gdi32_GetObjectA, 3) { if (ARG(2) && ARG(1)) memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
-SHIM(gdi32_GetDeviceCaps, 2) {
+WEAK_SHIM(gdi32_GetObjectA, 3) { if (ARG(2) && ARG(1)) memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
+WEAK_SHIM(gdi32_GetDeviceCaps, 2) {
     extern int rt_screen_w, rt_screen_h;
     switch (ARG(1)) { case 8: return (uint32_t)rt_screen_w; case 10: return (uint32_t)rt_screen_h; case 12: return 32; case 14: return 1;
                       case 88: case 90: return 96; case 116: return 60; default: return 0; }
 }
-SHIM(user32_GetDesktopWindow, 0) { return 0x10000; }
+WEAK_SHIM(user32_GetDesktopWindow, 0) { return 0x10000; }
 SHIM(user32_GetProcessWindowStation, 0) { return 0x92001; }
 SHIM(user32_GetUserObjectInformationW, 5) {   // UOI_FLAGS: an interactive window station (WSF_VISIBLE)
     if (ARG(1) == 1 && ARG(3) >= 12) { wr32(ARG(2), 0); wr32(ARG(2) + 4, 0); wr32(ARG(2) + 8, 1); if (ARG(4)) wr32(ARG(4), 12); return 1; }

@@ -106,22 +106,22 @@ SHIM(d3d9_D3DPERF_BeginEvent, 2) { return 0; }
 SHIM(d3d9_D3DPERF_EndEvent, 0) { return 0; }
 
 // ---- GDI drawing the game does for its own windows (splash, browser surfaces): accepted, nothing drawn ----
-SHIM(gdi32_CreateDIBSection, 6) { if (ARG(3)) wr32(ARG(3), 0); return 0; }
-SHIM(gdi32_CreatePen, 3) { return 0x30001; }
-SHIM(gdi32_CreateSolidBrush, 1) { return 0x30002; }
-SHIM(gdi32_CreateRectRgn, 4) { return 0x30003; }
-SHIM(gdi32_GdiFlush, 0) { return 1; }
-SHIM(gdi32_LineTo, 3) { return 1; }
-SHIM(gdi32_MoveToEx, 4) { if (ARG(3)) { wr32(ARG(3), 0); wr32(ARG(3) + 4, 0); } return 1; }
+WEAK_SHIM(gdi32_CreateDIBSection, 6) { if (ARG(3)) wr32(ARG(3), 0); return 0; }
+WEAK_SHIM(gdi32_CreatePen, 3) { return 0x30001; }
+WEAK_SHIM(gdi32_CreateSolidBrush, 1) { return 0x30002; }
+WEAK_SHIM(gdi32_CreateRectRgn, 4) { return 0x30003; }
+WEAK_SHIM(gdi32_GdiFlush, 0) { return 1; }
+WEAK_SHIM(gdi32_LineTo, 3) { return 1; }
+WEAK_SHIM(gdi32_MoveToEx, 4) { if (ARG(3)) { wr32(ARG(3), 0); wr32(ARG(3) + 4, 0); } return 1; }
 SHIM(gdi32_OffsetViewportOrgEx, 4) { return 1; }
 SHIM(gdi32_SetViewportOrgEx, 4) { return 1; }
-SHIM(gdi32_Rectangle, 5) { return 1; }
-SHIM(gdi32_SelectClipRgn, 2) { return 2; }   // SIMPLEREGION
-SHIM(gdi32_SetMapMode, 2) { return 1; }
-SHIM(user32_DrawTextExW, 6) { return 0; }
-SHIM(user32_FillRect, 3) { return 1; }
-SHIM(user32_FrameRect, 3) { return 1; }
-SHIM(user32_InvertRect, 2) { return 1; }
+WEAK_SHIM(gdi32_Rectangle, 5) { return 1; }
+WEAK_SHIM(gdi32_SelectClipRgn, 2) { return 2; }   // SIMPLEREGION
+WEAK_SHIM(gdi32_SetMapMode, 2) { return 1; }
+WEAK_SHIM(user32_DrawTextExW, 6) { return 0; }
+WEAK_SHIM(user32_FillRect, 3) { return 1; }
+WEAK_SHIM(user32_FrameRect, 3) { return 1; }
+WEAK_SHIM(user32_InvertRect, 2) { return 1; }
 SHIM(msimg32_AlphaBlend, 11) { return 1; }
 
 // ---- the rest ----
