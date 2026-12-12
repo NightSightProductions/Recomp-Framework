@@ -128,8 +128,8 @@ static void add_buffer(Buffer *b) {   // under dmu
 }
 // ---------------- IDirectSoundBuffer8 ----------------
 #define B ((Buffer *)s)
-// RT_DSOUND_TRACE=1: buffer calls of stereo (music / video) buffers, the first few hundred; =all: every buffer's
-static int dtrace_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("RT_DSOUND_TRACE"); on = !e ? 0 : !strcmp(e, "all") ? 2 : 1; } return on; }
+// RT_TRACE_DSOUND=1: buffer calls of stereo (music / video) buffers, the first few hundred; =all: every buffer's
+static int dtrace_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("RT_TRACE_DSOUND"); on = !e ? 0 : !strcmp(e, "all") ? 2 : 1; } return on; }
 static int dtrace(const Buffer *b) {   // lock, stop and the like (=all: every buffer's, volume changes left out)
     static int n; int on = dtrace_on();
     return on && (on == 2 || b->channels >= 2) && n++ < (on == 2 ? 20000 : 400);
@@ -275,15 +275,8 @@ static uint32_t b_GetStatus(CPU *c, ComObj *s, const ComMethod *m) {
     return DS_OK;
 }
 static uint32_t b_ok(CPU *c, ComObj *s, const ComMethod *m) { return DS_OK; }
-// Unlock(p1, n1, p2, n2): the data is already in place; RT_DSOUND_TRACE logs the peak level written (16-bit)
+// Unlock(p1, n1, p2, n2): the data is already in place; RT_TRACE_DSOUND logs the peak level written (16-bit)
 static uint32_t b_Unlock(CPU *c, ComObj *s, const ComMethod *m) {
-    static FILE *dump; static int dump_on = -1;   // RT_DSOUND_DUMP=file: the raw stereo data written (debugging)
-    if (dump_on < 0) { const char *f = getenv("RT_DSOUND_DUMP"); dump_on = f != NULL; if (f) dump = fopen(f, "wb"); }
-    if (dump && B->channels == 2 && B->bits == 16) {
-        if (M(1) && M(2)) fwrite(G2H(M(1)), 1, M(2), dump);
-        if (M(3) && M(4)) fwrite(G2H(M(3)), 1, M(4), dump);
-        fflush(dump);
-    }
     if (dtrace(B) && B->bits == 16 && M(1)) {
         int peak = 0; const int16_t *p = (const int16_t *)G2H(M(1));
         for (uint32_t i = 0; i < M(2) / 2; i++) { int v = p[i] < 0 ? -p[i] : p[i]; if (v > peak) peak = v; }

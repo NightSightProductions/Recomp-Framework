@@ -14,7 +14,7 @@ static uint32_t inew(int kind) {
     for (int i = 1; i < 64; i++) if (!inets[i].used) { memset(&inets[i], 0, sizeof inets[i]); inets[i].used = 1; inets[i].kind = kind; return H_OF(i); }
     return 0;
 }
-static int trace(void) { static int v = -1; if (v < 0) v = getenv("RT_NET_TRACE") != NULL; return v; }
+static int trace(void) { static int v = -1; if (v < 0) v = getenv("RT_TRACE_NET") != NULL; return v; }
 static void w8(uint32_t w, char *out, size_t n) { if (w) w_to_utf8((const uint16_t *)G2H(w), out, n); else if (n) out[0] = 0; }
 
 SHIM(wininet_InternetOpenW, 5) {   // (agent, access type, proxy, bypass, flags)

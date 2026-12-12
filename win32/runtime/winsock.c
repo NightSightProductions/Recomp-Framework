@@ -90,8 +90,6 @@ static uint32_t ws_connect(uint32_t s, uint32_t a, uint32_t l) {
         WS_TRACE("[net] connect(%u, %s:%u)", s, ip, ntohs(((struct sockaddr_in *)&h)->sin_port)); }
     uint32_t r = connect((int)s, (struct sockaddr *)&h, n) ? fail() : 0;
     WS_TRACE("[net] connect(%u) -> %d (error %u)", s, (int)r, r ? LAST_ERROR : 0);
-    { const char *dw = getenv("RT_DEBUG_WORDS");   // debugging: guest dwords to print with each connect ("addr,addr")
-      if (dw) { char b[256]; snprintf(b, sizeof b, "%s", dw); for (char *t = strtok(b, ","); t; t = strtok(NULL, ",")) { uint32_t a = (uint32_t)strtoul(t, NULL, 16); rt_log("[net]   [0x%x] = %u", a, rd32(a)); } } }
     return r;
 }
 static uint32_t ws_accept(uint32_t s, uint32_t a, uint32_t lp) {

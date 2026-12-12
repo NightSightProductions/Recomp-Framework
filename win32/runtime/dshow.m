@@ -51,7 +51,7 @@ static uint32_t DS_QI(CPU *c, ComObj *self, const ComMethod *m) {
 // one reference count for the whole graph (every interface object shares it, as one COM object would): the last
 // Release stops the music and frees the player (Fallout: New Vegas ends a track by releasing its graph). The guest
 // interface objects stay allocated, a released graph's interfaces are never called again.
-static int dtr(void) { static int v = -1; if (v < 0) v = getenv("RT_DSHOW_TRACE") != NULL; return v; }
+static int dtr(void) { static int v = -1; if (v < 0) v = getenv("RT_TRACE_DSHOW") != NULL; return v; }
 static uint32_t DS_AddRef(CPU *c, ComObj *self, const ComMethod *m) { (void)c; (void)m; return (uint32_t)++G(self)->refs; }
 static uint32_t DS_Release(CPU *c, ComObj *self, const ComMethod *m) {
     (void)c; (void)m; Graph *g = G(self);
