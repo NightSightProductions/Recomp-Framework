@@ -2,6 +2,7 @@
 // and uploaded from any thread.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <MetalFX/MetalFX.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -10,6 +11,8 @@
 #include <stdlib.h>
 #include "rt32.h"
 #include "mtl_render.h"
+#include "host/process.h"
+#include "host/screen.h"
 
 id<MTLDevice> rt_metal_device(void);
 void *rt_window_layer(uint32_t hwnd);
@@ -17,7 +20,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h);
 
 #define FRAMES_IN_FLIGHT 3
 #define UPLOAD_RING_SIZE (24u << 20)   // per-frame upload ring (constants)
-#define MAX_TEXTURES 65536
+// texture handles are never reused (a stale handle can then never name a newer texture); the table is zero pages
+// until touched. BLR v1.40 makes about 75 textures a second, which used up 65536 handles in 15 minutes
+#define MAX_TEXTURES (1u << 24)
 
 static id<MTLDevice> device;
 static int tex_live, tex_made, tex_freed;   // textures (stats line)
@@ -130,9 +135,52 @@ void mtlr_load_shaders(const char *path, const Sm3ShaderInfo *table, int count) 
     rt_log("[mtl] %d shaders from %s", count, path);
 }
 // shaders converted while the game runs (not in the build's metallib): open-addressed by hash
-#define MAX_RUNTIME_SHADERS 16384
+#define MAX_RUNTIME_SHADERS 65536   // Unreal Engine 3 games create 10000+
 static Sm3ShaderInfo *runtime_shaders;
 static uint32_t runtime_shader_count;
+// float constant registers each run-time shader reads (the highest cF.m[n] in its Metal source + 1; the whole block
+// when it indexes dynamically, e.g. bone arrays): only those are uploaded per draw.
+static uint16_t *runtime_shader_const_count;
+static uint16_t count_consts(const char *msl, int is_vertex) {
+    int full = is_vertex ? 256 : 224;
+    int max = -1;
+    for (const char *cursor = msl; (cursor = strstr(cursor, "cF.m["));) {
+        cursor += 5;
+        if (*cursor < '0' || *cursor > '9')
+            return (uint16_t)full;
+        int index = atoi(cursor);
+        if (index > max)
+            max = index;
+    }
+    return (uint16_t)(max + 1 > full ? full : max + 1);
+}
+static int feat(uint32_t flag) {   // rt_game.features (rt32.h RT_F_*)
+    return (rt_game.features & flag) != 0;
+}
+static int feat2(uint32_t flag) {   // rt_game.features2 (rt32.h RT_F2_*)
+    return (rt_game.features2 & flag) != 0;
+}
+// The run-time shader cache folder. It was shader_cache_v2 until the converted vertex shaders started reading their
+// attribute scales as a float4 per input (sm3msl scale_inputs; a float each before, which scaled the z and w that
+// Metal fills in for a SHORT2): a shader cached under the old name has the old signature and would read the scales
+// wrongly, so the folder has a new name and those shaders are converted again. It is apart for each precision too, so
+// a game that changes RT_F_PP_FULL never reads the other kind: full precision is shader_cache_v4, 16-bit (the
+// default) shader_cache_v4_pp16.
+static void shader_cache_dir(char *dir, size_t size) {
+    snprintf(dir, size, "%s/shader_cache_v4%s", rt_data_dir, feat(RT_F_PP_FULL) ? "" : "_pp16");
+}
+static uint32_t shader_nconst(const Sm3ShaderInfo *shader, int stage) {
+    // trimmed uploads only with RT_F_METAL_STATE_CACHE; RT_METAL_FULL_CONSTS (measuring) turns them off
+    static int full = -1;
+    if (full < 0)
+        full = getenv("RT_METAL_FULL_CONSTS") != NULL || !feat(RT_F_METAL_STATE_CACHE);
+    if (!full && runtime_shaders && runtime_shader_const_count && shader >= runtime_shaders &&
+        shader < runtime_shaders + MAX_RUNTIME_SHADERS) {
+        uint32_t count = runtime_shader_const_count[shader - runtime_shaders];
+        return count ? count : 1;
+    }
+    return stage ? 224 : 256;
+}
 static pthread_mutex_t shaders_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t shader_compiled = PTHREAD_COND_INITIALIZER;   // a run-time compile finished
 static NSMutableDictionary<NSString *, NSNumber *> *pending;   // run-time compiles in flight
@@ -260,7 +308,10 @@ static id<MTLFunction> function(const Sm3ShaderInfo *shader) {
     return found;
 }
 // a pixel function without its alpha test (function constant SM3_FC_ALPHA_TEST = false: no discard_fragment)
-static id<MTLFunction> function_no_alpha(const Sm3ShaderInfo *shader) {
+// the pixel function specialized for its alpha test on or off (function constant SM3_FC_ALPHA_TEST): Metal can't build a
+// pipeline from a function that declares function constants without specializing it, optional ones included
+static NSMutableDictionary<NSString *, id<MTLFunction>> *with_alpha;
+static id<MTLFunction> function_alpha(const Sm3ShaderInfo *shader, bool on) {
     id<MTLFunction> base = function(shader);
     if (!base || ![base.functionConstantsDictionary objectForKey:@"rn_alpha_test_fc"])
         return base;   // not guarded: as is
@@ -268,36 +319,53 @@ static id<MTLFunction> function_no_alpha(const Sm3ShaderInfo *shader) {
     pthread_mutex_lock(&shaders_mutex);
     if (!no_alpha)
         no_alpha = [NSMutableDictionary new];
-    id<MTLFunction> found = no_alpha[name];
+    if (!with_alpha)
+        with_alpha = [NSMutableDictionary new];
+    NSMutableDictionary<NSString *, id<MTLFunction>> *cache = on ? with_alpha : no_alpha;
+    id<MTLFunction> found = cache[name];
     id<MTLLibrary> library = runtime_libraries[name] ?: batch_library[name] ?: shader_library;
     NSString *qualified_name = batch_function_name[name] ?: name;
     pthread_mutex_unlock(&shaders_mutex);
     if (found)
         return found;
     MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
-    bool off = false;
-    [constants setConstantValue:&off type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
+    bool value = on;
+    [constants setConstantValue:&value type:MTLDataTypeBool atIndex:SM3_FC_ALPHA_TEST];
     NSError *error = nil;
     found = [library newFunctionWithName:qualified_name constantValues:constants error:&error];
     if (!found) {
-        rt_log("[mtl] %s without alpha test: %s", shader->function, error.localizedDescription.UTF8String);
+        rt_log("[mtl] %s with alpha test %s: %s", shader->function, on ? "on" : "off",
+               error.localizedDescription.UTF8String);
         return base;
     }
     pthread_mutex_lock(&shaders_mutex);
-    no_alpha[name] = found;
+    cache[name] = found;
     pthread_mutex_unlock(&shaders_mutex);
     return found;
 }
 // a shader the build didn't convert: SM3 -> MSL (sm3msl), compiled in the background, kept in <data dir>/shader_cache;
 // its bytecode also goes to <data dir>/shaders, so the next `make shaders` builds it into the metallib
+static NSMutableDictionary<NSString *, id<MTLLibrary>> *g_cache_libs;   // function name -> its cache library
+// The options run-time shaders are compiled with. A game built with SHADER_INVARIANCE=1 (sm3msl.mk, which defines
+// RT_SHADER_INVARIANCE) draws the same geometry with different vertex shaders and depth test EQUAL (multipass
+// lighting): positions must come out bit-identical, so [[invariant]] positions are honoured, as in its offline build
+// (Metal ignores them otherwise).
+static MTLCompileOptions *shader_compile_options(void) {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+#ifdef RT_SHADER_INVARIANCE
+    options.preserveInvariance = YES;
+#endif
+    return options;
+}
 uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
     uint32_t hash = sm3_hash(tokens, ntokens);
     if (!active || mtlr_shader_info(hash))
         return hash;
     char cache_folder[1100];
     char path[1200];
-    snprintf(cache_folder, sizeof cache_folder, "%s/shader_cache_v2", rt_data_dir);
+    shader_cache_dir(cache_folder, sizeof cache_folder);
     mkdir(cache_folder, 0755);
+    sm3msl_pp_full = feat(RT_F_PP_FULL);
     int is_vertex = (tokens[0] >> 16) == 0xFFFE;
     snprintf(path, sizeof path, "%s/%s_%08x", cache_folder, is_vertex ? "vs" : "ps", hash);
     Sm3ShaderInfo info;
@@ -322,6 +390,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         memcpy(&info, info_data.bytes, sizeof info);
         info.function = strdup(name);
         msl = strdup(cached.UTF8String);
+        sm3msl_check_inputs(msl, &info);   // inputs a shader model 1 shader's stored information may lack
     } else {
         char error_text[256] = "";
         msl = sm3msl_convert(tokens, ntokens, &info, error_text, sizeof error_text);
@@ -334,12 +403,27 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         disk.function = NULL;
         [[NSData dataWithBytes:&disk length:sizeof disk] writeToFile:info_path atomically:YES];
     }
+    {   // debugging: RT_MSL_DUMP=<dir>: every shader's MSL there as it's added
+        static const char *dump_folder = (const char *)-1;
+        if (dump_folder == (const char *)-1)
+            dump_folder = getenv("RT_MSL_DUMP");
+        if (dump_folder) {
+            char dump_path[1200];
+            mkdir(dump_folder, 0755);
+            snprintf(dump_path, sizeof dump_path, "%s/%s.metal", dump_folder, name);
+            if (access(dump_path, F_OK))
+                [@(msl) writeToFile:@(dump_path) atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
     NSString *function_name = @(name);
     NSString *source = @(msl);
+    uint16_t const_count = count_consts(msl, is_vertex);
     free(msl);
     pthread_mutex_lock(&shaders_mutex);
-    if (!runtime_shaders)
+    if (!runtime_shaders) {
+        runtime_shader_const_count = calloc(MAX_RUNTIME_SHADERS, sizeof *runtime_shader_const_count);
         runtime_shaders = calloc(MAX_RUNTIME_SHADERS, sizeof *runtime_shaders);
+    }
     if (!pending)
         pending = [NSMutableDictionary new];
     int added = 0;
@@ -349,6 +433,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
             slot = (slot + 1) & (MAX_RUNTIME_SHADERS - 1);
         if (!runtime_shaders[slot].function) {
             pending[function_name] = @1;
+            runtime_shader_const_count[slot] = const_count;
             runtime_shaders[slot] = info;
             runtime_shaders[slot].function = strdup(name);
             runtime_shader_count++;
@@ -356,9 +441,52 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         }
     }
     pthread_mutex_unlock(&shaders_mutex);
+    // shader_cache_v4/shaders_*.metallib (sm3msl.mk: make shader-cache-lib) hold the cached shaders compiled offline (in
+    // batches: one library of 10000 shaders takes metallib hours to link): taken from there, a shader costs no Metal
+    // compile at all.
+    static NSMutableDictionary<NSString *, id<MTLLibrary>> *cache_libs;
+    static dispatch_once_t cache_once;
+    NSString *cache_folder_path = @(cache_folder);
+    dispatch_once(&cache_once, ^{
+        cache_libs = [NSMutableDictionary new];
+        int library_count = 0;
+        for (NSString *file_name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cache_folder_path
+                                                                                        error:nil]) {
+            if (![file_name hasPrefix:@"shaders"] || ![file_name hasSuffix:@".metallib"])
+                continue;
+            NSError *error = nil;
+            NSURL *url = [NSURL fileURLWithPath:[cache_folder_path stringByAppendingPathComponent:file_name]];
+            id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+            if (!library) {
+                rt_log("[mtl] %s: %s", file_name.UTF8String, error.localizedDescription.UTF8String);
+                continue;
+            }
+            for (NSString *library_function in library.functionNames)
+                cache_libs[library_function] = library;
+            library_count++;
+        }
+        if (library_count)
+            rt_log("[mtl] shader cache: %d libraries, %lu shaders", library_count, (unsigned long)cache_libs.count);
+        g_cache_libs = cache_libs;
+    });
+    id<MTLLibrary> cache_library = added ? cache_libs[function_name] : nil;
+    if (cache_library) {
+        id<MTLFunction> compiled = [cache_library newFunctionWithName:function_name];
+        if (compiled) {
+            pthread_mutex_lock(&shaders_mutex);
+            functions[function_name] = compiled;
+            if (!runtime_libraries)
+                runtime_libraries = [NSMutableDictionary new];
+            runtime_libraries[function_name] = cache_library;
+            [pending removeObjectForKey:function_name];
+            pthread_cond_broadcast(&shader_compiled);
+            pthread_mutex_unlock(&shaders_mutex);
+            added = 0;
+        }
+    }
     if (added)
         [device newLibraryWithSource:source
-                             options:[MTLCompileOptions new]
+                             options:shader_compile_options()
                    completionHandler:^(id<MTLLibrary> library, NSError *error) {
                        id<MTLFunction> compiled = [library newFunctionWithName:function_name];
                        if (!compiled)
@@ -717,8 +845,16 @@ static id<MTLCommandBuffer> last_committed;
 void mtlr_set_window(uint32_t hwnd, int width, int height) {
     if (!active)
         return;
-    if (!frames_in_flight)
-        frames_in_flight = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
+    // frames the CPU may queue ahead of the GPU: 2 by default (RT_METAL_FRAMES=1..3). With 3 a GPU-bound game ran 2-3
+    // frames ahead: occlusion results the game asks for a frame later weren't done (lens flares through walls), and
+    // input took a frame longer to show.
+    if (!frames_in_flight) {
+        const char *setting = getenv("RT_METAL_FRAMES");
+        int count = setting ? atoi(setting) : feat(RT_F_METAL_2_FRAMES) ? 2 : FRAMES_IN_FLIGHT;
+        if (count < 1 || count > FRAMES_IN_FLIGHT)
+            count = count < 1 ? 1 : FRAMES_IN_FLIGHT;
+        frames_in_flight = dispatch_semaphore_create(count);
+    }
     if (mtlr_shadow()) {
         if (!layer)
             layer =
@@ -734,6 +870,13 @@ void mtlr_set_window(uint32_t hwnd, int width, int height) {
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = NO;
+    // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
+    // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
+    if (feat(RT_F_SRGB_LAYER)) {
+        CGColorSpaceRef srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        layer.colorspace = srgb_space;
+        CGColorSpaceRelease(srgb_space);
+    }
     layer.drawableSize = CGSizeMake(width, height);
     MtlTexDesc desc = {
         MTLR_TEX_2D,      1, 1, MTLR_USE_TARGET | MTLR_USE_SAMPLE, 0, MTLPixelFormatBGRA8Unorm, (uint32_t)width,
@@ -778,11 +921,29 @@ static void end_encoder(void) {
     }
 }
 static pthread_t encoding_thread;   // the thread encoding (ensure_command_buffer)
+// Frame timing (RT_METAL_TIMING=1): every 120 frames, per frame: the command buffers committed, the GPU's busy time and
+// its share of the wall time, and how long the encoding thread waited for a command buffer to come free (frames in
+// flight). Tells a busy GPU from one the CPU only waits on.
+static int timing_on = -1, timing_waits, timing_command_buffers;
+// timing_gpu_busy_ms under gpu_mutex (completion handlers)
+static double timing_wait_ms, timing_start_ms, timing_gpu_busy_ms, timing_drawable_ms;
+static pthread_mutex_t gpu_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void ensure_command_buffer(void) {
     if (command_buffer)
         return;
     encoding_thread = pthread_self();
+    if (timing_on < 0) {
+        const char *setting = getenv("RT_METAL_TIMING");
+        timing_on = setting && atoi(setting) > 0;
+    }
+    double wait_start = timing_on ? now_ms_early() : 0;
     dispatch_semaphore_wait(frames_in_flight, DISPATCH_TIME_FOREVER);
+    if (timing_on) {
+        double waited = now_ms_early() - wait_start;
+        timing_wait_ms += waited;
+        if (waited > 0.05)
+            timing_waits++;
+    }
     command_buffer = [queue commandBuffer];
     flush_uploads(command_buffer);
     dispatch_semaphore_t in_flight = frames_in_flight;
@@ -794,15 +955,23 @@ static void ensure_command_buffer(void) {
 }
 static uint32_t ring_put(const void *data, uint32_t size) {
     ring_pos = (ring_pos + 255) & ~255u;
-    if (ring_pos + size > UPLOAD_RING_SIZE)
-        rt_fatal("[mtl] upload ring overflow");
+    if (ring_pos + size > UPLOAD_RING_SIZE) {   // more constants than a frame's ring holds (a loading screen drawing
+        // thousands of times between presents): a fresh buffer; the command buffer keeps the full one alive.
+        rings[ring_frame] =
+            [device newBufferWithLength:UPLOAD_RING_SIZE
+                                options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        ring_pos = 0;
+        static int overflow_count;
+        if (overflow_count++ < 3)
+            rt_log("[mtl] constant ring full: another %u MiB", UPLOAD_RING_SIZE >> 20);
+    }
     memcpy((uint8_t *)rings[ring_frame].contents + ring_pos, data, size);
     uint32_t offset = ring_pos;
     ring_pos += size;
     return offset;
 }
 
-static id<MTLRenderPipelineState> blit_pso;
+static id<MTLRenderPipelineState> blit_pso_for(MTLPixelFormat f);
 static id<MTLSamplerState> blit_linear, blit_point;
 static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4], int linear, MTLLoadAction load);
 
@@ -850,6 +1019,48 @@ static void gamma_to(id<MTLTexture> dst, id<MTLTexture> src) {
     [pass_encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [pass_encoder endEncoding];
 }
+// MetalFX upscaling: when the game renders below the window's pixel size, the frame is enlarged by MetalFX's spatial
+// scaler (edge-aware, sharper than the compositor's bilinear stretch) into a drawable of the window's own pixel size,
+// keeping the game's aspect. On by default; RT_METALFX=0 turns it off, Cmd+Shift+U (cocoa32.m) switches it while
+// running. Lowering the game's resolution then buys frame rate at a small cost in sharpness.
+int mtlr_fx_on = -1;
+static id<MTLFXSpatialScaler> fx;
+static id<MTLTexture> fx_out;
+static uint32_t fx_iw, fx_ih, fx_ow, fx_oh;
+// pixels per point of the main display (the first screen host_screens lists)
+static CGFloat main_screen_scale(void) {
+    HostScreen screen;
+    if (host_screens(&screen, 1) < 1)
+        return 1;
+    return screen.backing_scale;
+}
+// the size to present at: the window's pixels, fitted to the game's aspect (the game's own size when not upscaling)
+static CGSize fx_target(uint32_t w, uint32_t h) {
+    // RT_F_METALFX_PRESENT turns it on by default; RT_METALFX=0/1 overrides either way
+    if (mtlr_fx_on < 0) {
+        const char *e = getenv("RT_METALFX");
+        mtlr_fx_on = e && *e ? *e != '0' : feat(RT_F_METALFX_PRESENT);
+    }
+    if (!mtlr_fx_on || !layer)
+        return CGSizeMake(w, h);
+    extern float rt_cocoa_win_scale, rt_cocoa_panel_ratio;   // cocoa32.m: the game window's screen
+    CGFloat scale = rt_cocoa_win_scale > 0 ? rt_cocoa_win_scale : main_screen_scale();
+    if (scale < 1)
+        scale = 1;
+    CGFloat pw = layer.bounds.size.width * scale, ph = layer.bounds.size.height * scale;
+    // a scaled display mode drawn larger than its panel (a 3840x2160 panel at "looks like 2560x1440" is drawn at
+    // 5120x2880): a frame that already has the panel's pixels is presented as it is, since MetalFX would only enlarge it
+    // for macOS to shrink it back. Smaller frames are still upscaled to the window's pixels.
+    CGFloat r = rt_cocoa_panel_ratio;
+    if (r < 0.99f && MIN(pw * r / w, ph * r / h) < 1.05)
+        return CGSizeMake(w, h);
+    CGFloat k = MIN(pw / w, ph / h);
+    if (k < 1.05)
+        return CGSizeMake(w, h);   // (nearly) native already
+    return CGSizeMake(floor(w * k), floor(h * k));
+}
+// scales src into the drawable texture dst (through the gamma ramp when one is set); 0 when MetalFX can't
+static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src);
 static uint32_t frame_no;
 static void commit_command_buffer(void);
 // per-frame cost counters (mtlr_frame_stats)
@@ -948,7 +1159,8 @@ static void log_passes_now_and_then(void) {
 // the compositor), and sync interval 0 (D3DPRESENT_INTERVAL_IMMEDIATE, vsync off) presents as soon as rendered.
 static void set_up_layer(int interval) {
     Texture *back_texture = texture_of(backbuffer);
-    CGSize want = CGSizeMake(back_texture->desc.width, back_texture->desc.height);
+    // larger than the game's frame when MetalFX upscales it
+    CGSize want = fx_target(back_texture->desc.width, back_texture->desc.height);
     if (!CGSizeEqualToSize(layer.drawableSize, want))
         layer.drawableSize = want;
     BOOL sync = interval != 0;
@@ -959,7 +1171,10 @@ static void set_up_layer(int interval) {
 // The back buffer into the drawable: through the gamma ramp, as a copy when the two have one size, else scaled.
 static void copy_backbuffer_to(id<CAMetalDrawable> drawable) {
     Texture *back_texture = texture_of(backbuffer);
-    if (gamma_on)
+    int larger = drawable.texture.width > back_texture->tex.width || drawable.texture.height > back_texture->tex.height;
+    if (larger && fx_scale(drawable.texture, back_texture->tex)) {
+        // upscaled by MetalFX
+    } else if (gamma_on)
         gamma_to(drawable.texture, back_texture->tex);
     else if (drawable.texture.width == back_texture->tex.width && drawable.texture.height == back_texture->tex.height) {
         id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
@@ -971,6 +1186,28 @@ static void copy_backbuffer_to(id<CAMetalDrawable> drawable) {
     }
 }
 
+static int draw_time_fwd(void);
+static uint64_t draw_ns_take(void);
+// RT_METAL_TIMING: the last 120 frames' wall time, GPU busy time and waits, per frame
+static void log_frame_timing(void) {
+    double now = now_ms();
+    double wall = timing_start_ms ? now - timing_start_ms : 0;
+    timing_start_ms = now;
+    pthread_mutex_lock(&gpu_mutex);
+    double gpu_busy = timing_gpu_busy_ms;
+    timing_gpu_busy_ms = 0;
+    pthread_mutex_unlock(&gpu_mutex);
+    if (wall > 0)
+        rt_log("[mtl] timing, per frame: %.2f ms (%.0f fps); GPU busy %.2f ms (%.0f%%); %.1f command buffers; "
+               "waited %.2f ms for a free command buffer (%d waits); waited %.2f ms for a drawable",
+               wall / 120, 120e3 / wall, gpu_busy / 120, 100 * gpu_busy / wall, timing_command_buffers / 120.0,
+               timing_wait_ms / 120, timing_waits, timing_drawable_ms / 120);
+    timing_wait_ms = 0;
+    timing_waits = 0;
+    timing_command_buffers = 0;
+    timing_drawable_ms = 0;
+}
+
 // Every 120 frames: what the renderer did in them, for the log.
 static void log_frame_counts(void) {
     if (++debug_counts[6] % 120 == 0)
@@ -978,6 +1215,10 @@ static void log_frame_counts(void) {
                "%d; textures live %d (made %d, freed %d)",
                debug_counts[0], debug_counts[1], debug_counts[2], debug_counts[3], debug_counts[4], debug_counts[5],
                debug_counts[7], tex_live, tex_made, tex_freed);
+    if (debug_counts[6] % 120 == 0 && draw_time_fwd())
+        rt_log("[mtl] draw encoding: %.2f ms per frame", (double)draw_ns_take() / 120e6);
+    if (timing_on > 0 && debug_counts[6] % 120 == 0)
+        log_frame_timing();
     if (debug_counts[6] % 120 == 0)
         memset(debug_counts, 0, sizeof debug_counts);
 }
@@ -995,6 +1236,7 @@ static void present_impl(int interval) {
     double wait_started = now_ms();
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     frame_drawable_ms += now_ms() - wait_started;
+    timing_drawable_ms += now_ms() - wait_started;
     if (!drawable) {
         static int logged;
         if (logged++ < 5)
@@ -1007,10 +1249,461 @@ static void present_impl(int interval) {
     commit_command_buffer();
     log_frame_counts();
 }
+static int fx_scale(id<MTLTexture> dst, id<MTLTexture> src) {
+    uint32_t iw = (uint32_t)src.width, ih = (uint32_t)src.height, ow = (uint32_t)dst.width, oh = (uint32_t)dst.height;
+    if (!fx || fx_iw != iw || fx_ih != ih || fx_ow != ow || fx_oh != oh) {
+        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+        d.inputWidth = iw;
+        d.inputHeight = ih;
+        d.outputWidth = ow;
+        d.outputHeight = oh;
+        d.colorTextureFormat = src.pixelFormat;
+        d.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+        d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        fx = [d newSpatialScalerWithDevice:device];
+        fx_iw = iw;
+        fx_ih = ih;
+        fx_ow = ow;
+        fx_oh = oh;
+        fx_out = nil;
+        if (fx) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:ow
+                                                                                         height:oh
+                                                                                      mipmapped:NO];
+            td.usage = fx.outputTextureUsage | MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            fx_out = [device newTextureWithDescriptor:td];
+        }
+        rt_log("[mtl] MetalFX upscaling %ux%u -> %ux%u%s", iw, ih, ow, oh,
+               fx && fx_out ? "" : ": not available (plain stretch)");
+    }
+    if (!fx || !fx_out)
+        return 0;
+    fx.colorTexture = src;
+    fx.outputTexture = fx_out;
+    [fx encodeToCommandBuffer:command_buffer];
+    if (gamma_on)
+        gamma_to(dst, fx_out);
+    else {
+        id<MTLBlitCommandEncoder> e = [command_buffer blitCommandEncoder];
+        [e copyFromTexture:fx_out toTexture:dst];
+        [e endEncoding];
+    }
+    return 1;
+}
+// Scene upscaling (render scale, d3d9_metal.cpp): the scene, rendered small, enlarged with MetalFX into a full-size
+// texture the game's own full-screen draw then samples, before the HUD is drawn over it: the 3D image upscaled, the
+// HUD and menus drawn sharp at full size. Temporal (MTLFXTemporalScaler) when the game gives its camera: the scene
+// is jittered by a sub-pixel offset each frame (d3d9_metal.cpp, through the viewport), and motion vectors come from
+// the depth buffer reprojected by the camera's motion (reproj: last frame's clip from this frame's). Otherwise spatial
+// (MTLFXSpatialScaler). RT_SCENE_FX=0: the game's plain bilinear stretch instead.
+static id<MTLFXSpatialScaler> sfx;
+static id<MTLFXTemporalScaler> tfx;
+static MtlTex sfx_out;
+static id<MTLTexture> tfx_motion;
+static id<MTLComputePipelineState> motion_pso;
+static uint32_t sfx_iw, sfx_ih, sfx_ow, sfx_oh;
+static MTLPixelFormat sfx_fmt, sfx_dfmt;
+static int sfx_temporal = -1;
+static const char *motion_src =
+    "#include <metal_stdlib>\n using namespace metal;\n"
+    // dep: the world's depth; fp: the final depth, where something drawn after a mid-frame depth clear (a first-person
+    // weapon, which moves with the camera) is nearer than 1: no motion there
+    "kernel void motion(depth2d<float, access::read> dep [[texture(0)]], texture2d<half, access::write> mv "
+    "[[texture(1)]],\n"
+    "                   depth2d<float, access::read> fp [[texture(2)]], constant float4x4 &reproj [[buffer(0)]],\n"
+    "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], uint2 p "
+    "[[thread_position_in_grid]]) {\n"
+    "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
+    // the pixel's surface was drawn jittered: where it is unjittered (jit: the content's shift, in uv) is what moves
+    "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
+    "    uint2 q = uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h));\n"
+    "    if (has_fp != 0 && fp.read(q) < 1.0) { mv.write(half4(0), p); return; }\n"
+    "    float d = dep.read(q);\n"
+    "    float4 c = reproj * float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1);\n"
+    "    float2 prev = c.w > 1e-6 ? float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5) : uv;\n"
+    "    mv.write(half4(half2(prev - uv), 0, 0), p);\n"
+    "}\n";
+// From the cameras themselves: depth -> distance along the view direction -> a position relative to this frame's
+// camera -> last frame's camera (its offset: delta) -> its screen. Inverting the world-to-clip matrix instead is
+// numerically fragile: with a far plane thousands of times the near one its depth and w rows differ by 1e-5, and in
+// 32-bit floats the recovered distances wobbled frame to frame (ground flicker while walking, not while turning).
+// cam: this frame's dir, up, right, l, r, t, b, n, f (15 floats), last frame's the same, delta (3)
+// Reactive mask (MetalFX: per pixel, how much to favour this frame over the history). Motion vectors from the camera
+// are right only for what stood still; something that moves by itself smears. Characters and creatures are what moves
+// most: d3d9_metal.cpp (mark_skin) sets stencil bit 0x80 of the scene's depth where skinned meshes were drawn, and the
+// kernel marks those pixels, and any within RT_TAA_REACTIVE_RADIUS pixels (default 6: the trail behind something
+// moving), at strength RT_TAA_REACTIVE_VALUE (default 0.8). The first-person arms and weapon (fp) are left out.
+// RT_TAA_REACTIVE=0: no mask.
+// (Tried first: comparing each pixel's distance with last frame's. Thin static things (fences, wires) got marked while
+// the camera turned, and someone walking across the view keeps nearly the same distance, so only their edges showed.)
+static const char *motion_cam_src =
+    "#include <metal_stdlib>\n using namespace metal;\n"
+    "struct Cam { float c[15]; float p[15]; float d[3]; };\n"
+    "kernel void motion_cam(depth2d<float, access::read> dep [[texture(0)]], texture2d<half, access::write> mv "
+    "[[texture(1)]],\n"
+    "                   depth2d<float, access::read> fp [[texture(2)]], texture2d<half, access::write> react "
+    "[[texture(3)]],\n"
+    "                   texture2d<uint, access::read> stn [[texture(4)]], constant Cam &k [[buffer(0)]],\n"
+    "                   constant uint &has_fp [[buffer(1)]], constant float2 &jit [[buffer(2)]], constant uint "
+    "&mask_on [[buffer(3)]],\n"
+    "                   constant float &rval [[buffer(4)]], constant int &rad [[buffer(5)]],\n"
+    "                   uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint w = mv.get_width(), h = mv.get_height(); if (p.x >= w || p.y >= h) return;\n"
+    "    float2 uv = (float2(p) + 0.5) / float2(w, h) - jit;\n"
+    "    uint2 q = uint2(float2(p) * float2(dep.get_width(), dep.get_height()) / float2(w, h));\n"
+    "    if (has_fp != 0 && fp.read(q) < 1.0) { mv.write(half4(0), p); react.write(half4(0), p); return; }\n"
+    "    half m = 0;\n"
+    "    if (mask_on != 0) {\n"
+    "        int2 qi = int2(q), lim = int2(stn.get_width() - 1, stn.get_height() - 1);\n"
+    "        bool hit = (stn.read(q).r & 0x80u) != 0;\n"
+    "        for (int i = 0; i < 8 && !hit && rad > 0; i++) {\n"
+    "            float a = float(i) * 0.785398;\n"
+    "            int2 s = clamp(qi + int2(round(float2(cos(a), sin(a)) * float(rad))), int2(0), lim);\n"
+    "            hit = (stn.read(uint2(s)).r & 0x80u) != 0;\n"
+    "        }\n"
+    "        if (hit) m = half(rval);\n"
+    "    }\n"
+    "    react.write(half4(m, 0, 0, 0), p);\n"
+    "    float z = dep.read(q);\n"
+    "    float3 D = float3(k.c[0], k.c[1], k.c[2]), U = float3(k.c[3], k.c[4], k.c[5]), R = float3(k.c[6], k.c[7], "
+    "k.c[8]);\n"
+    "    float l = k.c[9], r = k.c[10], t = k.c[11], b = k.c[12], n = k.c[13], f = k.c[14];\n"
+    "    float ff = f / (f - n), den = 1.0 - z / ff;\n"
+    "    float dv = den > n / f * 0.5 ? n / den : f;\n"
+    "    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);\n"
+    "    float tx = l + (ndc.x + 1) * 0.5 * (r - l), ty = b + (ndc.y + 1) * 0.5 * (t - b);\n"
+    "    float3 v = dv * D + dv * tx * R + dv * ty * U + float3(k.d[0], k.d[1], k.d[2]);\n"
+    "    float3 D2 = float3(k.p[0], k.p[1], k.p[2]), U2 = float3(k.p[3], k.p[4], k.p[5]), R2 = float3(k.p[6], k.p[7], "
+    "k.p[8]);\n"
+    "    float l2 = k.p[9], r2 = k.p[10], t2 = k.p[11], b2 = k.p[12];\n"
+    "    float d2 = dot(v, D2);\n"
+    "    if (d2 < 1e-4) { mv.write(half4(0), p); return; }\n"
+    "    float2 n2 = float2(2 * (dot(v, R2) / d2 - l2) / (r2 - l2) - 1, 2 * (dot(v, U2) / d2 - b2) / (t2 - b2) - 1);\n"
+    "    float2 prev = float2(n2.x * 0.5 + 0.5, 0.5 - n2.y * 0.5);\n"
+    "    mv.write(half4(half2(prev - uv), 0, 0), p);\n"
+    "}\n";
+static id<MTLComputePipelineState> motion_cam_pso;
+static id<MTLTexture> tfx_react;
+static int tfx_reactive = -1;
+const float *mtlr_motion_cam;   // set by d3d9_metal.cpp for the next mtlr_scene_upscale: 33 floats (see motion_cam_src)
+static void scratch_depth_is_read(MtlTex t);
+// the content shift the scene was drawn with this frame (pixels), for the motion vectors (d3d9_metal.cpp)
+float mvj_x, mvj_y;
+// Scalers for configurations the scene left, kept for when it comes back. A game can alternate between two (FNV draws
+// some frames to an 8-bit target and the rest to 16-bit float, e.g. under a damage effect), and a new temporal scaler
+// takes ~115 ms to build on macOS 26 (it sets up a neural network): rebuilt at every switch, that was a stall each time.
+typedef struct {
+    int used;
+    uint32_t iw, ih, ow, oh;
+    MTLPixelFormat fmt, dfmt;
+    int temporal;
+    id<MTLFXSpatialScaler> sfx;
+    id<MTLFXTemporalScaler> tfx;
+    id<MTLTexture> motion, react;
+    MtlTex out;
+} SceneFxKept;
+#define SFX_KEEP 3
+static SceneFxKept sfx_kept[SFX_KEEP];
+static int sfx_kept_next;
+MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16],
+                          float jx, float jy, int reset) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RT_SCENE_FX");
+        on = !(e && *e == '0');
+    }
+    Texture *a = texture_of(src), *z = texture_of(depth), *zf = texture_of(fp_depth);
+    if (!on || !active || !a || !a->tex)
+        return 0;
+    id<MTLTexture> in = a->tex, dt = z && reproj ? z->tex : nil;
+    int temporal = dt != nil;
+    uint32_t iw = (uint32_t)in.width, ih = (uint32_t)in.height;
+    if (iw != sfx_iw || ih != sfx_ih || ow != sfx_ow || oh != sfx_oh || in.pixelFormat != sfx_fmt ||
+        temporal != sfx_temporal || (temporal && dt.pixelFormat != sfx_dfmt)) {
+        MTLPixelFormat want_dfmt = dt ? dt.pixelFormat : MTLPixelFormatInvalid;
+        int hit = -1;
+        for (int i = 0; i < SFX_KEEP; i++) {
+            SceneFxKept *k = &sfx_kept[i];
+            if (k->used && k->iw == iw && k->ih == ih && k->ow == ow && k->oh == oh && k->fmt == in.pixelFormat &&
+                k->temporal == temporal && (!temporal || k->dfmt == want_dfmt)) {
+                hit = i;
+                break;
+            }
+        }
+        SceneFxKept leaving = { sfx_temporal >= 0 && (sfx || tfx) && sfx_out,
+                                sfx_iw,
+                                sfx_ih,
+                                sfx_ow,
+                                sfx_oh,
+                                sfx_fmt,
+                                sfx_dfmt,
+                                sfx_temporal,
+                                sfx,
+                                tfx,
+                                tfx_motion,
+                                tfx_react,
+                                sfx_out };
+        int slot = hit;
+        if (slot < 0) {   // a free slot, or the oldest kept one goes
+            for (int i = 0; i < SFX_KEEP && slot < 0; i++)
+                if (!sfx_kept[i].used)
+                    slot = i;
+            if (slot < 0) {
+                slot = sfx_kept_next;
+                sfx_kept_next = (sfx_kept_next + 1) % SFX_KEEP;
+            }
+            if (sfx_kept[slot].used && sfx_kept[slot].out)
+                mtlr_tex_destroy(sfx_kept[slot].out);
+        }
+        SceneFxKept back = hit >= 0 ? sfx_kept[hit] : (SceneFxKept){ 0 };
+        sfx_kept[slot] = leaving;
+        if (!leaving.used) {
+            if (sfx_out)
+                mtlr_tex_destroy(sfx_out);
+            sfx_kept[slot] = (SceneFxKept){ 0 };
+        }
+        sfx_out = 0;
+        sfx = nil;
+        tfx = nil;
+        tfx_motion = nil;
+        tfx_react = nil;
+        reset = 1;
+        sfx_iw = iw;
+        sfx_ih = ih;
+        sfx_ow = ow;
+        sfx_oh = oh;
+        sfx_fmt = in.pixelFormat;
+        sfx_dfmt = want_dfmt;
+        sfx_temporal = temporal;
+        if (hit >= 0) {   // a kept scaler: its history starts again (reset)
+            sfx = back.sfx;
+            tfx = back.tfx;
+            tfx_motion = back.motion;
+            tfx_react = back.react;
+            sfx_out = back.out;
+            goto scaler_ready;
+        }
+        MTLTextureUsage out_usage = 0;
+        if (temporal) {
+            MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
+            d.inputWidth = iw;
+            d.inputHeight = ih;
+            d.outputWidth = ow;
+            d.outputHeight = oh;
+            d.colorTextureFormat = in.pixelFormat;
+            d.outputTextureFormat = in.pixelFormat;
+            d.depthTextureFormat = dt.pixelFormat;
+            d.motionTextureFormat = MTLPixelFormatRG16Float;
+            d.autoExposureEnabled = NO;
+            if (tfx_reactive < 0) {
+                const char *e = getenv("RT_TAA_REACTIVE");
+                tfx_reactive = !(e && *e == '0');
+            }
+            if (@available(macOS 14.4, *)) {
+                if (tfx_reactive) {
+                    d.reactiveMaskTextureEnabled = YES;
+                    d.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
+                }
+            } else
+                tfx_reactive = 0;
+            tfx = [d newTemporalScalerWithDevice:device];
+            tfx_react = nil;
+            if (tfx && tfx_reactive) {
+                MTLTextureDescriptor *rd =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                       width:iw
+                                                                      height:ih
+                                                                   mipmapped:NO];
+                rd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                rd.storageMode = MTLStorageModePrivate;
+                tfx_react = [device newTextureWithDescriptor:rd];
+                if (tfx_react)
+                    rt_log("[mtl] temporal upscaling: reactive mask for skinned meshes");
+            }
+            if (tfx) {
+                out_usage = tfx.outputTextureUsage;
+                MTLTextureDescriptor *m =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                                       width:iw
+                                                                      height:ih
+                                                                   mipmapped:NO];
+                m.usage = tfx.motionTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                m.storageMode = MTLStorageModePrivate;
+                tfx_motion = [device newTextureWithDescriptor:m];
+                if (!motion_pso) {
+                    NSError *err = nil;
+                    id<MTLLibrary> l = [device newLibraryWithSource:@(motion_src) options:nil error:&err];
+                    id<MTLFunction> f = [l newFunctionWithName:@"motion"];
+                    motion_pso = f ? [device newComputePipelineStateWithFunction:f error:&err] : nil;
+                    if (!motion_pso)
+                        rt_log("[mtl] motion vector kernel: %s", err.localizedDescription.UTF8String);
+                }
+                if (!tfx_motion || !motion_pso)
+                    tfx = nil;
+            }
+        }
+        if (!tfx) {
+            MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+            d.inputWidth = iw;
+            d.inputHeight = ih;
+            d.outputWidth = ow;
+            d.outputHeight = oh;
+            d.colorTextureFormat = in.pixelFormat;
+            d.outputTextureFormat = in.pixelFormat;
+            d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            sfx = [d newSpatialScalerWithDevice:device];
+            if (sfx)
+                out_usage = sfx.outputTextureUsage;
+        }
+        if (tfx || sfx) {
+            MtlTexDesc td;
+            memset(&td, 0, sizeof td);
+            td.type = MTLR_TEX_2D;
+            td.levels = 1;
+            td.samples = 1;
+            td.usage = MTLR_USE_SAMPLE | MTLR_USE_TARGET;
+            td.format = (uint32_t)in.pixelFormat;
+            td.width = ow;
+            td.height = oh;
+            td.depth = 1;
+            sfx_out = mtlr_tex_create(&td);
+            Texture *o = texture_of(sfx_out);
+            if (o) {   // MetalFX writes its output: the texture again, with the usage it asks for
+                MTLTextureDescriptor *x = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:in.pixelFormat
+                                                                                             width:ow
+                                                                                            height:oh
+                                                                                         mipmapped:NO];
+                x.usage = out_usage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                          MTLTextureUsagePixelFormatView;
+                x.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> t = [device newTextureWithDescriptor:x];
+                if (t) {
+                    o->tex = t;
+                    o->sample = t;
+                    o->srgb = nil;
+                    o->target_srgb = nil;
+                }
+            }
+        }
+        rt_log("[mtl] scene upscaling %ux%u -> %ux%u: %s", iw, ih, ow, oh,
+               tfx   ? "MetalFX temporal"
+               : sfx ? "MetalFX spatial"
+                     : "not available (bilinear)");
+    }
+scaler_ready:
+    if ((!sfx && !tfx) || !sfx_out)
+        return 0;
+    apply_pending_clears(src);
+    apply_pending_clears(sfx_out);
+    scratch_depth_is_read(src);
+    if (tfx) {
+        apply_pending_clears(depth);
+        scratch_depth_is_read(depth);
+        if (zf) {
+            apply_pending_clears(fp_depth);
+            scratch_depth_is_read(fp_depth);
+        }
+    }
+    ensure_command_buffer();
+    end_encoder();
+    flush_uploads(command_buffer);
+    id<MTLTexture> out = texture_of(sfx_out)->tex;
+    if (tfx) {
+        float m[16];
+        memcpy(m, reproj, sizeof m);   // row-major (clip = M p); Metal's float4x4 is column-major
+        simd_float4x4 r = { { { m[0], m[4], m[8], m[12] },
+                              { m[1], m[5], m[9], m[13] },
+                              { m[2], m[6], m[10], m[14] },
+                              { m[3], m[7], m[11], m[15] } } };
+        if (mtlr_motion_cam && !motion_cam_pso) {
+            NSError *err = nil;
+            id<MTLLibrary> l = [device newLibraryWithSource:@(motion_cam_src) options:nil error:&err];
+            id<MTLFunction> f = [l newFunctionWithName:@"motion_cam"];
+            motion_cam_pso = f ? [device newComputePipelineStateWithFunction:f error:&err] : nil;
+            if (!motion_cam_pso)
+                rt_log("[mtl] camera motion vector kernel: %s", err.localizedDescription.UTF8String);
+        }
+        int by_cam = mtlr_motion_cam && motion_cam_pso;
+        // the stencil of the depth the motion vectors read: skinned meshes' bit (d3d9_metal.cpp mark_skin)
+        static id<MTLTexture> stn_of, stn_view, dummy_stn, dummy_react;
+        if (dt != stn_of) {
+            stn_of = dt;
+            stn_view = dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                           ? [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8]
+                           : nil;
+        }
+        if (!dummy_stn) {
+            MTLTextureDescriptor *x = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint
+                                                                                         width:1
+                                                                                        height:1
+                                                                                     mipmapped:NO];
+            x.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            x.storageMode = MTLStorageModePrivate;
+            dummy_stn = [device newTextureWithDescriptor:x];
+            x.pixelFormat = MTLPixelFormatR8Unorm;
+            dummy_react = [device newTextureWithDescriptor:x];
+        }
+        int react_on = by_cam && tfx_react && stn_view;
+        id<MTLComputeCommandEncoder> ce = [command_buffer computeCommandEncoder];
+        [ce setComputePipelineState:by_cam ? motion_cam_pso : motion_pso];
+        uint32_t has_fp = zf && zf->tex ? 1 : 0;
+        [ce setTexture:dt atIndex:0];
+        [ce setTexture:tfx_motion atIndex:1];
+        [ce setTexture:has_fp ? zf->tex : dt atIndex:2];
+        float jit_uv[2] = { mvj_x / (float)iw, mvj_y / (float)ih };
+        if (by_cam)
+            [ce setBytes:mtlr_motion_cam length:33 * sizeof(float) atIndex:0];
+        else
+            [ce setBytes:&r length:sizeof r atIndex:0];
+        [ce setBytes:&has_fp length:4 atIndex:1];
+        [ce setBytes:jit_uv length:8 atIndex:2];
+        if (by_cam) {   // the reactive mask (the kernel always has its inputs bound)
+            static float rval = -1;
+            static int rad = -1;
+            if (rval < 0) {
+                const char *e = getenv("RT_TAA_REACTIVE_VALUE");
+                rval = e ? (float)atof(e) : 0.8f;
+            }
+            if (rad < 0) {
+                const char *e = getenv("RT_TAA_REACTIVE_RADIUS");
+                rad = e ? atoi(e) : 6;
+            }
+            uint32_t mask_on = react_on ? 1 : 0;
+            [ce setTexture:react_on ? tfx_react : dummy_react atIndex:3];
+            [ce setTexture:react_on ? stn_view : dummy_stn atIndex:4];
+            [ce setBytes:&mask_on length:4 atIndex:3];
+            [ce setBytes:&rval length:4 atIndex:4];
+            [ce setBytes:&rad length:4 atIndex:5];
+        }
+        [ce dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        if (@available(macOS 14.4, *))
+            tfx.reactiveMaskTexture = react_on ? tfx_react : nil;
+        tfx.colorTexture = in;
+        tfx.depthTexture = dt;
+        tfx.motionTexture = tfx_motion;
+        tfx.outputTexture = out;
+        tfx.inputContentWidth = iw;
+        tfx.inputContentHeight = ih;
+        tfx.motionVectorScaleX = (float)iw;
+        tfx.motionVectorScaleY = (float)ih;
+        tfx.jitterOffsetX = jx;
+        tfx.jitterOffsetY = jy;
+        tfx.depthReversed = NO;
+        tfx.reset = reset ? YES : NO;
+        [tfx encodeToCommandBuffer:command_buffer];
+    } else {
+        sfx.colorTexture = in;
+        sfx.outputTexture = out;
+        [sfx encodeToCommandBuffer:command_buffer];
+    }
+    return sfx_out;
+}
 // fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
 static uint64_t committed_seq, completed_seq;
-static pthread_mutex_t gpu_mutex = PTHREAD_MUTEX_INITIALIZER;
-static double gpu_ms;   // GPU time of completed command buffers
+static double gpu_ms;   // GPU time of completed command buffers (under gpu_mutex)
 double mtlr_gpu_ms(void) {
     pthread_mutex_lock(&gpu_mutex);
     double total = gpu_ms;
@@ -1023,11 +1716,13 @@ static void commit_command_buffer(void) {
         return;
     end_encoder();
     uint64_t seq = ++committed_seq;
+    timing_command_buffers++;
     [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
         double milliseconds = (done.GPUEndTime - done.GPUStartTime) * 1e3;
         if (milliseconds > 0) {
             pthread_mutex_lock(&gpu_mutex);
             gpu_ms += milliseconds;
+            timing_gpu_busy_ms += milliseconds;
             pthread_mutex_unlock(&gpu_mutex);
         }
         uint64_t completed = __atomic_load_n(&completed_seq, __ATOMIC_ACQUIRE);
@@ -1096,7 +1791,9 @@ static struct {
     uint32_t vs, ps, layout;
     float consts[2][256 * 4];
     int consts_dirty[2];
+    int consts_lo[2];   // the lowest register changed since the last upload (INT32_MAX: none)
     int alpha_func, alpha_ref;
+    uint32_t bools[2][16];
     Stream streams[16];
     uint32_t index_addr;
     int index_bytes;
@@ -1138,6 +1835,11 @@ void mtlr_set_consts(int stage, int first, const float *values, int count) {
         return;
     memcpy(&bound.consts[stage][first * 4], values, (size_t)count * 16);
     bound.consts_dirty[stage] = 1;
+    if (first < bound.consts_lo[stage])
+        bound.consts_lo[stage] = first;
+}
+void mtlr_set_bools(int stage, const uint32_t b[16]) {
+    memcpy(bound.bools[stage], b, sizeof bound.bools[stage]);
 }
 void mtlr_set_alpha_test(int func, int ref) {
     bound.alpha_func = func;
@@ -1163,17 +1865,23 @@ static struct {
     MtlVertexElement elements[32];
 } layouts[MAX_VERTEX_LAYOUTS];
 static int nlayouts = 1;
+static pthread_mutex_t layouts_mutex = PTHREAD_MUTEX_INITIALIZER;   // the game thread and the prewarm thread
 uint32_t mtlr_vertex_layout(const MtlVertexElement *elements, int count) {
     if (count > 32)
         count = 32;
+    pthread_mutex_lock(&layouts_mutex);
     for (int i = 1; i < nlayouts; i++)
-        if (layouts[i].count == count && !memcmp(layouts[i].elements, elements, sizeof *elements * (size_t)count))
+        if (layouts[i].count == count && !memcmp(layouts[i].elements, elements, sizeof *elements * (size_t)count)) {
+            pthread_mutex_unlock(&layouts_mutex);
             return (uint32_t)i;
+        }
     if (nlayouts >= MAX_VERTEX_LAYOUTS)
         rt_fatal("[mtl] too many vertex layouts");
     layouts[nlayouts].count = count;
     memcpy(layouts[nlayouts].elements, elements, sizeof *elements * (size_t)count);
-    return (uint32_t)nlayouts++;
+    uint32_t layout = (uint32_t)nlayouts++;
+    pthread_mutex_unlock(&layouts_mutex);
+    return layout;
 }
 
 // ---------------- caches ----------------
@@ -1226,6 +1934,7 @@ static void map_put(Map *map, const void *key, uint32_t key_size, uint64_t hash,
     map->count++;
 }
 static Map pso_map, dss_map, samp_map;
+static id<MTLBinaryArchive> archive_read;   // the pipeline archive pipelines are looked up in (below)
 
 typedef struct {
     uint32_t vs, ps, layout;
@@ -1270,7 +1979,7 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const PsoKey *key) {
         return nil;
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.vertexFunction = function(vertex_shader);
-    descriptor.fragmentFunction = key->alpha_test ? function(pixel_shader) : function_no_alpha(pixel_shader);
+    descriptor.fragmentFunction = function_alpha(pixel_shader, key->alpha_test);
     if (!descriptor.vertexFunction || !descriptor.fragmentFunction)
         return nil;
     {   // debug: RT_METAL_RED=1 (all) or =<vertex shader hash>[,...]: solid red pixel shader (shading vs geometry)
@@ -1320,7 +2029,11 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const PsoKey *key) {
         }
     }
     for (int stream = 0; stream < 15; stream++)
-        if (used_streams & (1 << stream)) {
+        if ((used_streams & (1 << stream)) && key->rates[stream] == 0xFF) {   // stride 0: one element for all
+            vertex_descriptor.layouts[stream].stride = 4;
+            vertex_descriptor.layouts[stream].stepFunction = MTLVertexStepFunctionConstant;
+            vertex_descriptor.layouts[stream].stepRate = 0;
+        } else if (used_streams & (1 << stream)) {
             // dynamic: setVertexBuffer:...attributeStride: per draw
             vertex_descriptor.layouts[stream].stride = MTLBufferLayoutStrideDynamic;
             vertex_descriptor.layouts[stream].stepFunction =
@@ -1352,6 +2065,8 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const PsoKey *key) {
     if (key->depth == MTLPixelFormatDepth32Float_Stencil8)
         descriptor.stencilAttachmentPixelFormat = (MTLPixelFormat)key->depth;
     descriptor.rasterSampleCount = key->samples ? key->samples : 1;
+    if (archive_read)
+        descriptor.binaryArchives = @[ archive_read ];
     return descriptor;
 }
 
@@ -1378,7 +2093,84 @@ static void map_set(Map *map, const void *key, uint32_t key_size, uint64_t hash,
         }
     map_put(map, key, key_size, hash, value);
 }
+// Compiled pipelines are kept in a Metal binary archive (<data dir>/pipelines_v3.metalarchive): a pipeline found there
+// is created without compiling anything, whatever the state of macOS's own shader cache. One instance, loaded at
+// start and never changed, is what pipeline descriptors look in; a second one collects the pipelines new in this run
+// on a serial queue and is written out (to a temporary file, then renamed) once additions have stopped for a while.
+// RT_METAL_NO_ARCHIVE=1 turns it off.
+static id<MTLBinaryArchive> archive_write;
+static dispatch_queue_t archive_queue;
+static int archive_generation, archive_dirty, archive_fresh, archive_added;
+static NSString *archive_path(void) {
+    return [NSString stringWithFormat:@"%s/pipelines_v3.metalarchive", rt_data_dir];
+}
+static void archive_init(void) {
+    if (archive_queue || !feat(RT_F_METAL_PIPELINE_ARCHIVE) || getenv("RT_METAL_NO_ARCHIVE"))
+        return;
+    archive_queue = dispatch_queue_create(
+        "mtl.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    MTLBinaryArchiveDescriptor *descriptor = [MTLBinaryArchiveDescriptor new];
+    NSError *error = nil;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path()]) {
+        descriptor.url = [NSURL fileURLWithPath:archive_path()];
+        archive_read = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+        if (archive_read)
+            archive_write = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+        if (!archive_read || !archive_write) {   // another macOS or GPU: start over
+            rt_log("[mtl] pipeline archive not usable (%s): rebuilding it", error.localizedDescription.UTF8String);
+            archive_read = nil;
+            archive_write = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:archive_path() error:nil];
+        }
+    }
+    if (!archive_write) {
+        descriptor.url = nil;
+        archive_write = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+        archive_fresh = 1;
+    }
+    rt_log("[mtl] pipeline archive: %s", archive_read ? "loaded" : archive_write ? "new" : "unavailable");
+}
+static void archive_save(void) {   // on archive_queue
+    if (!archive_dirty || !archive_write)
+        return;
+    double start_ms = now_ms_early();
+    NSString *temporary = [archive_path() stringByAppendingString:@".tmp"];
+    NSError *error = nil;
+    [[NSFileManager defaultManager] removeItemAtPath:temporary error:nil];
+    if ([archive_write serializeToURL:[NSURL fileURLWithPath:temporary] error:&error] &&
+        rename(temporary.UTF8String, archive_path().UTF8String) == 0) {
+        rt_log("[mtl] pipeline archive saved: %d pipelines added this run (%.0f ms)", archive_added,
+               now_ms_early() - start_ms);
+        archive_dirty = 0;
+    } else
+        rt_log("[mtl] pipeline archive not saved: %s", error ? error.localizedDescription.UTF8String : "rename failed");
+}
+static MTLRenderPipelineDescriptor *pipeline_descriptor(const PsoKey *key);
+static void archive_add(const PsoKey *key) {
+    if (!archive_write)
+        return;
+    PsoKey key_copy = *key;
+    dispatch_async(archive_queue, ^{
+        @autoreleasepool {
+            MTLRenderPipelineDescriptor *descriptor = pipeline_descriptor(&key_copy);
+            if (!descriptor)
+                return;
+            descriptor.binaryArchives = nil;
+            NSError *error = nil;
+            if ([archive_write addRenderPipelineFunctionsWithDescriptor:descriptor error:&error]) {
+                archive_dirty = 1;
+                archive_added++;
+            }
+            int generation = ++archive_generation;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), archive_queue, ^{
+                if (generation == archive_generation)
+                    archive_save();
+            });
+        }
+    });
+}
 static void pso_record(const PsoKey *key) {
+    archive_add(key);
     if (!pso_file) {
         char path[1100];
         snprintf(path, sizeof path, "%s/pipelines_v2.bin", rt_data_dir);
@@ -1476,9 +2268,23 @@ static int pso_async(const PsoKey *key) {
     });
     return 1;
 }
+// a pipeline keyed with a constant-step stream (rate 0xFF: RT_F2_METAL_CONSTANT_STREAMS)
+static int has_constant_stream(const PsoKey *key) {
+    for (int stream = 0; stream < 15; stream++)
+        if (key->rates[stream] == 0xFF)
+            return 1;
+    return 0;
+}
 void mtlr_prewarm(void) {
     if (!active)
         return;
+    archive_init();
+    atexit_b(^{
+        if (archive_queue)
+            dispatch_sync(archive_queue, ^{
+                archive_save();
+            });
+    });
     char path[1100];
     snprintf(path, sizeof path, "%s/pipelines_v2.bin", rt_data_dir);
     FILE *file = fopen(path, "rb");
@@ -1493,12 +2299,120 @@ void mtlr_prewarm(void) {
             skipped++;
             continue;
         }
+        if (!feat2(RT_F2_METAL_CONSTANT_STREAMS) && has_constant_stream(&record.key)) {
+            skipped++;   // recorded with RT_F2_METAL_CONSTANT_STREAMS on: a draw without it never asks for this one
+            continue;
+        }
         PsoKey key = record.key;
         key.layout = record.count ? mtlr_vertex_layout(record.elements, record.count) : 0;
+        if (archive_fresh)
+            archive_add(&key);   // no archive yet (or a rebuilt one): everything recorded goes into it
         queued += pso_async(&key);
     }
     fclose(file);
     rt_log("[mtl] building %d recorded pipelines in the background (%d skipped)", queued, skipped);
+}
+
+// shaders seen in earlier runs (<data dir>/shaders): converted (or read from shader_cache_v4) and compiled now, on a
+// background thread, then the pipelines recorded by earlier runs are built from them.
+#include <dirent.h>
+// Shaders converted while the game ran that no cache library has yet (new materials, a new map) are compiled into
+// one more library in the background, at low priority, when Apple's Metal Toolchain is installed (xcrun metal): from
+// the next launch they load like the rest. Without the toolchain they keep being compiled from source when first used
+// (macOS caches that). RT_METAL_NO_AUTOCACHE=1 turns it off.
+static void cache_new_shaders(void) {
+    if (getenv("RT_METAL_NO_AUTOCACHE"))
+        return;
+    char cache_folder[1100];
+    shader_cache_dir(cache_folder, sizeof cache_folder);
+    NSString *folder = @(cache_folder);
+    NSMutableArray<NSString *> *missing = [NSMutableArray new];
+    for (NSString *file_name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
+        if (![file_name hasSuffix:@".metal"])
+            continue;
+        NSString *function_name = [file_name stringByDeletingPathExtension];
+        if (!g_cache_libs[function_name])
+            [missing addObject:function_name];
+    }
+    if (!missing.count)
+        return;
+    if (host_run_shell("xcrun -sdk macosx -f metal >/dev/null 2>&1") != 0) {
+        rt_log("[mtl] %lu shaders not in the shader cache; no Metal Toolchain (xcrun metal) to add them: they compile "
+               "at run time",
+               (unsigned long)missing.count);
+        return;
+    }
+    long stamp = (long)time(NULL);
+    NSString *list = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"new_%ld.txt", stamp]];
+    [[[missing componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:list
+                                                                               atomically:YES
+                                                                                 encoding:NSUTF8StringEncoding
+                                                                                    error:nil];
+    // the offline build's flag (sm3msl.mk SHADER_INVARIANCE), so these match the shaders compiled at run time
+#ifdef RT_SHADER_INVARIANCE
+    const char *metal_flags = "-fpreserve-invariance";
+#else
+    const char *metal_flags = "";
+#endif
+    // compile (parallel, skipping AIR that is newer than its source), link in batches of 250 (metallib slows down
+    // badly with thousands of inputs), and rename into place only when complete
+    char shell_command[4096];
+    snprintf(shell_command, sizeof shell_command,
+             "cd '%s' && mkdir -p air && "
+             "nice -n 15 xargs -P $(sysctl -n hw.ncpu) -I{} sh -c 'test air/{}.air -nt {}.metal || xcrun -sdk macosx "
+             "metal %s -c {}.metal -o air/{}.air 2>/dev/null' < new_%ld.txt; "
+             "split -l 250 new_%ld.txt air/new_%ld_ && for p in air/new_%ld_*; do "
+             "nice -n 15 xcrun -sdk macosx metallib $(sed 's|.*|air/&.air|' $p | while read a; do test -f $a && echo "
+             "$a; done) "
+             "-o shaders_rt%ld_${p##*_}.metallib.tmp 2>/dev/null && mv shaders_rt%ld_${p##*_}.metallib.tmp "
+             "shaders_rt%ld_${p##*_}.metallib; rm -f $p; done; rm -f new_%ld.txt",
+             folder.UTF8String, metal_flags, stamp, stamp, stamp, stamp, stamp, stamp, stamp, stamp);
+    double started = now_ms();
+    rt_log("[mtl] adding %lu new shaders to the shader cache in the background", (unsigned long)missing.count);
+    int status = host_run_shell(shell_command);
+    rt_log("[mtl] shader cache: %lu new shaders added (%.0f s, exit status %d); used from the next launch",
+           (unsigned long)missing.count, (now_ms() - started) / 1000, status);
+}
+static void *preload_main(void *arg) {
+    (void)arg;
+    @autoreleasepool {
+        char dir[1100];
+        snprintf(dir, sizeof dir, "%s/shaders", rt_data_dir);
+        DIR *d = opendir(dir);
+        int n = 0;
+        double t0 = now_ms();
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                size_t l = strlen(e->d_name);
+                if (l < 5 || strcmp(e->d_name + l - 4, ".bin"))
+                    continue;
+                char p[1400];
+                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+                NSData *b = [NSData dataWithContentsOfFile:@(p)];
+                if (b.length < 8 || b.length % 4)
+                    continue;
+                @autoreleasepool {
+                    mtlr_shader_add((const uint32_t *)b.bytes, (uint32_t)(b.length / 4));
+                }
+                n++;
+            }
+            closedir(d);
+        }
+        rt_log("[mtl] %d dumped shaders queued for compiling (%.0f ms)", n, now_ms() - t0);
+        mtlr_prewarm();
+        cache_new_shaders();
+    }
+    return NULL;
+}
+void mtlr_preload_dumped_shaders(void) {
+    if (!active)
+        return;
+    pthread_t th;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &a, preload_main, NULL);
 }
 
 // Speculation: the target/blend setups of the pipelines built so far, by use. A shader pair the game loads is built
@@ -1668,6 +2582,21 @@ int mtlr_lookahead_end(void) {
     return lookahead_count;
 }
 
+// How long a draw waits for its pipeline while it compiles in the background: a whole look-ahead batch can be compiling
+// at once, so a second. RT_F2_METAL_SHORT_PIPELINE_WAIT: 30 ms, then the draw builds it itself, because background
+// builds stuck behind a busy compiler made draws wait the full second (1-second frames).
+static void pipeline_wait_deadline(struct timespec *deadline) {
+    clock_gettime(CLOCK_REALTIME, deadline);
+    if (!feat2(RT_F2_METAL_SHORT_PIPELINE_WAIT)) {
+        deadline->tv_sec += 1;
+        return;
+    }
+    deadline->tv_nsec += 30 * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
 static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     uint64_t hash = fnv1a(key, sizeof *key);
     pthread_mutex_lock(&pso_mutex);
@@ -1681,13 +2610,20 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     }
     // being built in the background: wait for it, but not behind a long queue (then build it here as well)
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 1;   // a whole look-ahead batch can be compiling at once
+    pipeline_wait_deadline(&deadline);
+    int waited_for_build = 0;
     while (!pso && state == (void *)3) {   // only when compiling; merely queued: build it here now
+        waited_for_build = 1;
         if (pthread_cond_timedwait(&pso_built, &pso_mutex, &deadline))
             break;
         pso = (__bridge id<MTLRenderPipelineState>)map_get(&pso_map, key, sizeof *key, hash);
         state = map_get(&pso_state, key, sizeof *key, hash);
+    }
+    if (waited_for_build && !pso && feat2(RT_F2_METAL_SHORT_PIPELINE_WAIT)) {
+        static int logged;
+        if (logged++ < 20 || logged % 100 == 0)
+            rt_log("[mtl] pipeline %08x/%08x still compiling in the background after 30 ms: building it here (%d)",
+                   key->vs, key->ps, logged);
     }
     pthread_mutex_unlock(&pso_mutex);
     if (pso) {
@@ -1810,6 +2746,8 @@ static id<MTLSamplerState> sampler(const MtlSampler *state) {
     descriptor.rAddressMode = key.w;
     descriptor.borderColor = key.border;
     descriptor.lodMinClamp = key.max_level;
+    if (key.compare)
+        descriptor.compareFunction = (MTLCompareFunction)(key.compare - 1);
     descriptor.lodMaxClamp = FLT_MAX;
     if (@available(macOS 26.0, *))
         descriptor.lodBias = key.lod_bias;
@@ -1820,6 +2758,92 @@ static id<MTLSamplerState> sampler(const MtlSampler *state) {
 
 // ---------------- encoding ----------------
 static MtlTarget enc_color[4], enc_depth;
+// What the open encoder already has set: a draw only sends what differs (a D3D9 engine sets nearly the same state
+// for thousands of draws a frame). Cleared when an encoder is opened and after anything else encodes into it.
+static struct {
+    __unsafe_unretained id<MTLRenderPipelineState> pso;
+    PsoKey key;
+    int key_set;
+    struct {
+        MtlDepthStencil ds;
+        int hd, hs;
+    } dsk;
+    int ds_set;
+    int sref_set;
+    uint8_t sref;
+    int bf_set;
+    float bf[4];
+    int rs_set;
+    MtlRaster rs;
+    int sc_set;
+    MTLScissorRect sc;
+    uint8_t vset[15];
+    uint32_t vaddr[15], vstride[15];   // vset: 1 dynamic stride, 2 constant step
+    int zero;
+    int scale_set;
+    uint32_t scale_vs, scale_layout;
+    __unsafe_unretained id<MTLBuffer> cbuf[2];
+    uint32_t coff[2];
+    uint8_t bools_set[2];
+    uint32_t bools[2][16];
+    int at_set;
+    Sm3AlphaTest at;
+    uint8_t clip_set[2], point_set[2];
+    uint32_t texk[2][16];   // texture handle * 2 + sRGB view, + 1 (0: nothing set)
+    uint8_t samp_set[2][16];
+    MtlSampler samp[2][16];
+    uint8_t ss_set[2];
+    Sm3SamplerState ss[2][16];
+    int vis;   // visibility counting: 0 off, 1 on for the active query, 2 on for an ended one
+} ec;
+static void ec_reset(void) {
+    memset(&ec, 0, sizeof ec);
+}
+// the cache only with RT_F_METAL_STATE_CACHE (RT_METAL_NO_STATE_CACHE turns it off): otherwise every draw sets all its
+// state
+static int ec_off(void) {
+    static int off = -1;
+    if (off < 0)
+        off = getenv("RT_METAL_NO_STATE_CACHE") != NULL || !feat(RT_F_METAL_STATE_CACHE);
+    return off;
+}
+
+// ---- visibility (occlusion) queries: counted into 8-byte slots of one shared buffer every pass attaches ----
+// slots are numbered without wrapping (slot % VIS_N is the place in the buffer): a result read after its place was
+// reused (the engine reads some queries many frames later) is recognized as lost, not taken as "0 visible"
+// Metal ignores visibility offsets past its limit (64 KiB on some GPUs, 256 KiB on others): the GPU never wrote
+// counts beyond it and every read found the 0 put there at encode time ("hidden" everywhere: black regions online).
+// 8192 slots (64 KiB) are a few frames of queries.
+#define VIS_N (1u << 13)
+static id<MTLBuffer> vis_buf;
+static uint32_t vis_next;
+static int vis_on;
+static uint32_t *vis_slots;
+static int *vis_n, vis_max;
+void mtlr_vis_begin(uint32_t *slots, int max, int *n) {
+    vis_slots = slots;
+    vis_max = max;
+    vis_n = n;
+    *n = 0;
+    vis_on = 1;
+    if (ec.vis)
+        ec.vis = 2;   // the encoder still counts into the previous query's slot
+}
+void mtlr_vis_end(void) {
+    vis_on = 0;
+    vis_slots = NULL;
+    vis_n = NULL;
+}
+uint64_t mtlr_vis_read(const uint32_t *slots, int n) {
+    uint64_t visible = 0;
+    for (int i = 0; i < n; i++)
+        if (!vis_buf || vis_next - slots[i] >= VIS_N / 2)
+            return UINT64_MAX;   // lost: treat as visible
+    for (int i = 0; i < n; i++)
+        visible += ((const uint64_t *)vis_buf.contents)[slots[i] % VIS_N];
+    return visible;
+}
+
 static void target_size(uint32_t *width, uint32_t *height) {
     Texture *texture = texture_of(bound.color[0].tex);
     if (!texture)
@@ -2494,6 +3518,9 @@ static void begin_pass(int clear, const float color[4], float depth, uint8_t ste
     }
     if (pass_log)
         time_pass(pass);
+    if (!vis_buf)
+        vis_buf = [device newBufferWithLength:VIS_N * 8 options:MTLResourceStorageModeShared];
+    pass.visibilityResultBuffer = vis_buf;
     encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
     debug_counts[3]++;
     if (pending_clear_count)
@@ -2504,7 +3531,7 @@ static void begin_pass(int clear, const float color[4], float depth, uint8_t ste
     enc_depth = bound.depth;
     bound.targets_dirty = 0;
     bound.viewport_dirty = bound.scissor_dirty = 1;
-    bound.consts_dirty[0] = bound.consts_dirty[1] = 1;
+    ec_reset();
 }
 static void ensure_pass_for(int need_depth, uint32_t vs, uint32_t ps) {
     int depth_ok = !need_depth || enc_has_depth || !texture_of(bound.depth.tex);
@@ -2544,9 +3571,21 @@ static void apply_rect_state(void) {
         if (scissor.y + scissor.height > height)
             scissor.height = height - scissor.y;
     }
+    if (ec.sc_set && !memcmp(&ec.sc, &scissor, sizeof scissor))
+        return;
     [encoder setScissorRect:scissor];
+    ec.sc = scissor;
+    ec.sc_set = 1;
 }
 
+// RT_METAL_DRAW_TIME=1: the CPU time spent encoding draws, in the "last 120 frames" line (ms per frame)
+static uint64_t draw_ns;
+static int draw_time_on(void) {
+    static int on = -1;
+    if (on < 0)
+        on = getenv("RT_METAL_DRAW_TIME") != NULL;
+    return on;
+}
 // The pipeline a draw with the bound state needs, but for its depth format, which depends on the pass.
 static void fill_pso_key(PsoKey *key) {
     memset(key, 0, sizeof *key);
@@ -2566,7 +3605,15 @@ static void fill_pso_key(PsoKey *key) {
     // only the streams the layout reads (as mtlr_speculate keys them)
     for (int j = 0; j < layouts[key->layout].count; j++) {
         int stream = layouts[key->layout].elements[j].stream;
-        if (stream < 15) {
+        if (stream >= 15)
+            continue;
+        if (feat2(RT_F2_METAL_CONSTANT_STREAMS)) {
+            // a bound stream with stride 0 (D3D9: every vertex reads the same element, e.g. a default vertex color)
+            // is a constant-step layout: rate 0xFF.
+            key->strides[stream] = bound.streams[stream].addr != 0;
+            key->rates[stream] = bound.streams[stream].stride ? (uint8_t)bound.streams[stream].rate : 0xFF;
+        } else {
+            // a stream with stride 0 counts as unbound: its inputs read the buffer of zeros
             key->strides[stream] = bound.streams[stream].addr && bound.streams[stream].stride;
             key->rates[stream] = (uint8_t)bound.streams[stream].rate;
         }
@@ -2607,78 +3654,214 @@ static void note_depth_draw_area(void) {
     pass_depth_draw(x0, y0, x1, y1);
 }
 
-// The pipeline and the fixed-function state of the draw: depth and stencil, blend colour, culling, fill, depth bias,
-// viewport and scissor.
-static void bind_fixed_state(id<MTLRenderPipelineState> pso, Texture *depth_texture) {
+// The pipeline for key, set on the encoder unless it has it already (ec); nil when it can't be built.
+static id<MTLRenderPipelineState> set_pipeline(const PsoKey *key) {
+    if (ec.key_set && !memcmp(&ec.key, key, sizeof *key))
+        return ec.pso;
+    id<MTLRenderPipelineState> pso = pipeline(key);
+    if (!pso)
+        return nil;
     [encoder setRenderPipelineState:pso];
-    [encoder setDepthStencilState:depth_state(&bound.depth_stencil, depth_texture != NULL,
-                                              depth_texture && depth_texture->tex.pixelFormat ==
-                                                                   MTLPixelFormatDepth32Float_Stencil8)];
-    [encoder setStencilReferenceValue:bound.depth_stencil.ref];
-    [encoder setBlendColorRed:bound.blend_factor[0]
-                        green:bound.blend_factor[1]
-                         blue:bound.blend_factor[2]
-                        alpha:bound.blend_factor[3]];
-    [encoder setCullMode:(MTLCullMode)bound.raster.cull];
-    [encoder setFrontFacingWinding:bound.raster.ccw_front ? MTLWindingCounterClockwise : MTLWindingClockwise];
-    [encoder setTriangleFillMode:(MTLTriangleFillMode)bound.raster.fill];
-    [encoder setDepthBias:bound.raster.depth_bias slopeScale:bound.raster.slope_bias clamp:0];
+    ec.pso = pso;
+    ec.key = *key;
+    ec.key_set = 1;
+    return pso;
+}
+
+static void stop_visibility_counting(void) {
+    if (ec.vis) {
+        [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        ec.vis = 0;
+    }
+}
+// occlusion query: count the samples of the draws between its begin and end
+static void count_visibility(void) {
+    if (!vis_on) {
+        stop_visibility_counting();
+        return;
+    }
+    if (*vis_n < 0)
+        stop_visibility_counting();   // gave up: "visible"
+    else if (ec.vis != 1 && vis_buf && *vis_n >= vis_max) {
+        // spans more passes than it has slots: its count would be incomplete
+        *vis_n = -1;
+        stop_visibility_counting();
+    } else if (ec.vis != 1 && vis_buf) {
+        uint32_t slot = vis_next++;
+        ((uint64_t *)vis_buf.contents)[slot % VIS_N] = 0;
+        vis_slots[(*vis_n)++] = slot;
+        [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(slot % VIS_N) * 8];
+        ec.vis = 1;
+    }
+}
+
+// The fixed-function state of the draw: depth and stencil, blend colour, culling, fill, depth bias, viewport and
+// scissor; each only when it differs from what the encoder has (ec).
+static void bind_fixed_state(Texture *depth_texture) {
+    int has_depth = depth_texture != NULL;
+    int has_stencil = depth_texture && depth_texture->tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    MtlDepthStencil depth_key = bound.depth_stencil;
+    depth_key.ref = 0;
+    if (!ec.ds_set || ec.dsk.hd != has_depth || ec.dsk.hs != has_stencil ||
+        memcmp(&ec.dsk.ds, &depth_key, sizeof depth_key)) {
+        [encoder setDepthStencilState:depth_state(&bound.depth_stencil, has_depth, has_stencil)];
+        ec.dsk.ds = depth_key;
+        ec.dsk.hd = has_depth;
+        ec.dsk.hs = has_stencil;
+        ec.ds_set = 1;
+    }
+    if (!ec.sref_set || ec.sref != bound.depth_stencil.ref) {
+        [encoder setStencilReferenceValue:bound.depth_stencil.ref];
+        ec.sref = bound.depth_stencil.ref;
+        ec.sref_set = 1;
+    }
+    if (!ec.bf_set || memcmp(ec.bf, bound.blend_factor, sizeof ec.bf)) {
+        [encoder setBlendColorRed:bound.blend_factor[0]
+                            green:bound.blend_factor[1]
+                             blue:bound.blend_factor[2]
+                            alpha:bound.blend_factor[3]];
+        memcpy(ec.bf, bound.blend_factor, sizeof ec.bf);
+        ec.bf_set = 1;
+    }
+    if (!ec.rs_set || memcmp(&ec.rs, &bound.raster, sizeof ec.rs)) {
+        [encoder setCullMode:(MTLCullMode)bound.raster.cull];
+        [encoder setFrontFacingWinding:bound.raster.ccw_front ? MTLWindingCounterClockwise : MTLWindingClockwise];
+        [encoder setTriangleFillMode:(MTLTriangleFillMode)bound.raster.fill];
+        [encoder setDepthBias:bound.raster.depth_bias slopeScale:bound.raster.slope_bias clamp:0];
+        ec.rs = bound.raster;
+        ec.rs_set = 1;
+    }
     apply_rect_state();
 }
 
 // The vertex streams the pipeline reads, straight from guest memory, and the buffer of zeros in slot 15.
 static void bind_vertex_streams(const PsoKey *key) {
-    for (int stream = 0; stream < 15; stream++)
-        if (key->strides[stream])
-            [encoder setVertexBuffer:guest
-                              offset:bound.streams[stream].addr
-                     attributeStride:bound.streams[stream].stride
-                             atIndex:stream];
-    if (!zero_buf)
-        zero_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    [encoder setVertexBuffer:zero_buf offset:0 atIndex:15];
+    for (int stream = 0; stream < 15; stream++) {
+        if (!key->strides[stream])
+            continue;
+        uint32_t address = bound.streams[stream].addr;
+        uint32_t stride = bound.streams[stream].stride;
+        if (key->rates[stream] == 0xFF) {   // constant step: no stride
+            if (ec.vset[stream] == 2) {
+                if (ec.vaddr[stream] != address)
+                    [encoder setVertexBufferOffset:address atIndex:stream];
+            } else
+                [encoder setVertexBuffer:guest offset:address atIndex:stream];
+            ec.vset[stream] = 2;
+        } else {
+            if (ec.vset[stream] == 1) {
+                if (ec.vaddr[stream] != address || ec.vstride[stream] != stride)
+                    [encoder setVertexBufferOffset:address attributeStride:stride atIndex:stream];
+            } else
+                [encoder setVertexBuffer:guest offset:address attributeStride:stride atIndex:stream];
+            ec.vset[stream] = 1;
+        }
+        ec.vaddr[stream] = address;
+        ec.vstride[stream] = stride;
+    }
+    if (!ec.zero) {
+        if (!zero_buf)
+            zero_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        [encoder setVertexBuffer:zero_buf offset:0 atIndex:15];
+        ec.zero = 1;
+    }
 }
 
 // per-attribute scale for integer formats (see bound_format)
-static void bind_attribute_scales(void) {
-    float scale[16];
+static void bind_attribute_scales(const Sm3ShaderInfo *vertex_info) {
+    if (ec.scale_set && ec.scale_vs == bound.vs && ec.scale_layout == bound.layout)
+        return;
+    // float4 per attribute: two-component formats leave z, w (the 0, 1 Metal fills in) unscaled
+    float scale[16][4];
     for (int i = 0; i < 16; i++)
-        scale[i] = 1;
-    const Sm3ShaderInfo *vertex_info = mtlr_shader_info(bound.vs);
+        scale[i][0] = scale[i][1] = scale[i][2] = scale[i][3] = 1;
     for (int i = 0; vertex_info && i < vertex_info->ninputs; i++)
         for (int j = 0; j < layouts[bound.layout].count; j++) {
             const MtlVertexElement *element = &layouts[bound.layout].elements[j];
             if (element->usage == vertex_info->inputs[i].usage && element->index == vertex_info->inputs[i].index &&
                 vertex_info->inputs[i].reg < 16) {
-                bound_format(element->format, &scale[vertex_info->inputs[i].reg]);
+                float element_scale;
+                bound_format(element->format, &element_scale);
+                float *input_scale = scale[vertex_info->inputs[i].reg];
+                int two = element->format == MTLVertexFormatShort2 || element->format == MTLVertexFormatUShort2;
+                input_scale[0] = input_scale[1] = element_scale;
+                input_scale[2] = input_scale[3] = two ? 1 : element_scale;
                 break;
             }
         }
     [encoder setVertexBytes:scale length:sizeof scale atIndex:SM3_ATTR_SCALE_BUFFER];
+    ec.scale_set = 1;
+    ec.scale_vs = bound.vs;
+    ec.scale_layout = bound.layout;
+}
+
+// One stage's float constants: only the registers the shader reads, and only when one of those changed since the
+// copy uploaded last (into this command buffer's ring)
+static void bind_stage_floats(int stage, const Sm3ShaderInfo *shader) {
+    static uint32_t last_offset[2], last_count[2];
+    static __unsafe_unretained id<MTLBuffer> last_ring[2];
+    uint32_t count = shader_nconst(shader, stage);
+    uint32_t offset;
+    if (!ec_off() && last_ring[stage] == rings[ring_frame] && last_count[stage] >= count &&
+        bound.consts_lo[stage] >= (int)count)
+        offset = last_offset[stage];
+    else {
+        offset = ring_put(bound.consts[stage], count * 16);
+        last_offset[stage] = offset;
+        last_count[stage] = count;
+        last_ring[stage] = rings[ring_frame];
+        bound.consts_lo[stage] = INT32_MAX;
+    }
+    id<MTLBuffer> ring = rings[ring_frame];
+    if (ec.cbuf[stage] == ring) {
+        if (ec.coff[stage] != offset) {
+            if (stage)
+                [encoder setFragmentBufferOffset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+            else
+                [encoder setVertexBufferOffset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+        }
+    } else if (stage)
+        [encoder setFragmentBuffer:ring offset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+    else
+        [encoder setVertexBuffer:ring offset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+    ec.cbuf[stage] = ring;
+    ec.coff[stage] = offset;
 }
 
 // One stage's constants and the legacy blocks its shader reads (sm3msl.h). stage: 0 vertex, 1 fragment.
 static void bind_stage_constants(int stage, const Sm3ShaderInfo *shader) {
-    id<MTLBuffer> ring = rings[ring_frame];
-    if (shader->cbv_mask & (1 << SM3_CBV_FLOAT)) {
-        uint32_t offset = ring_put(bound.consts[stage], stage ? 224 * 16 : 256 * 16);
+    if (shader->cbv_mask & (1 << SM3_CBV_FLOAT))
+        bind_stage_floats(stage, shader);
+    if ((shader->cbv_mask & (1 << SM3_CBV_BOOL)) &&
+        (!ec.bools_set[stage] || memcmp(ec.bools[stage], bound.bools[stage], sizeof ec.bools[stage]))) {
         if (stage)
-            [encoder setFragmentBuffer:ring offset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+            [encoder setFragmentBytes:bound.bools[stage]
+                               length:sizeof bound.bools[stage]
+                              atIndex:SM3_BUFFER_BASE + SM3_CBV_BOOL];
         else
-            [encoder setVertexBuffer:ring offset:offset atIndex:SM3_BUFFER_BASE + SM3_CBV_FLOAT];
+            [encoder setVertexBytes:bound.bools[stage]
+                             length:sizeof bound.bools[stage]
+                            atIndex:SM3_BUFFER_BASE + SM3_CBV_BOOL];
+        memcpy(ec.bools[stage], bound.bools[stage], sizeof ec.bools[stage]);
+        ec.bools_set[stage] = 1;
     }
     if (shader->cbv_mask & (1 << SM3_CBV_ALPHA_TEST)) {
         Sm3AlphaTest alpha = { (uint32_t)bound.alpha_func, 0, (uint32_t)bound.alpha_ref };
-        [encoder setFragmentBytes:&alpha length:sizeof alpha atIndex:SM3_BUFFER_BASE + SM3_CBV_ALPHA_TEST];
+        if (!ec.at_set || memcmp(&ec.at, &alpha, sizeof alpha)) {
+            [encoder setFragmentBytes:&alpha length:sizeof alpha atIndex:SM3_BUFFER_BASE + SM3_CBV_ALPHA_TEST];
+            ec.at = alpha;
+            ec.at_set = 1;
+        }
     }
-    if (shader->cbv_mask & (1 << SM3_CBV_CLIP_PLANES)) {
+    if ((shader->cbv_mask & (1 << SM3_CBV_CLIP_PLANES)) && !ec.clip_set[stage]) {
         Sm3ClipPlanes planes = { 0 };
         if (stage)
             [encoder setFragmentBytes:&planes length:sizeof planes atIndex:SM3_BUFFER_BASE + SM3_CBV_CLIP_PLANES];
         else
             [encoder setVertexBytes:&planes length:sizeof planes atIndex:SM3_BUFFER_BASE + SM3_CBV_CLIP_PLANES];
+        ec.clip_set[stage] = 1;
     }
-    if (shader->cbv_mask & (1 << SM3_CBV_POINT_ARGS)) {
+    if ((shader->cbv_mask & (1 << SM3_CBV_POINT_ARGS)) && !ec.point_set[stage]) {
         Sm3PointArgs point_args = { 0, 1, 1, 64 };
         if (stage)
             [encoder setFragmentBytes:&point_args
@@ -2686,6 +3869,7 @@ static void bind_stage_constants(int stage, const Sm3ShaderInfo *shader) {
                               atIndex:SM3_BUFFER_BASE + SM3_CBV_POINT_ARGS];
         else
             [encoder setVertexBytes:&point_args length:sizeof point_args atIndex:SM3_BUFFER_BASE + SM3_CBV_POINT_ARGS];
+        ec.point_set[stage] = 1;
     }
 }
 
@@ -2702,17 +3886,34 @@ static void bind_stage_textures(int stage, const Sm3ShaderInfo *shader) {
             continue;
         }
         sampler_states[unit].texture_type = shader->sampler_type[unit];
-        id<MTLTexture> view = sample_view(texture, bound.samplers[stage][unit].srgb);
-        id<MTLSamplerState> sampler_state = sampler(&bound.samplers[stage][unit]);
-        if (stage) {
-            [encoder setFragmentTexture:view atIndex:unit];
-            [encoder setFragmentSamplerState:sampler_state atIndex:unit];
-        } else {
-            [encoder setVertexTexture:view atIndex:unit];
-            [encoder setVertexSamplerState:sampler_state atIndex:unit];
+        const MtlSampler *sampler_setup = &bound.samplers[stage][unit];
+        if (sampler_setup->compare && texture->is_depth) {
+            sampler_states[unit].use_dref = 1;
+            sampler_states[unit].dref_clamp = 1;
+            sampler_states[unit].dref_scale = 1;
+        }
+        // handles are never reused
+        uint32_t texture_key = ((bound.tex[stage][unit] << 1) | (sampler_setup->srgb ? 1 : 0)) + 1;
+        if (ec.texk[stage][unit] != texture_key) {
+            id<MTLTexture> view = sample_view(texture, sampler_setup->srgb);
+            if (stage)
+                [encoder setFragmentTexture:view atIndex:unit];
+            else
+                [encoder setVertexTexture:view atIndex:unit];
+            ec.texk[stage][unit] = texture_key;
+        }
+        if (!ec.samp_set[stage][unit] || memcmp(&ec.samp[stage][unit], sampler_setup, sizeof *sampler_setup)) {
+            id<MTLSamplerState> sampler_state = sampler(sampler_setup);
+            if (stage)
+                [encoder setFragmentSamplerState:sampler_state atIndex:unit];
+            else
+                [encoder setVertexSamplerState:sampler_state atIndex:unit];
+            ec.samp[stage][unit] = *sampler_setup;
+            ec.samp_set[stage][unit] = 1;
         }
     }
-    if (shader->cbv_mask & (1 << SM3_CBV_SAMPLER_STATE)) {
+    if ((shader->cbv_mask & (1 << SM3_CBV_SAMPLER_STATE)) &&
+        (!ec.ss_set[stage] || memcmp(ec.ss[stage], sampler_states, sizeof sampler_states))) {
         if (stage)
             [encoder setFragmentBytes:sampler_states
                                length:sizeof sampler_states
@@ -2721,6 +3922,8 @@ static void bind_stage_textures(int stage, const Sm3ShaderInfo *shader) {
             [encoder setVertexBytes:sampler_states
                              length:sizeof sampler_states
                             atIndex:SM3_BUFFER_BASE + SM3_CBV_SAMPLER_STATE];
+        memcpy(ec.ss[stage], sampler_states, sizeof sampler_states);
+        ec.ss_set[stage] = 1;
     }
 }
 
@@ -2763,7 +3966,12 @@ static int prepare_draw(void) {
         pass_needed_depth = 1;
     if (need_depth && depth_texture && pass_depth_tracked)
         note_depth_draw_area();
-    id<MTLRenderPipelineState> pso = pipeline(&key);
+    if (ec_off()) {   // (the open query's counting stays as it is)
+        int vis = ec.vis;
+        ec_reset();
+        ec.vis = vis;
+    }
+    id<MTLRenderPipelineState> pso = set_pipeline(&key);
     if (!pso) {
         debug_counts[2]++;
         return 0;
@@ -2774,26 +3982,41 @@ static int prepare_draw(void) {
         if (bound.depth_stencil.depth_test || bound.depth_stencil.depth_write || bound.depth_stencil.stencil)
             pass_depth_used = 1;
     }
-    bind_fixed_state(pso, depth_texture);
+    count_visibility();
+    bind_fixed_state(depth_texture);
     bind_vertex_streams(&key);
-    bind_attribute_scales();
     const Sm3ShaderInfo *infos[2] = { mtlr_shader_info(bound.vs), mtlr_shader_info(bound.ps) };
+    bind_attribute_scales(infos[0]);
     for (int stage = 0; stage < 2; stage++) {
         bind_stage_constants(stage, infos[stage]);
         bind_stage_textures(stage, infos[stage]);
     }
     return 1;
 }
+static int draw_time_fwd(void) {
+    return draw_time_on();
+}
+static uint64_t draw_ns_take(void) {
+    uint64_t total = draw_ns;
+    draw_ns = 0;
+    return total;
+}
 void mtlr_draw(int prim, uint32_t first, uint32_t count, uint32_t inst) {
     draw_first = first;
     draw_count = count;
     draw_indexed = 0;
-    if (!count || !prepare_draw())
-        return;
-    [encoder drawPrimitives:(MTLPrimitiveType)prim vertexStart:first vertexCount:count instanceCount:inst ? inst : 1];
+    uint64_t started = draw_time_on() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    if (count && prepare_draw())
+        [encoder drawPrimitives:(MTLPrimitiveType)prim
+                    vertexStart:first
+                    vertexCount:count
+                  instanceCount:inst ? inst : 1];
+    if (started)
+        draw_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started;
 }
 void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst) {
     draw_indexed = 1;
+    uint64_t started = draw_time_on() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (!count || !bound.index_addr || !prepare_draw())
         return;
     [encoder drawIndexedPrimitives:(MTLPrimitiveType)prim
@@ -2804,11 +4027,14 @@ void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, u
                      instanceCount:inst ? inst : 1
                         baseVertex:base
                       baseInstance:0];
+    if (started)
+        draw_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started;
 }
 
-static id<MTLRenderPipelineState> clear_pso_for(void) {
+static id<MTLRenderPipelineState> clear_pso_for(int write_color) {
     static Map cache;
-    uint32_t key[6] = { 0 };
+    uint32_t key[7] = { 0 };
+    key[6] = (uint32_t)write_color;
     for (int i = 0; i < 4; i++) {
         Texture *texture = texture_of(bound.color[i].tex);
         key[i] = texture ? (uint32_t)target_view(&bound.color[i], texture).pixelFormat : 0;
@@ -2824,8 +4050,11 @@ static id<MTLRenderPipelineState> clear_pso_for(void) {
     MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
     descriptor.vertexFunction = [builtin_library newFunctionWithName:@"clear_vs"];
     descriptor.fragmentFunction = [builtin_library newFunctionWithName:@"clear_ps"];
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++) {
         descriptor.colorAttachments[i].pixelFormat = (MTLPixelFormat)key[i];
+        if (!write_color)
+            descriptor.colorAttachments[i].writeMask = MTLColorWriteMaskNone;   // depth/stencil only
+    }
     descriptor.depthAttachmentPixelFormat = (MTLPixelFormat)key[4];
     if (key[4] == MTLPixelFormatDepth32Float_Stencil8)
         descriptor.stencilAttachmentPixelFormat = (MTLPixelFormat)key[4];
@@ -2912,7 +4141,15 @@ static void clear_viewport_with_quad(int flags, const float color[4], float dept
         MTLViewport rect = clear_rect_of(viewport);
         pass_depth_clear_rect(&rect);
     }
-    [encoder setRenderPipelineState:clear_pso_for()];
+    {   // this quad sets its own state
+        int vis = ec.vis;
+        ec_reset();
+        ec.vis = vis;
+    }
+    // RT_F2_METAL_DEPTH_CLEARS: a clear of depth or stencil alone leaves the colour targets as they are, as in D3D9.
+    // Without it the clear pipeline writes every colour target (zeros when no colour was given).
+    int write_color = (flags & MTLR_CLEAR_COLOR) != 0 || !feat2(RT_F2_METAL_DEPTH_CLEARS);
+    [encoder setRenderPipelineState:clear_pso_for(write_color)];
     set_clear_depth_stencil(flags, stencil);
     [encoder setCullMode:MTLCullModeNone];
     [encoder setViewport:clear_rect_of(viewport)];
@@ -2922,19 +4159,27 @@ static void clear_viewport_with_quad(int flags, const float color[4], float dept
     float clear_color[4] = { color ? color[0] : 0, color ? color[1] : 0, color ? color[2] : 0, color ? color[3] : 0 };
     [encoder setVertexBytes:&z length:4 atIndex:0];
     [encoder setFragmentBytes:clear_color length:16 atIndex:0];
-    // A clear of depth or stencil alone draws the same quad: the clear pipeline writes every colour target, and a
-    // draw can't be told to leave them, so such a clear also writes the colour (zeros when none was given).
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
+// Whether a clear of this viewport clears the whole target. RT_F2_METAL_DEPTH_CLEARS: give or take a pixel, because
+// temporal upscaling's jitter moves the scene's viewport by a fraction of one.
+static int viewport_is_whole_target(MTLViewport viewport, uint32_t width, uint32_t height) {
+    double left = viewport.originX - 0.5;
+    double top = viewport.originY - 0.5;
+    double right = left + viewport.width;
+    double bottom = top + viewport.height;
+    if (feat2(RT_F2_METAL_DEPTH_CLEARS))
+        return left < 1 && top < 1 && right > width - 1 && bottom > height - 1;
+    return left <= 0 && top <= 0 && right >= width && bottom >= height;
+}
 void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     if (!active || lookahead)
         return;
     uint32_t width, height;
     target_size(&width, &height);
     MTLViewport viewport = bound.viewport;
-    int full = viewport.originX - 0.5 <= 0 && viewport.originY - 0.5 <= 0 &&
-               viewport.originX - 0.5 + viewport.width >= width && viewport.originY - 0.5 + viewport.height >= height;
+    int full = viewport_is_whole_target(viewport, width, height);
     int open = encoder && !bound.targets_dirty && !memcmp(enc_color, bound.color, sizeof enc_color) &&
                !memcmp(&enc_depth, &bound.depth, sizeof enc_depth);
     if (!open && !getenv_cached_noclear_defer()) {
@@ -2953,19 +4198,38 @@ void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
         clear_viewport_with_quad(flags, color, depth, stencil, viewport, width, height);
 }
 
-static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4], int linear, MTLLoadAction load) {
-    if (!blit_pso) {
-        MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
-        descriptor.vertexFunction = [builtin_library newFunctionWithName:@"blit_vs"];
-        descriptor.fragmentFunction = [builtin_library newFunctionWithName:@"blit_ps"];
-        descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        blit_pso = [device newRenderPipelineStateWithDescriptor:descriptor error:nil];
+// the copy pipeline for each destination format (StretchRect copies into any color format)
+static id<MTLRenderPipelineState> blit_pso_for(MTLPixelFormat format) {
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *psos;
+    if (!psos) {
+        psos = [NSMutableDictionary new];
         MTLSamplerDescriptor *sampler_descriptor = [MTLSamplerDescriptor new];
         sampler_descriptor.minFilter = sampler_descriptor.magFilter = MTLSamplerMinMagFilterLinear;
         blit_linear = [device newSamplerStateWithDescriptor:sampler_descriptor];
         sampler_descriptor.minFilter = sampler_descriptor.magFilter = MTLSamplerMinMagFilterNearest;
         blit_point = [device newSamplerStateWithDescriptor:sampler_descriptor];
     }
+    id<MTLRenderPipelineState> pso = psos[@(format)];
+    if (!pso) {
+        MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+        descriptor.vertexFunction = [builtin_library newFunctionWithName:@"blit_vs"];
+        descriptor.fragmentFunction = [builtin_library newFunctionWithName:@"blit_ps"];
+        descriptor.colorAttachments[0].pixelFormat = format;
+        NSError *error = nil;
+        pso = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        if (!pso) {
+            rt_log("[mtl] copy pipeline for format %lu: %s", (unsigned long)format,
+                   error.localizedDescription.UTF8String);
+            return nil;
+        }
+        psos[@(format)] = pso;
+    }
+    return pso;
+}
+static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4], int linear, MTLLoadAction load) {
+    id<MTLRenderPipelineState> blit_pso = blit_pso_for(dst.pixelFormat);
+    if (!blit_pso)
+        return;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = dst;
     pass.colorAttachments[0].loadAction = load;
@@ -2977,6 +4241,79 @@ static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4],
     [pass_encoder setFragmentSamplerState:linear ? blit_linear : blit_point atIndex:0];
     [pass_encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [pass_encoder endEncoding];
+}
+// Multisample resolve (D3D9: StretchRect from an MSAA surface). The whole source is resolved by a render pass whose
+// attachment resolves into the destination; when the rectangles aren't the whole of two same-sized textures, it is
+// resolved into a scratch texture first and that is copied. Depth resolves take sample 0.
+static MtlTex resolve_scratch(Texture *source) {
+    static MtlTex scratch;
+    static uint32_t width, height, format;
+    if (scratch && width == source->desc.width && height == source->desc.height && format == source->desc.format)
+        return scratch;
+    if (scratch)
+        mtlr_tex_destroy(scratch);
+    MtlTexDesc desc = source->desc;
+    desc.samples = 1;
+    desc.levels = 1;
+    desc.usage = MTLR_USE_SAMPLE | MTLR_USE_TARGET;
+    desc.swizzle = 0;
+    scratch = mtlr_tex_create(&desc);
+    width = source->desc.width;
+    height = source->desc.height;
+    format = source->desc.format;
+    return scratch;
+}
+static void resolve_pass(Texture *source, Texture *dest) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (source->is_depth) {
+        pass.depthAttachment.texture = source->tex;
+        pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        pass.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        pass.depthAttachment.resolveTexture = dest->tex;
+        pass.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+    } else {
+        pass.colorAttachments[0].texture = source->tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        pass.colorAttachments[0].resolveTexture = dest->tex;
+    }
+    [[command_buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+}
+void mtlr_resolve(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4]) {
+    Texture *source_texture = texture_of(source);
+    Texture *dest_texture = texture_of(dest);
+    if (!active || !source_texture || !dest_texture || !source_texture->tex || !dest_texture->tex || lookahead)
+        return;
+    apply_pending_clears(source);
+    apply_pending_clears(dest);
+    scratch_depth_is_read(source);
+    scratch_depth_is_read(dest);
+    ensure_command_buffer();
+    end_encoder();
+    flush_uploads(command_buffer);
+    int whole = source_rect[0] == 0 && source_rect[1] == 0 && source_rect[2] == (int)source_texture->desc.width &&
+                source_rect[3] == (int)source_texture->desc.height && dest_rect[0] == 0 && dest_rect[1] == 0 &&
+                dest_rect[2] == (int)dest_texture->desc.width && dest_rect[3] == (int)dest_texture->desc.height;
+    if (whole && source_texture->desc.width == dest_texture->desc.width &&
+        source_texture->desc.height == dest_texture->desc.height &&
+        source_texture->tex.pixelFormat == dest_texture->tex.pixelFormat && dest_texture->desc.samples == 1) {
+        resolve_pass(source_texture, dest_texture);
+        return;
+    }
+    MtlTex scratch = resolve_scratch(source_texture);
+    Texture *scratch_texture = texture_of(scratch);
+    if (!scratch_texture)
+        return;
+    resolve_pass(source_texture, scratch_texture);
+    mtlr_copy(scratch, source_rect, dest, dest_rect, 1);
+}
+int mtlr_max_samples(int want) {
+    if (!active)
+        return 1;
+    for (int count = want; count > 1; count--)
+        if ([device supportsTextureSampleCount:(NSUInteger)count])
+            return count;
+    return 1;
 }
 void mtlr_copy(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4], int linear) {
     Texture *source_texture = texture_of(source);
@@ -3010,8 +4347,14 @@ void mtlr_copy(MtlTex source, const int source_rect[4], MtlTex dest, const int d
         [blit endEncoding];
         return;
     }
-    if (dest_texture->tex.pixelFormat != MTLPixelFormatBGRA8Unorm) {
-        rt_log("[mtl] scaled copy to format %lu not supported yet", (unsigned long)dest_texture->tex.pixelFormat);
+    if (source_texture->desc.samples > 1) {   // from a multisampled target: resolve (StretchRect of an MSAA surface)
+        mtlr_resolve(source, source_rect, dest, dest_rect);
+        return;
+    }
+    if (dest_texture->is_depth || source_texture->is_depth) {
+        static int logged;
+        if (logged++ < 3)
+            rt_log("[mtl] scaled or converting depth copy not supported");
         return;
     }
     // scaled copy into the whole destination rect (a quad; the destination outside the rect is kept)

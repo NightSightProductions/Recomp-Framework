@@ -48,8 +48,14 @@ class MmxOps:
         """The instructions with an mm operand (and emms). Returns False for the others."""
         if mnemonic == "emms":
             return True
+        if mnemonic in ("cvtps2pi", "cvttps2pi") and len(ops) == 2 and self.is_mmx(ops[0]):
+            self.floats_to_mmx(mnemonic, ops)
+            return True
         if not any(self.is_mmx(op) for op in ops):
             return False
+        if mnemonic == "movntq":
+            self.emit(self.write(ops[0], self.mmx_ref(ops[1]), 8))
+            return True
         if self.mmx_move(mnemonic, ops):
             return True
         destination = ops[0]
@@ -61,6 +67,19 @@ class MmxOps:
         if self.mmx_operation(mnemonic, target, source, immediate):
             return True
         raise Unsupported("mmx " + mnemonic)
+
+    def floats_to_mmx(self, mnemonic, ops):
+        """cvtps2pi / cvttps2pi: the two low floats of an xmm register or of memory to two int32 lanes."""
+        if self.is_xmm(ops[1]):
+            floats = "%s.f" % self.xmm_ref(ops[1])
+            self.emit("{ float f_[2] = {%s[0], %s[1]};" % (floats, floats))
+        else:
+            self.emit("{ uint64_t q_ = %s; float f_[2]; memcpy(f_, &q_, 8);" % self.mmx_source(ops[1]))
+        if mnemonic == "cvttps2pi":
+            lane = "(uint32_t)(int32_t)f_[%d]"
+        else:
+            lane = "(uint32_t)(int32_t)nearbyintf(f_[%d])"
+        self.emit("  %s = (uint64_t)%s | ((uint64_t)%s << 32); }" % (self.mmx_ref(ops[0]), lane % 0, lane % 1))
 
     def mmx_move(self, mnemonic, ops):
         destination = ops[0]
@@ -138,6 +157,10 @@ class MmxOps:
             self.emit("{ MM64 s_ = {.q = {%(src)s}}, d_ = {.q = {%(dst)s}}, r_; for (int k = 0; k < 2; k++)"
                       " r_.i[k] = (int32_t)((uint32_t)(d_.h[2*k] * s_.h[2*k]) + (uint32_t)(d_.h[2*k+1] * s_.h[2*k+1]));"
                       " %(dst)s = r_.q[0]; }" % names)
+            return True
+        if mnemonic == "pmuludq" and source:
+            # the low dwords multiplied into a quadword (OpenSSL's Montgomery multiplication)
+            self.emit("%s = (uint64_t)(uint32_t)%s * (uint32_t)(%s);" % (destination, destination, source))
             return True
         if mnemonic == "pshufw" and immediate is not None:
             names["immediate"] = immediate

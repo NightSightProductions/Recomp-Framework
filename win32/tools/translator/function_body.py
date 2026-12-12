@@ -9,6 +9,7 @@ to its targets.
 import capstone as cs
 from capstone import x86 as X
 
+from . import options
 from .registers import REG, ADDRESS_MASK, NORETURN_IMPORTS, Unsupported
 
 MAX_INSTRUCTION_BYTES = 16
@@ -19,6 +20,9 @@ JUMP_TABLE_SEARCH_BYTES = 96
 NEARBY_INSTRUCTIONS = 11
 # the entry limit of a table without a bound check found
 DEFAULT_TABLE_ENTRIES = 4096
+# a table read backwards from its end (--discover2): at most this many entries, all near the jump
+MAX_NEGATIVE_ENTRIES = 16
+MAX_NEGATIVE_DISTANCE = 0x1000
 INDEX_COPIES = ("mov", "movzx", "movsx")
 # arithmetic on the index before its bound check (case values rebased): the bound still counts entries
 INDEX_REBASES = ("add", "sub", "dec", "inc")
@@ -138,7 +142,11 @@ class FunctionBody:
             if not table_memory(op) or self.import_slot(op) is not None:
                 return None
             bound = self.table_limit(before, len(before), op.mem.index)
-            return self.read_table(op.mem.disp & ADDRESS_MASK, bound) or None
+            table = op.mem.disp & ADDRESS_MASK
+            targets = self.read_table(table, bound)
+            if options.DISCOVER2:
+                targets = self.table_fallbacks(jump, table, bound, targets)
+            return targets or None
         jump_register = op.reg
         for k in range(len(before) - 1, -1, -1):
             load = before[k]
@@ -154,11 +162,36 @@ class FunctionBody:
                 return None
         return None
 
-    def read_table(self, table, bound):
-        """The entries of a table of absolute addresses, up to bound (or a default limit): it ends at the first entry
-        that isn't code."""
+    def table_fallbacks(self, jump, table, bound, targets):
+        """--discover2: two MSVC CRT forms of jump table that read_table misses, added to the targets it found.
+
+        Index 0 never used (the code handles that case before the jump, e.g. memcpy's [eax*4 + table] with
+        eax = dst & 3, 0 excluded): the slot holds unrelated bytes and the entries follow it.
+        Negative indices (memmove's backward copies, [ecx*4 + table_end] with ecx -7..0): entries below table, looked
+        for whenever the table has no bound or no entries.
+        """
+        if not targets:
+            targets = self.read_table(table + 4, bound, (bound - 1) if bound else DEFAULT_TABLE_ENTRIES)
+        if not bound or not targets:
+            for k in range(1, MAX_NEGATIVE_ENTRIES + 1):
+                try:
+                    target = self.pe.u32(table - 4 * k)
+                except (KeyError, StopIteration):
+                    break
+                if not self.pe.is_code(target) or not self.in_region(target) \
+                        or abs(target - jump.address) > MAX_NEGATIVE_DISTANCE:
+                    break
+                if target not in targets:
+                    targets.append(target)
+        return targets
+
+    def read_table(self, table, bound, limit=None):
+        """The entries of a table of absolute addresses, up to limit (by default bound, or a default limit): it
+        ends at the first entry that isn't code."""
+        if limit is None:
+            limit = bound or DEFAULT_TABLE_ENTRIES
         targets = []
-        for entry in range(bound or DEFAULT_TABLE_ENTRIES):
+        for entry in range(limit):
             try:
                 target = self.pe.u32(table + 4 * entry)
             except (KeyError, StopIteration):

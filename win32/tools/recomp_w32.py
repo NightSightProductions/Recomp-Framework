@@ -20,6 +20,20 @@ usage: recomp_w32.py ORIG.exe OUTDIR [options]
   --probes FILE    C run before guest instructions, for debugging: "address code" lines
   --abi-trim       after a call, reload only the registers the i386 C ABI doesn't preserve
   --ir             translate the instructions the shared IR covers (tools/ir) through it
+  --funcs FILE     function starts known exactly (a decompilation's function list): "address size" lines, added as
+                   strong starts; a guessed start inside one of them becomes a weak start (an entry point that never
+                   ends the function)
+  --code-patch FILE  "address hex-bytes" lines written over the image before translating: code a DLL rewrites at
+                   run time (the runtime's RT_CODE_PATCHES records such changes)
+  --module NAME.dll --base HEX
+                   translate a DLL shipped with the game, loaded at HEX (its relocations applied for that base): its
+                   own tables (rt_mod_<name>) instead of the executable's
+  --via-iat DLL,DLL...  the DLLs translated as modules: calls into them go through their IAT slots (call_ind)
+  --discover2      more function-start heuristics and jump-table fallbacks (translator/options.py); off: the
+                   original discovery, unchanged output for existing games. --module and --code-patch imply calls
+                   to targets outside the image through call_ind.
+  --cxx-eh         MSVC C++ exception handling: funclets and catch handlers become function starts, and functions
+                   with catch blocks run under a setjmp frame (the runtime's _CxxThrowException needs RT_F_CXX_EH)
   --jobs N         worker processes (default: one per CPU)
   --only ADDR,...  translate only these functions (hex), for debugging
 
@@ -33,7 +47,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))   # the shared IR
-from translator.registers import REG, import_symbol   # REG: also used by tests/w32_fuzz.py
+from pe32 import PE32
+from translator import options
+from translator.registers import REG, cname, import_symbol   # REG: also used by tests/w32_fuzz.py
 from translator.codegen import FuncGen, PROBES, PATCHES, CALL_PATCH
 from translator.discovery import Translator
 
@@ -132,6 +148,37 @@ def write_funcs_header(outdir, import_names):
     write_if_changed(os.path.join(outdir, "funcs.h"), "".join(lines))
 
 
+def write_module_tables(outdir, path, module, pe, import_names):
+    """tables.c of a DLL translated as a module: one RtModule, rt_mod_<name>, the runtime loads and binds."""
+    name = module.lower()
+    if name.endswith(".dll"):
+        name = name[:-4]
+    parts = ['#include "cpu32.h"\n#include "tables32.h"\n#include "funcs.h"\n']
+    for import_name in import_names:
+        parts.append('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n'
+                     % (import_symbol(import_name), import_name))
+    parts.append("static const GFunc m_funcs[] = {\n"
+                 + "".join("  {0x%xu, F_%x},\n" % (address, address) for address in TR.funcs_list)
+                 + "};\n")
+    parts.append("static const GImport m_imports[] = {\n"
+                 + "".join('  {0x%xu, "%s", I_%s},\n' % (slot, import_name, import_symbol(import_name))
+                           for slot, import_name in sorted(pe.iat.items()))
+                 + "  {0, 0, 0}\n};\n")
+    parts.append("static const GSection m_sections[] = {\n"
+                 + "".join('  {"%s", 0x%xu, 0x%x, 0x%x, 0x%x, 0x%x},\n' % section for section in pe.sections)
+                 + "};\n")
+    parts.append("static const GExport m_exports[] = {\n"
+                 + "".join('  {%d, %s, 0x%xu},\n' % (ordinal, '"%s"' % export if export else "0", address)
+                           for ordinal, (export, address) in sorted(pe.exports.items()))
+                 + "  {0, 0, 0}\n};\n")
+    preferred_base = PE32(path).base
+    parts.append('const RtModule rt_mod_%s = {"%s", 0x%xu, 0x%xu, 0x%xu, 0x%xu, m_funcs, %d, m_imports, %d,'
+                 ' m_sections, %d, m_exports, %d};\n'
+                 % (cname(name), module, pe.base, preferred_base, pe.size, pe.entry, len(TR.funcs_list), len(pe.iat),
+                    len(pe.sections), len(pe.exports)))
+    write_if_changed(os.path.join(outdir, "tables.c"), "".join(parts))
+
+
 def write_tables(outdir, pe, import_names):
     """tables.c: the function table (for indirect calls), the imports, the sections and the image layout."""
     parts = ['#include "cpu32.h"\n#include "tables32.h"\n#include "funcs.h"\n']
@@ -182,6 +229,25 @@ def read_probes(path):
             PROBES.setdefault(int(address, 16), []).append(code)
 
 
+def read_known_functions(path):
+    for line in open(path):
+        fields = line.split("#")[0].split()
+        if fields:
+            options.KNOWN[int(fields[0], 16)] = int(fields[1], 0)
+
+
+def read_options():
+    """The options in translator/options.py."""
+    via_iat = option("--via-iat")
+    if via_iat:
+        options.VIA_IAT.update(name.strip().lower() for name in via_iat.split(",") if name.strip())
+    if option("--funcs"):
+        read_known_functions(option("--funcs"))
+    options.DISCOVER2 = "--discover2" in sys.argv
+    options.CXX_EH = "--cxx-eh" in sys.argv
+    options.OUTSIDE_IND = options.DISCOVER2 or bool(option("--module")) or bool(option("--code-patch"))
+
+
 def read_natives(path):
     for line in open(path):
         fields = line.split("#")[0].split()
@@ -202,8 +268,11 @@ def main():
         read_probes(option("--probes"))
     if option("--native"):
         read_natives(option("--native"))
+    read_options()
+    module = option("--module")
+    base = int(option("--base"), 16) if option("--base") else None
 
-    TR = Translator(image)
+    TR = Translator(image, base, option("--code-patch"), module)
     TR.use_ir = "--ir" in sys.argv
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)   # membership tests in FuncGen
@@ -219,6 +288,12 @@ def main():
     pe = TR.pe
     import_names = sorted(set(pe.iat.values()), key=import_symbol)
     write_funcs_header(outdir, import_names)
+    if module:
+        write_module_tables(outdir, image, module, pe, import_names)
+        print("module %s at 0x%x: %d functions, %d exports, %d imports"
+              % (module, pe.base, len(addresses), len(pe.exports), len(pe.iat)))
+        print("UNSUPPORTED:", dict(unsupported.most_common(60)))
+        return
     write_tables(outdir, pe, import_names)
     print("translated %d functions (%d native), %d of %d imports referenced"
           % (len(addresses), len(NATIVE), len(imports_used), len(pe.iat)))

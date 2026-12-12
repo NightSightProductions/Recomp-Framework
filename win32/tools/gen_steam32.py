@@ -3,12 +3,17 @@
 for every interface version, each vtable slot's name, the stack bytes a 32-bit MSVC thiscall callee pops, and how
 it returns its result. The runtime's Steam objects use the table to pop exactly what the game pushed.
 
-usage: gen_steam32.py steam_api.json [more.json...] out.h
+usage: gen_steam32.py steam_api.json [more.json...] [--exact older.json...] out.h
+  jsons after --exact add rows that only an exact version request finds: they never win the runtime's family
+  fallback (a newer version of a known interface), so adding them changes nothing for games that use other versions
   several SDK versions can be merged: each adds the interface versions the earlier ones don't have (games ask for
   versions from their own SDK, which newer jsons may have dropped, e.g. SteamUtils010; and older ones lack newer
   versions whose slots moved, e.g. SteamFriends018 has no SetPersonaName)
   steam32_slots.h is built from Steamworks.NET's CodeGen/steam/steam_api.json (github.com/rlabrecque/Steamworks.NET)
-  at ea51b02 (2026, SDK with SteamFriends018) followed by 5289ecd (2025-03, SteamFriends017 / SteamUtils010 era)
+  at ea51b02 (2026, SDK with SteamFriends018) followed by 5289ecd (2025-03, SteamFriends017 / SteamUtils010 era),
+  then --exact steam_api_sdk141.json: Steamworks SDK 1.41 (2017; SteamClient017, SteamUser019, SteamFriends015, SteamUtils009 --
+  Blacklight: Retribution's versions), from Steamworks.NET-CodeGen 8271761, converted from Valve's older flat
+  "methods" format with the version strings from that SDK's headers and "class/struct/enum" type prefixes removed
 
 Return kinds: v void, i eax, q edx:eax (64-bit integers), f st0 (float/double), S hidden return pointer (classes
 such as CSteamID / CGameID and structs over 8 bytes: MSVC passes the pointer as the first stack argument, the callee
@@ -74,7 +79,10 @@ class Types:
             field_type = field["fieldtype"]
             array = re.search(r"\[(\d+)\]", field_type)
             count = int(array.group(1)) if array else 1
-            total += self.size_of(re.sub(r"\s*\[\d+\]", "", field_type), depth + 1) * count
+            field_size = self.size_of(re.sub(r"\s*\[\d+\]", "", field_type), depth + 1)
+            if field_size is None:   # an unknown field type (old SDK jsons): a 32-bit value
+                field_size = 4
+            total += field_size * count
         return total
 
     def return_kind(self, c_type):
@@ -138,22 +146,25 @@ def write_header(rows, output):
         out.write("// version, one entry per vtable slot {name, stack bytes popped (32-bit thiscall), return kind}\n"
                   "#pragma once\n")
         out.write("typedef struct { const char *name; unsigned short argbytes; char ret; } SteamSlot;\n")
-        out.write("typedef struct { const char *iface, *version; int n; const SteamSlot *slots; } SteamIface;\n")
-        for _, version, slots in rows:
+        out.write("typedef struct { const char *iface, *version; int n; const SteamSlot *slots; int exact_only; } "
+                  "SteamIface;\n")
+        for _, version, slots, _ in rows:
             out.write("static const SteamSlot %s[] = {\n" % table_name(version))
             out.write("".join('  {"%s", %d, \'%s\'},\n' % slot for slot in slots))
             out.write("};\n")
         out.write("static const SteamIface steam_ifaces[] = {\n")
-        out.write("".join('  {"%s", "%s", %d, %s},\n' % (classname, version, len(slots), table_name(version))
-                          for classname, version, slots in rows))
+        out.write("".join('  {"%s", "%s", %d, %s, %d},\n' % (classname, version, len(slots), table_name(version), exact)
+                          for classname, version, slots, exact in rows))
         out.write("};\n#define NSTEAM_IFACES %d\n" % len(rows))
 
 
-def main(sources, output):
-    rows = []   # (class name, version, slots), the first json's versions first
+def main(sources, output, exact_from):
+    """sources from index exact_from on (those after --exact) add rows only an exact version request finds."""
+    rows = []   # (class name, version, slots, exact only), the first json's versions first
     seen = set()
     unknown = set()
-    for source in sources:
+    for index, source in enumerate(sources):
+        exact = 1 if index >= exact_from else 0
         api = json.load(open(source))
         types = Types(api)
         for interface in api["interfaces"]:
@@ -161,7 +172,7 @@ def main(sources, output):
             if not version or version in seen:
                 continue
             seen.add(version)
-            rows.append((interface["classname"], version, slots_of(interface, types, unknown)))
+            rows.append((interface["classname"], version, slots_of(interface, types, unknown), exact))
     write_header(rows, output)
     print("%d interface versions -> %s" % (len(rows), output))
     if unknown:
@@ -169,6 +180,9 @@ def main(sources, output):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or not sys.argv[-1].endswith(".h"):
+    sources = sys.argv[1:-1]
+    exact_from = sources.index("--exact") if "--exact" in sources else len(sources)
+    sources = [source for source in sources if source != "--exact"]
+    if not sources or not sys.argv[-1].endswith(".h"):
         sys.exit("usage: gen_steam32.py steam_api.json [more.json...] out.h")
-    main(sys.argv[1:-1], sys.argv[-1])
+    main(sources, sys.argv[-1], exact_from)

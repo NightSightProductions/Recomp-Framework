@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <execinfo.h>
+#include <strings.h>
 
 int rt_verbose;
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -19,6 +20,10 @@ void rt_log(const char *fmt, ...) {
     pthread_mutex_unlock(&log_mu);
     va_end(ap);
 }
+// A game project that has nothing to add defines no rt_game_on_fatal: this empty one stands in. The weak declaration
+// alone doesn't do: the macOS linker still wants a definition of a function that is called.
+__attribute__((weak)) void rt_game_on_fatal(void) {
+}
 void rt_fatal(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -26,6 +31,8 @@ void rt_fatal(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
+    if (rt_game_on_fatal)
+        rt_game_on_fatal();   // the game project can print what the game knew (an error message buffer)
     abort();
 }
 
@@ -36,7 +43,7 @@ void rt_fatal(const char *fmt, ...) {
 // (rt_guest_window_hook, e.g. a Metal renderer's newBufferWithBytesNoCopy) would keep seeing the old pages. Released
 // regions are marked dirty and zeroed when they are handed out again.
 #define VM_GRAN 0x10000u
-#define VM_LO 0x01000000u   // above the image (0x400000 + ~10 MB)
+#define VM_LO 0x01000000u   // above a typical image (0x400000 + ~10 MB); larger images are reserved at load
 #define VM_HI 0xFF000000u   // host-function trampolines live above
 #define VM_UNITS ((VM_HI - VM_LO) / VM_GRAN)
 static uint32_t vm_owner[VM_UNITS];   // unit -> first unit of its allocation + 1 (0 = free)
@@ -132,6 +139,23 @@ uint32_t gvm_alloc(uint32_t addr, uint32_t size, int commit, uint32_t prot) {
     return guest_address;
 }
 
+// any of [addr, addr + size) already allocated or reserved (the image included): a MEM_RESERVE there fails on Windows
+int gvm_taken(uint32_t addr, uint32_t size) {
+    if (addr < VM_LO)
+        return 1;   // below the allocator's range: the image, the PEB, nothing a reservation may get
+    uint64_t end = (uint64_t)addr + (size ? size : 1);
+    if (end > VM_HI)
+        return 1;
+    uint32_t first_unit = (addr - VM_LO) / VM_GRAN;
+    uint32_t end_unit = (uint32_t)((end - VM_LO + VM_GRAN - 1) / VM_GRAN);
+    pthread_mutex_lock(&vm_mu);
+    int taken = 0;
+    for (uint32_t unit = first_unit; unit < end_unit && !taken; unit++)
+        taken = vm_owner[unit] != 0;
+    pthread_mutex_unlock(&vm_mu);
+    return taken;
+}
+
 int gvm_free(uint32_t addr) {
     if (addr < VM_LO || addr >= VM_HI)
         return 0;
@@ -153,6 +177,27 @@ int gvm_free(uint32_t addr) {
         vm_hint = unit;
     pthread_mutex_unlock(&vm_mu);
     return 1;
+}
+
+// Mark [lo, hi) as one taken region so nothing is ever allocated there: the loaded image can reach above VM_LO
+// (Blacklight: Retribution's ends at 0x1dc1000), and a stack or heap block placed on it would overwrite its data
+static void gvm_reserve(uint32_t lo, uint32_t hi) {
+    if (hi <= VM_LO)
+        return;
+    if (lo < VM_LO)
+        lo = VM_LO;
+    uint32_t first_unit = (lo - VM_LO) / VM_GRAN;
+    uint32_t end_unit = (uint32_t)(((uint64_t)hi - VM_LO + VM_GRAN - 1) / VM_GRAN);
+    if (end_unit > VM_UNITS)
+        end_unit = VM_UNITS;
+    pthread_mutex_lock(&vm_mu);
+    for (uint32_t unit = first_unit; unit < end_unit; unit++)
+        vm_owner[unit] = first_unit + 1;
+    vm_len[first_unit] = end_unit - first_unit;
+    vm_commit_prot[first_unit] = 0x04;   // PAGE_READWRITE (the image is mapped read/write)
+    if (vm_hint < end_unit)
+        vm_hint = end_unit;
+    pthread_mutex_unlock(&vm_mu);
 }
 
 int gvm_protect(uint32_t addr, uint32_t size, uint32_t prot) {
@@ -210,7 +255,23 @@ static int size_class(uint32_t size) {
     }
     return class_index < NCLASS ? class_index : -1;
 }
+// gheap.c: the mimalloc heap, tried first
+int gheap_on(void);
+int gheap_owns(uint32_t block);
+uint32_t gheap_malloc(uint32_t size);
+void gheap_free(uint32_t block);
+uint32_t gheap_size(uint32_t block);
+uint32_t gheap_realloc(uint32_t block, uint32_t size);
+static uint32_t cls_malloc(uint32_t size);
 uint32_t gmalloc(uint32_t size) {
+    if (gheap_on()) {
+        uint32_t block = gheap_malloc(size);
+        if (block)
+            return block;
+    }
+    return cls_malloc(size);
+}
+static uint32_t cls_malloc(uint32_t size) {
     int class_index = size_class(size);
     if (class_index < 0 || class_size(class_index) > 256 * 1024) {
         uint32_t region = gvm_alloc(0, size + 16, 1, 4);
@@ -245,11 +306,19 @@ uint32_t gmalloc(uint32_t size) {
     return block;
 }
 uint32_t gmsize(uint32_t block) {
-    return block ? rds32(block - 4) : 0;
+    if (!block)
+        return 0;
+    if (gheap_owns(block))
+        return gheap_size(block);
+    return rds32(block - 4);
 }
 void gfree(uint32_t block) {
     if (!block)
         return;
+    if (gheap_owns(block)) {
+        gheap_free(block);
+        return;
+    }
     uint32_t class_index = rds32(block - 8);
     if (class_index == 0xFFFF) {
         gvm_free(block - 16);
@@ -280,8 +349,13 @@ uint32_t grealloc(uint32_t block, uint32_t size) {
         gfree(block);
         return 0;
     }
+    if (gheap_owns(block)) {
+        uint32_t moved = gheap_realloc(block, size);
+        if (moved)
+            return moved;
+    }
     uint32_t old_size = gmsize(block);
-    uint32_t class_index = rds32(block - 8);
+    uint32_t class_index = gheap_owns(block) ? 0xFFFFFFFFu : rds32(block - 8);
     if (class_index < NCLASS && size <= class_size((int)class_index)) {
         wrs32(block - 4, size);
         return block;
@@ -331,6 +405,337 @@ uint32_t rt_host_fn(gfn function, const char *name) {
     return HOSTFN_BASE + 16u * (uint32_t)i;
 }
 
+// ---------------- DLL modules (recompiled with the game: translator --module, rt_modules in modgen/modules.c) ------
+// Each DLL is loaded from the game folder at the base it was translated for, with its base relocations applied the
+// same way, so its data matches the code. Imports between modules (and the exe's imports from them) are bound to
+// the exporting module's code; everything else goes to the shims. DllMain runs (DLL_PROCESS_ATTACH) before the
+// exe's entry point, in rt_modules order.
+// With RT_F2_MODULES_ON_LOAD, only the modules the exe imports load at startup; the others load when the game calls
+// LoadLibrary on them (rt_module_load), from the file it names, as a game that unpacks its DLLs at run time needs.
+__attribute__((weak)) const RtModule *const rt_modules[] = { 0 };
+#define MAX_MODULES 256
+static uint8_t module_loaded[MAX_MODULES];
+static uint8_t module_attach_state[MAX_MODULES];   // 0 not yet, 1 in progress (an import cycle), 2 done
+static char module_windows_path[MAX_MODULES][260];   // where a module loaded on demand was loaded from
+int rt_module_is_loaded(const RtModule *m);
+static int module_index(const RtModule *m) {
+    for (int index = 0; rt_modules[index] && index < MAX_MODULES; index++)
+        if (rt_modules[index] == m)
+            return index;
+    return -1;
+}
+static const RtModule *mod_containing(uint32_t address) {
+    for (int i = 0; rt_modules[i]; i++)
+        if (address >= rt_modules[i]->base && address < rt_modules[i]->base + rt_modules[i]->size)
+            return rt_modules[i];
+    return NULL;
+}
+// a path or name names this DLL: "C:\x\PhysXCore.dll", "physxcore" and "PHYSXCORE.DLL" all name "PhysXCore.dll"
+static int name_is(const char *full, const char *dll) {
+    const char *base_name = full;
+    for (const char *cursor = full; *cursor; cursor++)
+        if (*cursor == '\\' || *cursor == '/')
+            base_name = cursor + 1;
+    size_t name_length = strlen(base_name), dll_length = strlen(dll);
+    if (name_length == dll_length && !strcasecmp(base_name, dll))
+        return 1;
+    return dll_length > 4 && name_length == dll_length - 4 && !strncasecmp(base_name, dll, name_length) &&
+           !strcasecmp(dll + name_length, ".dll");
+}
+const RtModule *rt_module_find(const char *name) {
+    if (!name)
+        return NULL;
+    for (int i = 0; rt_modules[i]; i++)
+        if (name_is(name, rt_modules[i]->name))
+            return rt_modules[i];
+    return NULL;
+}
+// the loaded module whose image holds an address, or NULL
+const RtModule *rt_module_containing(uint32_t address) {
+    const RtModule *module = mod_containing(address);
+    return module && rt_module_is_loaded(module) ? module : NULL;
+}
+const RtModule *rt_module_at(uint32_t base) {
+    for (int i = 0; rt_modules[i]; i++)
+        if (rt_modules[i]->base == base)
+            return rt_modules[i];
+    return NULL;
+}
+// Whether a module is in memory: always, unless the game loads its modules itself (RT_F2_MODULES_ON_LOAD)
+int rt_module_is_loaded(const RtModule *m) {
+    if (!(rt_game.features2 & RT_F2_MODULES_ON_LOAD))
+        return 1;
+    int i = module_index(m);
+    return i >= 0 && module_loaded[i];
+}
+// The Windows path a module was loaded from, or NULL for one loaded from the game folder at startup
+const char *rt_module_windows_path(const RtModule *m) {
+    int index = module_index(m);
+    return index >= 0 && module_windows_path[index][0] ? module_windows_path[index] : NULL;
+}
+uint32_t rt_module_export(const RtModule *m, const char *name, uint32_t ord) {
+    for (int i = 0; i < m->nexports; i++)
+        if (name ? (m->exports[i].name && !strcmp(m->exports[i].name, name)) : m->exports[i].ord == ord)
+            return m->exports[i].va;
+    return 0;
+}
+#define IMAGE_REL_BASED_HIGHLOW 3   // a base relocation entry's type: a 32-bit address to move by the delta
+// Reads a module's image (headers and sections) from an open file into its place, and closes the file
+static void read_module_image(const RtModule *m, int fd) {
+    mprotect(G2H(m->base), (m->size + 0xFFF) & ~0xFFFu, PROT_READ | PROT_WRITE);
+    pread(fd, G2H(m->base), 0x1000, 0);
+    for (int i = 0; i < m->nsections; i++) {
+        const GSection *section = &m->sections[i];
+        uint32_t size = section->fsize < section->vsize ? section->fsize : section->vsize;
+        if (!section->vsize)
+            size = section->fsize;
+        if (size && pread(fd, G2H(section->va), size, section->foff) != (ssize_t)size)
+            rt_fatal("short read of %s in %s", section->name, m->name);
+    }
+    close(fd);
+}
+// Moves a module read at m->base from the base its file wants (its base relocations, as the translator applied them);
+// returns how many addresses were moved
+static uint32_t relocate_module(const RtModule *m) {
+    uint32_t pe_header = m->base + rd32(m->base + 0x3C);
+    uint32_t delta = m->base - m->pref_base;
+    uint32_t relocated = 0;
+    wr32(pe_header + 24 + 28, m->base);   // ImageBase
+    uint32_t relocations_rva = rd32(pe_header + 24 + 96 + 5 * 8);
+    uint32_t relocations_size = rd32(pe_header + 24 + 96 + 5 * 8 + 4);
+    if (!delta || !relocations_rva)
+        return relocated;
+    for (uint32_t block = m->base + relocations_rva, end = block + relocations_size; block + 8 <= end;) {
+        uint32_t page = rd32(block);
+        uint32_t block_size = rd32(block + 4);
+        if (block_size < 8)
+            break;
+        for (uint32_t k = 0; k < (block_size - 8) / 2; k++) {
+            uint16_t entry = rd16(block + 8 + 2 * k);
+            if (entry >> 12 == IMAGE_REL_BASED_HIGHLOW) {
+                uint32_t address = m->base + page + (entry & 0xFFF);
+                wr32(address, rd32(address) + delta);
+                relocated++;
+            }
+        }
+        block += block_size;
+    }
+    return relocated;
+}
+// Reads a module's image from an open file into its place, with its relocations applied
+static void load_module_file(const RtModule *m, int fd) {
+    read_module_image(m, fd);
+    uint32_t relocated = relocate_module(m);
+    rt_log("[rt] module %s at 0x%x (%d functions, %u relocations)", m->name, m->base, m->nfuncs, relocated);
+}
+static void load_module(const RtModule *m) {
+    char path[1300];
+    snprintf(path, sizeof path, "%s/%s", rt_game_dir, m->name);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        rt_fatal("can't open the DLL %s: %s", path, strerror(errno));
+    gvm_reserve(m->base, m->base + m->size);
+    load_module_file(m, fd);
+    module_loaded[module_index(m)] = 1;
+}
+// The modules imported by the exe, and the modules those import, marked in `needed`
+static void mark_module_imports(const GImport *imports, int count, uint8_t *needed) {
+    for (int k = 0; k < count; k++) {
+        char dll[128];
+        snprintf(dll, sizeof dll, "%.*s", (int)strcspn(imports[k].name, "!"), imports[k].name);
+        const RtModule *module = rt_module_find(dll);
+        int index = module ? module_index(module) : -1;
+        if (index < 0 || needed[index])
+            continue;
+        needed[index] = 1;
+        mark_module_imports(module->imports, module->nimports, needed);
+    }
+}
+// At startup: every module, or with RT_F2_MODULES_ON_LOAD the ones the exe needs (all their address ranges are kept
+// off the guest heap either way)
+static void load_startup_modules(void) {
+    uint8_t needed[MAX_MODULES] = { 0 };
+    int on_load = (rt_game.features2 & RT_F2_MODULES_ON_LOAD) != 0;
+    if (on_load)
+        mark_module_imports(gimports, ngimports, needed);
+    for (int i = 0; rt_modules[i] && i < MAX_MODULES; i++) {
+        if (!on_load || needed[i])
+            load_module(rt_modules[i]);
+        else
+            gvm_reserve(rt_modules[i]->base, rt_modules[i]->base + rt_modules[i]->size);
+    }
+}
+static void bind_one(const GImport *import, int host_too) {
+    char dll[64];
+    const char *bang = strchr(import->name, '!');
+    size_t dll_length = bang ? (size_t)(bang - import->name) : 0;
+    if (dll_length >= sizeof dll)
+        dll_length = sizeof dll - 1;
+    memcpy(dll, import->name, dll_length);
+    dll[dll_length] = 0;
+    const RtModule *module = rt_module_find(dll);
+    if (module) {
+        const char *export_name = bang + 1;
+        uint32_t address = export_name[0] == '#' ? rt_module_export(module, NULL, (uint32_t)atoi(export_name + 1))
+                                                 : rt_module_export(module, export_name, 0);
+        if (address) {
+            wr32(import->slot, address);
+            return;
+        }
+        rt_log("[rt] %s: no such export in %s (left to the shim)", import->name, module->name);
+    }
+    if (host_too)
+        wr32(import->slot, rt_host_fn(import->fn, import->name));
+}
+static void bind_modules(void) {
+    if (!rt_modules[0])
+        return;
+    for (int i = 0; i < ngimports; i++)
+        bind_one(&gimports[i], 0);   // the exe's imports from modules
+    void rt_bind_crt_data_tab(const GImport *im, int n);   // crt.c: CRT variables (_acmdln, _adjust_fdiv...)
+    for (int j = 0; rt_modules[j]; j++) {
+        if (!module_loaded[j])
+            continue;
+        for (int i = 0; i < rt_modules[j]->nimports; i++)
+            bind_one(&rt_modules[j]->imports[i], 1);
+        rt_bind_crt_data_tab(rt_modules[j]->imports, rt_modules[j]->nimports);
+    }
+}
+// DllMains run dependencies first, as Windows does: a DLL's static constructors may call into the DLLs it imports
+// (PhysXCore into cudart, whose CRT must be up first).
+static void attach_one(CPU *c, int i, uint8_t *state) {   // state: 0 not yet, 1 in progress (an import cycle), 2 done
+    if (state[i] || !module_loaded[i])
+        return;
+    state[i] = 1;
+    const RtModule *module = rt_modules[i];
+    for (int k = 0; k < module->nimports; k++) {
+        char dll[128];
+        snprintf(dll, sizeof dll, "%.*s", (int)strcspn(module->imports[k].name, "!"), module->imports[k].name);
+        for (int j = 0; rt_modules[j]; j++)
+            if (j != i && name_is(dll, rt_modules[j]->name))
+                attach_one(c, j, state);
+    }
+    state[i] = 2;
+    if (!module->entry || module->entry == module->base)
+        return;
+    uint32_t arguments[3] = { module->base, 1, 0 };   // DLL_PROCESS_ATTACH
+    uint32_t result = guest_call(c, module->entry, 3, arguments);
+    rt_log("[rt] %s DllMain(PROCESS_ATTACH) -> %u", module->name, result);
+}
+static void attach_modules(CPU *c) {
+    for (int i = 0; rt_modules[i] && i < MAX_MODULES; i++)
+        attach_one(c, i, module_attach_state);
+}
+// LoadLibrary of a module not loaded yet (RT_F2_MODULES_ON_LOAD): its image from the file the game names (or the
+// game folder), then the modules it imports, its imports bound and its DllMain run, as Windows loads a DLL. Its base,
+// or 0 when it isn't one of the modules or its file can't be read.
+static pthread_mutex_t module_load_mutex;   // recursive: loading a module loads the modules it imports
+static pthread_once_t module_load_once = PTHREAD_ONCE_INIT;
+static void init_module_load_mutex(void) {
+    pthread_mutexattr_t attributes;
+    pthread_mutexattr_init(&attributes);
+    pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&module_load_mutex, &attributes);
+}
+// Opens a module's file for LoadLibrary(windows_path). A path is the file the game wrote or found. A bare name is
+// looked for in the game's folder, then where the app ships its modules (its Resources, or next to the binary: a DLL
+// the game itself unpacks later, from a copy the build unpacked the same way), then in the game's current directory.
+// found_path: the Windows path it was opened from ("" for the app's own folders); host: the host path tried last.
+static int open_module_file(const RtModule *module, const char *windows_path, char found_path[600], char host[1300]) {
+    const char *rt_current_directory(void);   // kernel32.c
+    int has_folder = strchr(windows_path, '\\') || strchr(windows_path, '/') || strchr(windows_path, ':');
+    int fd = -1;
+    if (has_folder) {
+        snprintf(found_path, 600, "%s", windows_path);
+        return open(rt_host_path(found_path, host, 1300), O_RDONLY);
+    }
+    const char *folders[3] = { rt_game_dir, NULL, rt_exe_dir };
+    char resources[1100];
+    snprintf(resources, sizeof resources, "%s/../Resources", rt_exe_dir);
+    folders[1] = resources;
+    for (int k = 0; k < 3 && fd < 0; k++) {
+        snprintf(host, 1300, "%s/%s", folders[k], module->name);
+        fd = open(host, O_RDONLY);
+    }
+    if (fd < 0) {
+        snprintf(found_path, 600, "%s\\%s", rt_current_directory(), windows_path);
+        fd = open(rt_host_path(found_path, host, 1300), O_RDONLY);
+    }
+    return fd;
+}
+uint32_t rt_module_load(CPU *c, const char *windows_path);
+// The modules a module loaded from windows_path imports, from the same folder, as Windows looks next to the DLL first
+static void load_module_dependencies(CPU *c, const RtModule *module, const char *windows_path, int has_folder) {
+    for (int k = 0; k < module->nimports; k++) {
+        char dll[128];
+        snprintf(dll, sizeof dll, "%.*s", (int)strcspn(module->imports[k].name, "!"), module->imports[k].name);
+        const RtModule *dependency = rt_module_find(dll);
+        if (!dependency || module_loaded[module_index(dependency)])
+            continue;
+        char dependency_path[600];
+        const char *slash = strrchr(windows_path, '\\');
+        if (has_folder && slash)
+            snprintf(dependency_path, sizeof dependency_path, "%.*s\\%s", (int)(slash - windows_path), windows_path,
+                     dependency->name);
+        else
+            snprintf(dependency_path, sizeof dependency_path, "%s", dependency->name);
+        rt_module_load(c, dependency_path);
+    }
+}
+uint32_t rt_module_load(CPU *c, const char *windows_path) {
+    if (!(rt_game.features2 & RT_F2_MODULES_ON_LOAD) || !windows_path)
+        return 0;
+    const RtModule *module = rt_module_find(windows_path);
+    int index = module ? module_index(module) : -1;
+    if (index < 0)
+        return 0;
+    pthread_once(&module_load_once, init_module_load_mutex);
+    pthread_mutex_lock(&module_load_mutex);
+    if (module_loaded[index]) {
+        pthread_mutex_unlock(&module_load_mutex);
+        return module->base;
+    }
+    char found_path[600] = "";
+    char host[1300];
+    int fd = open_module_file(module, windows_path, found_path, host);
+    if (fd < 0) {
+        rt_log("[rt] LoadLibrary %s: not found (last tried %s)", windows_path, host);
+        pthread_mutex_unlock(&module_load_mutex);
+        return 0;
+    }
+    load_module_file(module, fd);
+    module_loaded[index] = 1;
+    snprintf(module_windows_path[index], sizeof module_windows_path[index], "%s", found_path);
+    windows_path = found_path[0] ? found_path : windows_path;
+    load_module_dependencies(c, module, windows_path, found_path[0] != 0);
+    void rt_bind_crt_data_tab(const GImport *im, int n);   // crt.c: CRT variables (_acmdln, _adjust_fdiv...)
+    for (int k = 0; k < module->nimports; k++)
+        bind_one(&module->imports[k], 1);
+    rt_bind_crt_data_tab(module->imports, module->nimports);
+    attach_one(c, index, module_attach_state);
+    pthread_mutex_unlock(&module_load_mutex);
+    return module->base;
+}
+static int mod_dispatch(CPU *c, uint32_t target) {   // an indirect call into a module's code
+    const RtModule *module = mod_containing(target);
+    if (!module)
+        return 0;
+    int lo = 0;
+    int hi = module->nfuncs - 1;
+    while (lo <= hi) {
+        int middle = (lo + hi) / 2;
+        if (module->funcs[middle].addr == target) {
+            module->funcs[middle].fn(c);
+            return 1;
+        }
+        if (module->funcs[middle].addr < target)
+            lo = middle + 1;
+        else
+            hi = middle - 1;
+    }
+    return 0;
+}
+
 // ---------------- dispatch ----------------
 gfn *rt_fast_tab;
 uint32_t rt_fast_lo;
@@ -340,6 +745,26 @@ static const char *func_name(uint32_t address, char *buf, size_t size) {
     if (address >= HOSTFN_BASE && address < HOSTFN_BASE + 16u * NHOSTFN) {
         const char *name = hostnames[(address - HOSTFN_BASE) / 16];
         snprintf(buf, size, "%s", name ? name : "host fn");
+        return buf;
+    }
+    const RtModule *module = mod_containing(address);
+    if (module) {
+        int lo = 0;
+        int hi = module->nfuncs - 1;
+        int best = -1;
+        while (lo <= hi) {
+            int middle = (lo + hi) / 2;
+            if (module->funcs[middle].addr <= address) {
+                best = middle;
+                lo = middle + 1;
+            } else
+                hi = middle - 1;
+        }
+        if (best < 0)
+            snprintf(buf, size, "%s!0x%x", module->name, address);
+        else
+            snprintf(buf, size, "%s!F_%x+0x%x", module->name, module->funcs[best].addr,
+                     address - module->funcs[best].addr);
         return buf;
     }
     int lo = 0;
@@ -360,7 +785,7 @@ static const char *func_name(uint32_t address, char *buf, size_t size) {
     return buf;
 }
 
-static void guest_backtrace(CPU *c) {
+void guest_backtrace(CPU *c) {
     char name_buffer[96];
     fprintf(stderr, "[rt]   in %s  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
             func_name(c->fn, name_buffer, sizeof name_buffer), c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi,
@@ -371,7 +796,7 @@ static void guest_backtrace(CPU *c) {
         if (slot < c->stack_lo || slot + 4 > c->stack_hi)
             break;
         uint32_t value = rds32(slot);
-        if ((value >= gimage_base && value < gimage_base + gimage_size))
+        if ((value >= gimage_base && value < gimage_base + gimage_size) || mod_containing(value))
             fprintf(stderr, " [%d]%s", k, func_name(value, name_buffer, sizeof name_buffer));
     }
     fprintf(stderr, "\n");
@@ -401,6 +826,8 @@ void call_ind_slow(CPU *c, uint32_t target) {
         else
             hi = middle - 1;
     }
+    if (mod_dispatch(c, target))
+        return;
     char name_buffer[96];
     fprintf(stderr, "[rt] indirect call/jump to unknown address 0x%x (return address %s)\n", target,
             func_name(rds32(c->esp), name_buffer, sizeof name_buffer));
@@ -602,6 +1029,43 @@ CPU *rt_cpu(void) {
     return thread ? thread->cpu : NULL;
 }
 
+// Static TLS (__declspec(thread)): the image's TLS directory names a template (initialized data + zero fill) and the
+// variable that receives the module's TLS index. Every thread gets its own copy of the template in slot 0 of the
+// array at TEB+0x2C; the exe's index is 0. TLS callbacks are not run (logged if an image has any).
+static uint32_t tls_start, tls_end, tls_zero;
+static void rt_tls_init(void) {
+    uint32_t pe = gimage_base + rd32(gimage_base + 0x3C);
+    if (rd16(pe + 0x18) != 0x10B)   // PE32 optional header
+        return;
+    uint32_t rva = rd32(pe + 0x18 + 96 + 9 * 8);
+    uint32_t size = rd32(pe + 0x18 + 96 + 9 * 8 + 4);
+    if (!rva || !size)
+        return;
+    uint32_t directory = gimage_base + rva;
+    tls_start = rd32(directory);
+    tls_end = rd32(directory + 4);
+    tls_zero = rd32(directory + 16);
+    uint32_t index = rd32(directory + 8);
+    uint32_t callbacks = rd32(directory + 12);
+    if (index)
+        wr32(index, 0);
+    if (callbacks && rd32(callbacks))
+        rt_log("[rt] the image has TLS callbacks (first 0x%x): not run", rd32(callbacks));
+    if (rt_verbose)
+        rt_log("[rt] static TLS: template 0x%x-0x%x + %u zero bytes, index at 0x%x", tls_start, tls_end, tls_zero,
+               index);
+}
+static void rt_tls_thread_block(uint32_t array) {
+    uint32_t data = tls_end > tls_start ? tls_end - tls_start : 0;
+    uint32_t total = data + tls_zero;
+    if (!total)
+        return;
+    uint32_t block = gcalloc(1, (total + 15) & ~15u);
+    if (data)
+        memcpy(G2H(block), G2H(tls_start), data);
+    wr32(array, block);
+}
+
 // 32-bit TEB fields
 #define TEB_EXCEPTION_LIST 0x00
 #define TEB_STACK_BASE 0x04
@@ -623,7 +1087,8 @@ uint32_t rt_teb_alloc(RtThread *thread, uint32_t stack_lo, uint32_t stack_hi) {
     wr32(teb + TEB_SELF, teb);
     wr32(teb + TEB_PROCESS_ID, PROCESS_ID);
     wr32(teb + TEB_THREAD_ID, thread->tid);
-    wr32(teb + TEB_TLS_POINTER, teb + TEB_TLS_ARRAY);   // the exe has no static TLS
+    wr32(teb + TEB_TLS_POINTER, teb + TEB_TLS_ARRAY);   // static TLS array, slot 0 = the exe's block
+    rt_tls_thread_block(teb + TEB_TLS_ARRAY);
     wr32(teb + TEB_PEB, rt_peb);
     thread->teb = teb;
     return teb;
@@ -724,6 +1189,8 @@ static void load_image(const char *path) {
             rt_fatal("short read of section %s", section->name);
     }
     close(fd);
+    gvm_reserve(gimage_base, gimage_base + gimage_size);   // keep stacks and heap blocks off the image
+    rt_tls_init();
 }
 
 // 32-bit PEB fields
@@ -813,10 +1280,16 @@ void rt_init(const char *image_path) {
     sigaction(SIGBUS, &action, NULL);
     sigaction(SIGILL, &action, NULL);
     sigaction(SIGFPE, &action, NULL);
+    // the working directory is the exe's folder, as when Windows starts a game: relative paths ("..\\..\\FoxGame",
+    // "*.*") must resolve inside the game, never in whatever folder the binary was started from
+    if ((rt_game.features & RT_F_CHDIR_GAME_DIR) && rt_game_dir[0] && chdir(rt_game_dir))
+        rt_log("[rt] can't enter the game folder %s", rt_game_dir);
     load_image(image_path);
+    load_startup_modules();   // before anything allocates guest memory
     build_dispatch();
     process_init();
     rt_bind_imports();
+    bind_modules();
 }
 
 void rt_cocoa_run(void (*fn)(void));
@@ -829,6 +1302,7 @@ static void game_main(void) {
     RtThread *thread = rt_thread_new(0x400000);
     rt_thread_attach(thread);
     CPU *c = thread->cpu;
+    attach_modules(c);
     if (rt_verbose)
         rt_log("[rt] entering guest entry point 0x%x", gentry);
     guest_call(c, gentry, 0, NULL);

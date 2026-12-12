@@ -5,9 +5,15 @@
 #include <ctype.h>
 #include <strings.h>
 
+void rt_bind_crt_data(void);   // crt.c: MSVCR data exports (_acmdln, _commode, _fmode, _iob)
 void rt_bind_imports(void) {
     for (int i = 0; i < ngimports; i++)
         wr32(gimports[i].slot, rt_host_fn(gimports[i].fn, gimports[i].name));
+    // A data export is a variable: the game reads through its slot (mov eax, [_fmode]) instead of calling it. The loop
+    // above gives those slots a host function's synthetic address like any import (0xFF000000 and up, where no
+    // variable is), so the game read whatever is there; for every game, they now point at a variable holding what the
+    // CRT's would. This corrects a wrong binding rather than changing a behaviour a game could rely on.
+    rt_bind_crt_data();
 }
 
 // extra exports that the game only reaches through GetProcAddress (registered by the API modules)
@@ -161,6 +167,99 @@ static void ansi_to_utf8(const char *in, char *out, size_t n) {
     }
     out[used] = 0;
 }
+// RT_F_GUARD_FILE_MODIFY: deleting or renaming files is only allowed under the game's content folder, the save folder
+// (rt_data_dir) and the temp folder: a Windows path the runtime maps somewhere unexpected must never cost the user files
+// elsewhere. Refusals and deletions are logged.
+#include <limits.h>
+// path is root or inside it; root is resolved first (a root that doesn't exist holds nothing)
+static int path_is_under(const char *path, const char *root) {
+    char resolved_root[PATH_MAX];
+    if (!root || !root[0] || !realpath(root, resolved_root))
+        return 0;
+    size_t root_length = strlen(resolved_root);
+    if (strncmp(path, resolved_root, root_length))
+        return 0;
+    return path[root_length] == '/' || path[root_length] == 0;
+}
+// The game's content folder, for a game whose exe is in Unreal Engine 3's <install>/Binaries/Win32 (it sets
+// RT_F_PATH_ABOVE_WINDIR for that layout): <install>/<the exe's name up to its first '-' or '.'>, which holds its logs,
+// configuration and caches (FoxGame-win32-Shipping.exe: <install>/FoxGame). Never Binaries/, which holds the exe and
+// the DLLs the port needs. 0 when the game has no such folder.
+static int content_folder(char *folder, size_t size) {
+    if (!(rt_game.features & RT_F_PATH_ABOVE_WINDIR) || !rt_game.exe)
+        return 0;
+    size_t name_length = strcspn(rt_game.exe, "-.");
+    if (!name_length)
+        return 0;
+    snprintf(folder, size, "%s/../../%.*s", rt_game_dir, (int)name_length, rt_game.exe);
+    return 1;
+}
+// host with its folder resolved (symbolic links, "..") and its last component as it is
+static int resolve_parent(const char *host, char *resolved, size_t size) {
+    char folder[PATH_MAX];
+    char leaf[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s", host);
+    char *slash = strrchr(folder, '/');
+    if (slash) {
+        snprintf(leaf, sizeof leaf, "%s", slash + 1);
+        *slash = 0;
+    } else {
+        snprintf(leaf, sizeof leaf, "%s", folder);
+        snprintf(folder, sizeof folder, ".");
+    }
+    char resolved_folder[PATH_MAX];
+    if (!realpath(folder[0] ? folder : "/", resolved_folder))
+        return 0;
+    snprintf(resolved, size, "%s/%s", resolved_folder, leaf);
+    return 1;
+}
+static int may_modify_path(const char *path) {
+    char content[1200];
+    if (content_folder(content, sizeof content) && path_is_under(path, content))
+        return 1;
+    if (path_is_under(path, rt_data_dir))
+        return 1;
+    return path_is_under(path, "/tmp") || path_is_under(path, "/private/tmp") || path_is_under(path, getenv("TMPDIR"));
+}
+int rt_may_modify(const char *host, const char *what) {
+    if (!(rt_game.features & RT_F_GUARD_FILE_MODIFY))
+        return 1;   // off: every delete/rename allowed (as before)
+    char path[PATH_MAX];
+    if (!resolve_parent(host, path, sizeof path))
+        return 1;   // a parent that does not exist: nothing there to lose
+    if (may_modify_path(path)) {
+        rt_log("[file] %s %s", what, path);
+        return 1;
+    }
+    rt_log("[file] REFUSED %s %s (outside the game, save and temp folders)", what, path);
+    return 0;
+}
+
+// RT_F_PATH_ABOVE_WINDIR: a folder above the exe's (the install root when the exe lives in Binaries\Win32). Each
+// level up in win_dir is one "/.." from rt_game_dir, so C:\...\Game\Content resolves next to the real Binaries.
+// Returns 1 with host_path filled when win is under one of the four folders above win_dir.
+static int path_above_game_dir(const char *win, char *host_path, size_t size) {
+    char up[64] = "";
+    size_t parent_length = strlen(rt_game.win_dir);
+    for (int level = 0; level < 4; level++) {
+        while (parent_length > 3 && rt_game.win_dir[parent_length - 1] != '\\' &&
+               rt_game.win_dir[parent_length - 1] != '/')
+            parent_length--;
+        if (parent_length <= 3)
+            break;
+        parent_length--;   // drop the separator: win_dir[0..parent_length) is the parent folder
+        strlcat(up, "/..", sizeof up);
+        if (strncasecmp(win, rt_game.win_dir, parent_length))
+            continue;
+        char after = win[parent_length];
+        if (after == '\\' || after == '/' || !after) {
+            snprintf(host_path, size, "%s%s%s", rt_game_dir, up, win + parent_length);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The game opens files relative to its folder (nativePC\...), and its saves through SHGetFolderPath; drive
 // letters map to the game folder (C:\ -> /) only for absolute paths the game built from GetCurrentDirectory.
 const char *rt_host_path(const char *win, char *out, size_t n) {
@@ -176,7 +275,10 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
         } else if (!strncasecmp(rest, rt_game.docs_dir, docs_dir_length)) {
             snprintf(host_path, sizeof host_path, "%s%s", rt_data_dir, rest + docs_dir_length);
             rest = NULL;
-        } else
+        } else if ((rt_game.features & RT_F_PATH_ABOVE_WINDIR) &&
+                   path_above_game_dir(rest, host_path, sizeof host_path))
+            rest = NULL;
+        else
             rest += 2;   // the drive letter
     }
     if (rest) {

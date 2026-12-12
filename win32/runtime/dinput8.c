@@ -53,21 +53,87 @@ static int key_events_head;
 static int key_events_tail;
 static uint32_t key_sequence;
 static pthread_mutex_t key_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void queue_key_event(uint8_t dik, int down);
 void rt_dinput_key(uint8_t dik, int down) {
     pthread_mutex_lock(&key_mutex);
-    dik_state[dik] = down ? 0x80 : 0;
+    dik_state[dik] = down ? KEY_DOWN : 0;
+    queue_key_event(dik, down);
+    pthread_mutex_unlock(&key_mutex);
+}
+// the user's key, for a game's own code (rt32.h)
+int rt_dinput_key_down(int dik) {
+    return dik >= 0 && dik < 256 && (dik_state[dik] & KEY_DOWN);
+}
+// queues a key event; the caller holds key_mutex
+static void queue_key_event(uint8_t dik, int down) {
     int next_tail = (key_events_tail + 1) & 255;
     if (next_tail != key_events_head) {
-        key_events[key_events_tail] = (KeyEvent){ dik, (uint8_t)(down ? 0x80 : 0), 0, key_sequence++ };
+        key_events[key_events_tail] = (KeyEvent){ dik, (uint8_t)(down ? KEY_DOWN : 0), 0, key_sequence++ };
         key_events_tail = next_tail;
     }
+}
+// a buffered key event that changes no key's state, for a game's own code (rt32.h): a scripted tap
+void rt_dinput_queue_key_event(uint8_t dik, int down) {
+    pthread_mutex_lock(&key_mutex);
+    queue_key_event(dik, down);
     pthread_mutex_unlock(&key_mutex);
+}
+
+// ---- mouse: buffered events (DIDEVICEOBJECTDATA with the DIMOUSESTATE offsets: X 0, Y 4, Z 8, buttons 12..), with
+// RT_F2_DINPUT_MOUSE_BUFFER; Unreal Engine 3 reads the mouse only this way. An event's time field holds its data. ----
+#define MOUSE_EVENTS 1024
+static KeyEvent mouse_events[MOUSE_EVENTS];
+static int mouse_events_head;
+static int mouse_events_tail;
+// RT_TRACE_KEYS=1 also logs mouse buttons (arriving and read by the game); a full queue is always logged
+static int trace_buttons(void) {
+    static int enabled = -1;
+    if (enabled < 0)
+        enabled = getenv("RT_TRACE_KEYS") != NULL;
+    return enabled;
+}
+static void mouse_event(uint32_t offset, uint32_t data) {
+    if (!(rt_game.features2 & RT_F2_DINPUT_MOUSE_BUFFER))
+        return;   // nothing reads the queue (GetDeviceData gives no mouse events)
+    pthread_mutex_lock(&key_mutex);
+    // motion on the same axis as the newest queued event adds to it (a game that reads the mouse through
+    // GetDeviceState drains this queue rarely or never: Fallout: New Vegas); when full, the oldest event goes, so
+    // what is queued is always the latest
+    int last = (mouse_events_tail - 1) & (MOUSE_EVENTS - 1);
+    if (offset < 12 && mouse_events_head != mouse_events_tail && mouse_events[last].dik == offset) {
+        mouse_events[last].time += data;
+        mouse_events[last].seq = key_sequence++;
+    } else {
+        int next_tail = (mouse_events_tail + 1) & (MOUSE_EVENTS - 1);
+        if (next_tail == mouse_events_head)
+            mouse_events_head = (mouse_events_head + 1) & (MOUSE_EVENTS - 1);
+        mouse_events[mouse_events_tail] = (KeyEvent){ (uint8_t)offset, 0, data, key_sequence++ };
+        mouse_events_tail = next_tail;
+    }
+    pthread_mutex_unlock(&key_mutex);
+    if (offset >= 12 && trace_buttons())
+        rt_log("[dinput] mouse button %u %s", offset - 12, data ? "down" : "up");
+}
+void rt_dinput_mouse_move(int dx, int dy) {
+    if (dx)
+        mouse_event(0, (uint32_t)dx);
+    if (dy)
+        mouse_event(4, (uint32_t)dy);
+}
+void rt_dinput_mouse_wheel(int dz) {
+    if (dz)
+        mouse_event(8, (uint32_t)dz);
+}
+void rt_dinput_mouse_button(int button, int down) {
+    if (button >= 0 && button < 8)
+        mouse_event(12u + (uint32_t)button, down ? KEY_DOWN : 0);
 }
 
 typedef struct {
     ComObj base;
     int kind;   // DEV_KEYBOARD or DEV_MOUSE
     int acquired;
+    uint32_t cooperative_level;   // SetCooperativeLevel flags (DISCL_EXCLUSIVE)
     uint32_t data_size;   // from SetDataFormat
     uint32_t buffer;   // DIPROP_BUFFERSIZE
 } DiDev;
@@ -109,14 +175,27 @@ static uint32_t dev_SetProperty(CPU *c, ComObj *self, const ComMethod *m) {
         device->buffer = rd32(M(2) + DIPROPDWORD_DATA);
     return DI_OK;
 }
+// an exclusive mouse hides the system cursor while acquired, as on Windows (RT_F_MOUSE_GRAB)
+#define DISCL_EXCLUSIVE 1
+void rt_cocoa_set_cursor_exclusive(int on);
+static uint32_t dev_SetCooperativeLevel(CPU *c, ComObj *self, const ComMethod *m) {
+    ((DiDev *)self)->cooperative_level = M(2);
+    return DI_OK;
+}
 static uint32_t dev_Acquire(CPU *c, ComObj *self, const ComMethod *m) {
     DiDev *device = (DiDev *)self;
     int was = device->acquired;
     device->acquired = 1;
+    if (device->kind == DEV_MOUSE && (device->cooperative_level & DISCL_EXCLUSIVE) &&
+        (rt_game.features & RT_F_MOUSE_GRAB))
+        rt_cocoa_set_cursor_exclusive(1);
     return was ? DI_NOEFFECT : DI_OK;
 }
 static uint32_t dev_Unacquire(CPU *c, ComObj *self, const ComMethod *m) {
-    ((DiDev *)self)->acquired = 0;
+    DiDev *device = (DiDev *)self;
+    device->acquired = 0;
+    if (device->kind == DEV_MOUSE && (rt_game.features & RT_F_MOUSE_GRAB))
+        rt_cocoa_set_cursor_exclusive(0);
     return DI_OK;
 }
 #define DIMOFS_X 0
@@ -126,6 +205,14 @@ static uint32_t dev_Unacquire(CPU *c, ComObj *self, const ComMethod *m) {
 #define VK_LBUTTON 1
 #define VK_RBUTTON 2
 #define VK_MBUTTON 4
+// a mouse button for GetDeviceState: the user's, as the game's input filter changes it
+static uint8_t mouse_button_state(int vk, int button) {
+    uint8_t state = rt_keys[vk] ? KEY_DOWN : 0;
+    const RtDinputFilter *filter = rt_game.dinput_filter;
+    if (filter && filter->mouse_button)
+        state = filter->mouse_button(button, state);
+    return state;
+}
 static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
     DiDev *device = (DiDev *)self;
     uint32_t size = M(1);
@@ -135,8 +222,13 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
     memset(G2H(state), 0, size);
     if (device->kind == DEV_KEYBOARD) {
         pthread_mutex_lock(&key_mutex);
-        memcpy(G2H(state), dik_state, size < 256 ? size : 256);
+        uint8_t keys[256];
+        memcpy(keys, dik_state, sizeof keys);
+        const RtDinputFilter *filter = rt_game.dinput_filter;
+        if (filter && filter->keyboard_state)
+            filter->keyboard_state(keys);
         pthread_mutex_unlock(&key_mutex);
+        memcpy(G2H(state), keys, size < 256 ? size : 256);
     } else {
         // DIMOUSESTATE / DIMOUSESTATE2: relative axes since the last read, then buttons
         int dx = __atomic_exchange_n(&rt_mouse_dx, 0, __ATOMIC_RELAXED);
@@ -148,11 +240,11 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
             wr32(state + DIMOFS_Z, (uint32_t)dz);
         }
         if (size >= DIMOFS_BUTTON0 + 1)
-            wr8(state + DIMOFS_BUTTON0, rt_keys[VK_LBUTTON] ? KEY_DOWN : 0);
+            wr8(state + DIMOFS_BUTTON0, mouse_button_state(VK_LBUTTON, 0));
         if (size >= DIMOFS_BUTTON0 + 2)
-            wr8(state + DIMOFS_BUTTON0 + 1, rt_keys[VK_RBUTTON] ? KEY_DOWN : 0);
+            wr8(state + DIMOFS_BUTTON0 + 1, mouse_button_state(VK_RBUTTON, 1));
         if (size >= DIMOFS_BUTTON0 + 3)
-            wr8(state + DIMOFS_BUTTON0 + 2, rt_keys[VK_MBUTTON] ? KEY_DOWN : 0);
+            wr8(state + DIMOFS_BUTTON0 + 2, mouse_button_state(VK_MBUTTON, 2));
     }
     return DI_OK;
 }
@@ -163,6 +255,37 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
 #define OBJECTDATA_SEQUENCE 12
 #define OBJECTDATA_APPDATA 16
 #define OBJECTDATA_SIZE_WITH_APPDATA 20
+// the mouse's buffered events: {offset, data, timestamp, sequence[, app data]}
+static uint32_t mouse_device_data(CPU *c, uint32_t object_size, uint32_t objects, uint32_t want, uint32_t flags) {
+    uint32_t got = 0;
+    pthread_mutex_lock(&key_mutex);
+    int index = mouse_events_head;
+    while (index != mouse_events_tail && got < want) {
+        if (objects) {
+            uint32_t entry = objects + got * object_size;
+            const KeyEvent *event = &mouse_events[index];
+            wr32(entry + OBJECTDATA_OFS, event->dik);
+            wr32(entry + OBJECTDATA_DATA, event->time);
+            wr32(entry + OBJECTDATA_TIMESTAMP, 0);
+            wr32(entry + OBJECTDATA_SEQUENCE, event->seq);
+            if (event->dik >= 12 && trace_buttons() && !(flags & DIGDD_PEEK))
+                rt_log("[dinput] game read button %u %s", event->dik - 12, event->time ? "down" : "up");
+            if (object_size >= OBJECTDATA_SIZE_WITH_APPDATA)
+                wr32(entry + OBJECTDATA_APPDATA, 0);
+        }
+        got++;
+        index = (index + 1) & (MOUSE_EVENTS - 1);
+    }
+    if (!objects && !(flags & DIGDD_PEEK) && trace_buttons())   // a flush: what it throws away
+        for (int i = mouse_events_head; i != index; i = (i + 1) & (MOUSE_EVENTS - 1))
+            if (mouse_events[i].dik >= 12)
+                rt_log("[dinput] game flushed button %u %s unread (from 0x%x)", mouse_events[i].dik - 12,
+                       mouse_events[i].time ? "down" : "up", rd32(c->esp));
+    if (!(flags & DIGDD_PEEK))
+        mouse_events_head = index;
+    pthread_mutex_unlock(&key_mutex);
+    return got;
+}
 static uint32_t dev_GetDeviceData(CPU *c, ComObj *self, const ComMethod *m) {
     DiDev *device = (DiDev *)self;
     uint32_t object_size = M(1);
@@ -173,13 +296,22 @@ static uint32_t dev_GetDeviceData(CPU *c, ComObj *self, const ComMethod *m) {
         return DIERR_INVALIDPARAM;
     uint32_t want = rd32(count_addr);
     uint32_t got = 0;
+    if (device->kind == DEV_MOUSE && (rt_game.features2 & RT_F2_DINPUT_MOUSE_BUFFER)) {
+        wr32(count_addr, mouse_device_data(c, object_size, objects, want, flags));
+        return DI_OK;
+    }
     if (device->kind != DEV_KEYBOARD) {
         wr32(count_addr, 0);
         return DI_OK;
     }
+    const RtDinputFilter *filter = rt_game.dinput_filter;
     pthread_mutex_lock(&key_mutex);
     int index = key_events_head;
     while (index != key_events_tail && got < want) {
+        if (filter && filter->key_event_visible && !filter->key_event_visible(key_events[index].dik)) {
+            index = (index + 1) & 255;
+            continue;
+        }
         if (objects) {
             uint32_t entry = objects + got * object_size;
             wr32(entry + OBJECTDATA_OFS, key_events[index].dik);
@@ -248,7 +380,7 @@ static const ComMethod didev_m[] = {
     DEV("GetDeviceData", 5, dev_GetDeviceData),
     DEV("SetDataFormat", 2, dev_SetDataFormat),
     DEV("SetEventNotification", 2, dev_ok),
-    DEV("SetCooperativeLevel", 3, dev_ok),
+    DEV("SetCooperativeLevel", 3, dev_SetCooperativeLevel),
     DEVX("GetObjectInfo", 4, DIERR_UNSUPPORTED),
     DEV("GetDeviceInfo", 2, dev_GetDeviceInfo),
     DEV("RunControlPanel", 3, dev_ok),
@@ -284,6 +416,8 @@ static uint32_t di_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     }
     DiDev *device = calloc(1, sizeof *device);
     device->kind = kind;
+    if (rt_verbose)
+        rt_log("[dinput8] %s device created", kind == DEV_KEYBOARD ? "keyboard" : "mouse");
     wr32(M(2), com_wrap(&device->base, &didev_cls));
     return DI_OK;
 }

@@ -48,6 +48,7 @@ experimental).
 - [The SDK and Recomp Studio](docs/sdk.md): every `recomp` command
 - [How it works](docs/how-it-works.md): the translators, the runtimes and the repository's layout
 - [Porting by hand](docs/porting-by-hand.md): a project without the SDK, and a game's settings
+- [32-bit Windows games](docs/win32.md): the win32 target's build variables, opt-in behaviours and renderer settings
 - [Diagnostics](docs/diagnostics.md): debugging a port, and checking that a change breaks no game
 - [Steam Play](docs/steam-play.md): starting a port from the game's own Steam entry
 - [iOS](docs/ios.md) (experimental) and [Recomp Launcher](docs/recomp-launcher.md)

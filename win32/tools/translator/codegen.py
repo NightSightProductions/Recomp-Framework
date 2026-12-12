@@ -27,6 +27,7 @@ from .ir_target import IrInstructions
 
 PROBES = {}   # guest instruction address -> [C run before it] (from --probes FILE: "addr C code" lines; debugging)
 PATCHES = {}  # guest instruction address -> C replacing its translation (from --patches FILE: "addr C code" lines)
+EH_PROLOGUE_BYTES = 24   # where a function with catch blocks pushes its EH handler stub
 CALL_PATCH = "@call "   # a patch "@call N_name": the instruction becomes a call of the host native N_name
 
 IGNORED = ("nop", "pause", "lfence", "sfence", "mfence", "wait", "fwait", "endbr32", "clflush")
@@ -120,7 +121,11 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
 
     def gen(self):
         self.find_labels()
-        self.lines.append("void F_%x(CPU *c) {" % self.addr)
+        has_catch_blocks = self.has_catch_blocks()
+        if has_catch_blocks:
+            self.lines.append("static void B_%x(CPU *c) {" % self.addr)
+        else:
+            self.lines.append("void F_%x(CPU *c) {" % self.addr)
         self.lines.append("    uint32_t cf = 0, zf = 0, sf = 0, of = 0, pr = 0, df = 0;"
                           " (void)cf; (void)zf; (void)sf; (void)of; (void)pr; (void)df;")
         self.lines.append("    c->fn = 0x%xu;" % self.addr)
@@ -152,7 +157,28 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
         text = "\n".join(self.lines)
         text = plain_stack_accesses(text)
         text = const_loads(self.pe, text)
-        return cache_registers(text)
+        text = cache_registers(text)
+        if has_catch_blocks:
+            text += self.catch_frame()
+        return text
+
+    def has_catch_blocks(self):
+        """--cxx-eh: whether the function's prologue pushes the EH handler stub of a function with catch blocks."""
+        prologue_end = self.addr + EH_PROLOGUE_BYTES
+        for instruction in self.instructions:
+            if not self.addr <= instruction.address < prologue_end or instruction.mnemonic != "push":
+                continue
+            op = instruction.operands[0]
+            if op.type == X.X86_OP_IMM and (op.imm & ADDRESS_MASK) in self.tr.eh_stubs:
+                return True
+        return False
+
+    def catch_frame(self):
+        """F_<address> for a function with catch blocks: the body B_<address> runs under a setjmp frame. When the
+        runtime catches an exception for it (crt.c _CxxThrowException), it longjmps here with the guest registers set
+        for the continuation after the catch block, a function of its own that runs to this function's ret."""
+        return ("\nvoid F_%x(CPU *c) { RtEh f; f.prev = rt_eh_top; f.esp = c->esp; rt_eh_top = &f;"
+                " if (_setjmp(f.jb)) call_ind(c, f.cont); else B_%x(c); rt_eh_top = f.prev; }" % (self.addr, self.addr))
 
     # ---------------- instructions ----------------
 
@@ -298,7 +324,7 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
             self.emit("{ uint32_t t = %s; switch (t) { %s default: call_ind(c, t); return; } }"
                       % (self.read(op, 4), cases))
             return
-        slot = self.import_slot(op)
+        slot = self.shim_import_slot(op)
         if slot is not None:
             # a tail call to an import: the shim's return is this function's
             self.emit("I_%s(c); C.esp += 4; return;" % self.use_import(slot))

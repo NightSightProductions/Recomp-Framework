@@ -15,6 +15,10 @@
 //   W  HWND (opaque: the guest's handle is the host WSI's window id)
 //   n  ignored pointer (pSharedHandle, RGNDATA*): passed as NULL
 //   P  D3DPRESENT_PARAMETERS* (converted both ways)
+//
+// Backends: d3d9_metal.cpp (Direct3D 9 straight on Metal: no Vulkan), or DXVK, loaded by d3d9_dxvk.cpp in builds that
+// have it (D3D9_BACKEND=dxvk: DXVK unless RT_D3D9=metal). The bridge itself depends on no backend. A backend whose
+// locks return memory inside the guest window (d3d9_metal) is handed to the game as is: no staging copies.
 #include <windows.h>
 #include <d3d9.h>
 #include <dlfcn.h>
@@ -24,7 +28,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "native/wsi/native_host.h"
 extern "C" {
 #include "com32.h"
 }
@@ -443,6 +446,10 @@ uint32_t m_GetAvailableTextureMem(CPU *c, ComObj *self, const ComMethod *m) {
 }
 
 // ---- locks: guest staging memory ----
+// memory a backend locked that already is in the guest window: the game gets it directly (no staging, no record)
+bool in_guest(const void *pointer) {
+    return pointer && (uintptr_t)pointer - (uintptr_t)G2H(0) < (1ull << 32);
+}
 uint32_t buffer_info(Wrap *wrapper) {
     if (wrapper->cls == 'B') {
         D3DVERTEXBUFFER_DESC desc = {};
@@ -470,6 +477,10 @@ uint32_t m_BufLock(CPU *c, ComObj *self, const ComMethod *m) {
             : static_cast<IDirect3DIndexBuffer9 *>((void *)wrapper->host)->Lock(offset, size, &host_pointer, flags);
     if (FAILED(hr))
         return (uint32_t)hr;
+    if (in_guest(host_pointer)) {
+        wr32(guest_pointer_out, H2G(host_pointer));
+        return 0;
+    }
     if (!wrapper->staging)
         wrapper->staging = gmalloc(wrapper->size ? wrapper->size : 16);
     if (offset > wrapper->size)
@@ -580,6 +591,11 @@ uint32_t lock_2d(Wrap *wrapper, uint32_t level, uint32_t face, uint32_t guest_lo
     }
     if (FAILED(hr))
         return (uint32_t)hr;
+    if (in_guest(host_locked.pBits)) {
+        wr32(guest_locked_rect, (uint32_t)host_locked.Pitch);
+        wr32(guest_locked_rect + 4, H2G(host_locked.pBits));
+        return 0;
+    }
     uint32_t width = desc.Width;
     uint32_t height = desc.Height;
     if (rect) {
@@ -913,131 +929,32 @@ const ComClass *class_for(char cls) {
     }
 }
 
-// ---------------- backend loading and the host WSI ----------------
-extern "C" {
-int rt_cocoa_refresh_hz(void);
-int rt_cocoa_set_fullscreen(uint32_t hwnd, int on);
-void *rt_window_layer(uint32_t hwnd);
-void rt_window_size(uint32_t hwnd, int *w, int *h);
-void rt_cocoa_screen_size(int *w, int *h);
-}
-void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) {
-    int window_width = 0;
-    int window_height = 0;
-    rt_window_size((uint32_t)(uintptr_t)hwnd, &window_width, &window_height);
-    *w = (uint32_t)window_width;
-    *h = (uint32_t)window_height;
-}
-void *wsi_layer(void *hwnd) {
-    return rt_window_layer((uint32_t)(uintptr_t)hwnd);
-}
-int wsi_is_window(void *hwnd) {
-    return rt_window_layer((uint32_t)(uintptr_t)hwnd) != nullptr;
-}
-int wsi_fullscreen(void *hwnd, int on) {
-    return rt_cocoa_set_fullscreen((uint32_t)(uintptr_t)hwnd, on);
-}
-void wsi_display(uint32_t *w, uint32_t *h, uint32_t *mhz) {
-    int screen_width;
-    int screen_height;
-    rt_cocoa_screen_size(&screen_width, &screen_height);
-    *w = (uint32_t)screen_width;
-    *h = (uint32_t)screen_height;
-    *mhz = (uint32_t)rt_cocoa_refresh_hz() * 1000;
-}
-
-typedef IDirect3D9 *(WINAPI *PFN_Create9)(UINT);
-
-bool readable(const std::string &path) {
-    return access(path.c_str(), R_OK) == 0;
-}
-
-// The Vulkan driver: KosmicKrisp built by `make kosmickrisp` (<exe dir>/kosmickrisp in a dev build; in an app
-// bundle the ICD json is in Contents/Resources/kosmickrisp and the driver + loader in Contents/Frameworks/kosmickrisp).
-// VK_DRIVER_FILES / VK_ICD_FILENAMES set by the user win.
-void setup_vulkan() {
-    std::string exe = rt_exe_dir;
-    const char *vars[] = { "VK_DRIVER_FILES", "VK_ICD_FILENAMES" };
-    bool user_icd = getenv(vars[0]) || getenv(vars[1]);
-    struct {
-        std::string icd, loader;
-    } layouts[] = {
-        { exe + "/kosmickrisp/kosmickrisp_icd.json", exe + "/kosmickrisp/libvulkan.1.dylib" },
-        { exe + "/../Resources/kosmickrisp/kosmickrisp_icd.json",
-          exe + "/../Frameworks/kosmickrisp/libvulkan.1.dylib" },
-    };
-    for (auto &layout : layouts) {
-        if (!readable(layout.icd))
-            continue;
-        if (!user_icd)
-            setenv("VK_DRIVER_FILES", layout.icd.c_str(), 1);
-        if (readable(layout.loader))
-            setenv("DXVK_VULKAN_LOADER", layout.loader.c_str(), 0);
-        rt_log("[d3d9] Vulkan driver: %s", user_icd ? getenv(getenv(vars[0]) ? vars[0] : vars[1]) : layout.icd.c_str());
-        return;
-    }
-    if (!user_icd)
-        rt_log("[d3d9] no bundled KosmicKrisp (make kosmickrisp); using the system's Vulkan drivers");
-}
-
-PFN_Create9 load_backend() {
-    static PFN_Create9 create;
-    if (create)
-        return create;
-    setup_vulkan();
-    // DXVK's logs and caches go to the app's data folder, never the game's (the working directory)
-    std::string logs = std::string(rt_data_dir) + "/dxvk";
-    mkdir(logs.c_str(), 0755);
-    setenv("DXVK_LOG_PATH", logs.c_str(), 0);
-    setenv("DXVK_SHADER_CACHE_PATH", logs.c_str(), 0);
-    setenv("DXVK_STATE_CACHE_PATH", logs.c_str(), 0);
-    setenv("DXVK_FRAME_RATE", "0", 0);   // no built-in limiter: CAMetalLayer's vsync paces the frames
-    // RT_D3D9_LIBRARY=path: the d3d9 implementation to load instead of the app's DXVK
-    const char *path = getenv("RT_D3D9_LIBRARY");
-    std::vector<std::string> tries;
-    if (path)
-        tries.push_back(path);
-    tries.push_back(std::string(rt_exe_dir) + "/../Frameworks/libdxvk_d3d9.dylib");
-    tries.push_back(std::string(rt_exe_dir) + "/dxvk/libdxvk_d3d9.dylib");
-    tries.push_back("libdxvk_d3d9.dylib");
-    void *lib = nullptr;
-    for (auto &candidate : tries)
-        if ((lib = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL))) {
-            rt_log("[d3d9] backend: %s", candidate.c_str());
-            break;
-        }
-    if (!lib) {
-        rt_log("[d3d9] no d3d9 backend found (set RT_D3D9_LIBRARY): %s", dlerror());
-        return nullptr;
-    }
-    auto set_callbacks =
-        reinterpret_cast<void (*)(const DxvkHostWsiCallbacks *)>(dlsym(lib, "dxvk_host_wsi_set_callbacks"));
-    if (set_callbacks) {
-        static DxvkHostWsiCallbacks callbacks = {};
-        callbacks.version = 1;
-        callbacks.get_window_size = wsi_size;
-        callbacks.get_metal_layer = wsi_layer;
-        callbacks.is_window = wsi_is_window;
-        callbacks.get_display = wsi_display;
-        callbacks.set_fullscreen = wsi_fullscreen;
-        set_callbacks(&callbacks);
-        setenv("DXVK_WSI_DRIVER", "Host", 0);
-    }
-    create = reinterpret_cast<PFN_Create9>(dlsym(lib, "Direct3DCreate9"));
-    return create;
-}
-
 }   // namespace
 
 extern "C" {
 extern char rt_exe_dir[1024];
+IDirect3D9 *d3d9_metal_create(UINT);
+int d3d9_metal_wanted(void);
+
+// d3d9_dxvk.cpp, only in a build with the DXVK backend (win32.mk D3D9_BACKEND=dxvk), replaces these weak defaults:
+// without it, Metal is the backend. (Defaults rather than weak references: Mach-O can't link an undefined weak one.)
+__attribute__((weak)) int d3d9_dxvk_linked(void) {
+    return 0;
+}
+__attribute__((weak)) IDirect3D9 *d3d9_dxvk_create(UINT) {
+    return nullptr;
+}
 
 SHIM(d3d9_Direct3DCreate9, 1) {
-    PFN_Create9 create = load_backend();
-    if (!create)
+    if (!d3d9_dxvk_linked() || d3d9_metal_wanted()) {
+        IDirect3D9 *d3d = d3d9_metal_create(ARG(0));
+        rt_log("[d3d9] Direct3DCreate9(%u) -> %p (Metal)", ARG(0), (void *)d3d);
+        return wrap(d3d, '3');
+    }
+    IDirect3D9 *d3d = d3d9_dxvk_create(ARG(0));
+    if (!d3d)
         return 0;
-    IDirect3D9 *d3d = create(ARG(0));
-    rt_log("[d3d9] Direct3DCreate9(%u) -> %p", ARG(0), (void *)d3d);
+    rt_log("[d3d9] Direct3DCreate9(%u) -> %p (DXVK)", ARG(0), (void *)d3d);
     return wrap(d3d, '3');
 }
 SHIM(d3d9_D3DPERF_GetStatus, 0) {

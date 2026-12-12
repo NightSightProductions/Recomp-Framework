@@ -21,3 +21,7 @@ int host_core_ticks(uint64_t *busy, uint64_t *total, int max);
 // The first mapping of the process's memory that ends after *address: sets *address and *size to its range and
 // *protection to its PROT_* bits. Returns 0 when there is none.
 int host_next_mapping(uint64_t *address, uint64_t *size, int *protection);
+
+// Runs a command line with the system's shell (/bin/sh -c on macOS) and waits for it to end. Returns its exit status,
+// or -1 when it couldn't be started or didn't exit normally (or the host can't start programs, as on iOS).
+int host_run_shell(const char *command);

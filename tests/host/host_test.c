@@ -19,6 +19,9 @@
 #include "host/timer.h"
 #include "host/wait.h"
 #include "host/window.h"
+#if !defined(HOST_SDL3) && !defined(HOST_IOS)
+#include "host/screen.h"   // macOS only so far
+#endif
 #ifdef HOST_SDL3
 #include <SDL3/SDL.h>
 #include "host/sdl3/keys.h"
@@ -592,6 +595,68 @@ static void test_close_events(SDL_WindowID window, Seen *seen) {
 }
 #endif
 
+#if !defined(HOST_SDL3) && !defined(HOST_IOS)
+// host/screen.h on a hidden window: nothing here shows it, changes a display's mode or covers a screen
+static void test_screen(HostWindow *window) {
+    HostScreen screens[16];
+    int count = host_screens(screens, 16);
+    expect(count > 0 && screens[0].id != 0 && screens[0].backing_width > 0 && screens[0].backing_scale >= 1,
+           "the screens are listed with their size in pixels");
+    uint32_t display = host_window_display(window);
+    int listed = 0;
+    for (int i = 0; i < count; i++)
+        listed |= screens[i].id == display;
+    expect(display != 0 && listed, "the window's display is one of them");
+    int panel_width;
+    int panel_height;
+    if (host_display_panel_pixels(display, &panel_width, &panel_height))
+        printf("        panel: %dx%d pixels\n", panel_width, panel_height);
+
+    host_window_set_top_left(window, 150, 170);
+    double left;
+    double top;
+    host_window_top_left(window, &left, &top);
+    expect(fabs(left - 150) < 1 && fabs(top - 170) < 1, "the window's top left is set and read back");
+
+    double content_width;
+    double content_height;
+    host_window_content_points(window, &content_width, &content_height);
+    double fitted_width = content_width * 100;
+    double fitted_height = content_height * 100;
+    host_window_fit_size(window, display, &fitted_width, &fitted_height);
+    double aspect = content_width / content_height;
+    expect(fitted_width < content_width * 100 && fabs(fitted_width / fitted_height - aspect) < 0.01,
+           "a content size larger than the screen is scaled down to fit, its aspect kept");
+
+    host_window_center_on(window, display);
+    double middle_x;
+    double middle_y;
+    host_window_content_middle(window, &middle_x, &middle_y);
+    HostScreen *screen = &screens[0];
+    for (int i = 0; i < count; i++)
+        if (screens[i].id == display)
+            screen = &screens[i];
+    double screen_width = screen->backing_width / screen->backing_scale;
+    host_window_top_left(window, &left, &top);
+    expect(left >= 0 && left + content_width / 2 < screen_width, "centred, the window is on its display");
+    host_window_keep_title_bar_reachable(window);
+    double kept_left;
+    double kept_top;
+    host_window_top_left(window, &kept_left, &kept_top);
+    expect(fabs(kept_left - left) < 1 && fabs(kept_top - top) < 1, "a centred title bar is left where it is");
+
+    expect(host_window_backing_scale(window) >= 1, "the window knows its screen's pixels per point");
+    expect(!host_window_is_key(window) && !host_window_on_screen(window), "the hidden window isn't key or on screen");
+    expect(host_event_scroll_phase() == HOST_SCROLL_NONE && !host_event_is_left_drag(), "no event is being handled");
+    double x_fraction;
+    double y_fraction;
+    expect(!host_event_position(window, &x_fraction, &y_fraction), "so there is no event position either");
+    char frontmost[128];
+    host_frontmost_app_name(frontmost, sizeof frontmost);
+    expect(frontmost[0] != 0, "the app in front has a name");
+}
+#endif
+
 static void test_windows(void) {
     printf("windows\n");
     static Seen seen;
@@ -638,6 +703,9 @@ static void test_windows(void) {
     host_cursor_position(&cursor_x, &cursor_y);
 
     test_ui_thread(window);
+#if !defined(HOST_SDL3) && !defined(HOST_IOS)
+    test_screen(window);
+#endif
 #ifdef HOST_IOS
     // the test app shows nothing else, so its window may be shown
     host_window_show(window, 1, 1);
