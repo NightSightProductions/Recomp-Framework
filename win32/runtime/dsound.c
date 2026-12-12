@@ -1,14 +1,14 @@
-// DirectSound 8 (dsound.dll, CLSID_DirectSound8) for 32-bit guests, on CoreAudio.
+// DirectSound 8 (dsound.dll, CLSID_DirectSound8) for 32-bit guests, on the host's sound output (host/audio.h).
 //
 // What middleware such as Wwise uses: one primary buffer (format only) and secondary buffers, usually a single
 // looping one it keeps filling ahead of the play cursor (Lock / Unlock, GetCurrentPosition). A buffer's data lives
-// in guest memory; the CoreAudio render callback reads it directly, resamples to the device rate (linear), applies
+// in guest memory; the host stream's render callback reads it directly, resamples to the device rate (linear), applies
 // volume, pan and simple 3D (distance rolloff and left/right from the listener) and mixes every playing buffer to
 // stereo (5.1 / 7.1 folded down). No effects, no notifications, no Doppler.
 // Formats: PCM 8/16/24/32-bit and IEEE float (WAVEFORMATEX / EXTENSIBLE).
 #include "com32.h"
 #include <math.h>
-#include <AudioToolbox/AudioToolbox.h>
+#include "host/audio.h"
 
 #define DS_OK 0
 #define DSERR_INVALIDPARAM 0x80070057u
@@ -84,8 +84,8 @@ static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER;   // the buffer list and
 static Buffer **bufs;   // live buffers (grows: FNV keeps thousands)
 static int nbufs;
 static int cap_bufs;
-static AudioComponentInstance unit;
-static int unit_started;
+static HostAudioStream *stream;
+static int output_started;   // tried once, on the first Play; a failure is logged and not tried again
 
 // one sample of a frame as a float in -1..1
 static inline float sample(const Buffer *b, uint64_t frame, uint32_t ch) {
@@ -175,7 +175,7 @@ static void apply_3d(const Buffer *b, float *gl, float *gr, float *pan) {
 }
 
 // Adds one playing buffer to the stereo mix `o` (n frames) and moves its play cursor. Under dmu.
-static void mix_buffer(Buffer *b, float *o, UInt32 n) {
+static void mix_buffer(Buffer *b, float *o, uint32_t n) {
     uint64_t frames = b->bytes / b->block_align;
     if (!frames)
         return;
@@ -193,7 +193,7 @@ static void mix_buffer(Buffer *b, float *o, UInt32 n) {
         gl *= 1 - pan;
     else
         gr *= 1 + pan;
-    for (UInt32 k = 0; k < n; k++) {
+    for (uint32_t k = 0; k < n; k++) {
         uint64_t f0 = (uint64_t)b->pos;
         double t = b->pos - (double)f0;   // between frame f0 and the next
         if (f0 >= frames) {
@@ -215,9 +215,10 @@ static void mix_buffer(Buffer *b, float *o, UInt32 n) {
     }
 }
 
-static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n,
-                       AudioBufferList *io) {
-    float *o = io->mBuffers[0].mData;
+// the stream's render callback, on the host's audio thread: n interleaved stereo frames
+static void render(void *context, float *const *channels, uint32_t n) {
+    (void)context;
+    float *o = channels[0];
     memset(o, 0, n * 2 * sizeof(float));
     pthread_mutex_lock(&dmu);
     for (int i = 0; i < nbufs; i++) {
@@ -227,29 +228,21 @@ static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTim
         mix_buffer(b, o, n);
     }
     pthread_mutex_unlock(&dmu);
-    for (UInt32 k = 0; k < n * 2; k++)   // clipped to full scale
+    for (uint32_t k = 0; k < n * 2; k++)   // clipped to full scale
         o[k] = o[k] > 1 ? 1 : o[k] < -1 ? -1 : o[k];
-    return noErr;
 }
 
 // the output starts with the first Play
 static void start_output(void) {
-    if (unit_started)
+    if (output_started)
         return;
-    unit_started = 1;
-    AudioComponentDescription d = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
-                                   kAudioUnitManufacturer_Apple, 0, 0};
-    AudioComponent comp = AudioComponentFindNext(NULL, &d);
-    if (!comp || AudioComponentInstanceNew(comp, &unit)) {
+    output_started = 1;
+    stream = host_audio_stream_open(OUT_RATE, HOST_AUDIO_INTERLEAVED, render, NULL);
+    if (!stream) {
         rt_log("[dsound] no audio output device");
         return;
     }
-    AudioStreamBasicDescription f = {
-        OUT_RATE, kAudioFormatLinearPCM, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 8, 1, 8, 2, 32, 0};
-    AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
-    AURenderCallbackStruct cb = {render, NULL};
-    AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
-    if (AudioUnitInitialize(unit) != noErr || AudioOutputUnitStart(unit) != noErr)
+    if (!host_audio_stream_start(stream))
         rt_log("[dsound] can't start the audio output");
 }
 
@@ -1023,7 +1016,7 @@ uint32_t rt_dsound_create(void) {
     Device *d = calloc(1, sizeof *d);
     d->speaker_config = DSSPEAKER_STEREO;
     uint32_t g = com_wrap(&d->base, &device_cls);
-    rt_log("[dsound] DirectSound device -> 0x%x (CoreAudio, stereo %d Hz)", g, OUT_RATE);
+    rt_log("[dsound] DirectSound device -> 0x%x (stereo %d Hz)", g, OUT_RATE);
     return g;
 }
 
