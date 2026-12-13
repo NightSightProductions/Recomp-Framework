@@ -480,9 +480,24 @@ static void load_module_file(const RtModule *m, int fd) {
     }
     rt_log("[rt] module %s at 0x%x (%d functions, %u relocations)", m->name, m->base, m->nfuncs, n);
 }
+// Opens a module the game names without a folder: from the game's folder, else from where the app ships its modules
+// (its Resources, or next to the binary). `host` gets the last path tried. Returns the file, or -1.
+static int open_shipped_module(const char *name, char *host, size_t host_size) {
+    char resources[1100];
+    snprintf(resources, sizeof resources, "%s/../Resources", rt_exe_dir);
+    const char *folders[3] = { rt_game_dir, resources, rt_exe_dir };
+    int fd = -1;
+    for (int k = 0; k < 3 && fd < 0; k++) {
+        snprintf(host, host_size, "%s/%s", folders[k], name);
+        fd = open(host, O_RDONLY);
+    }
+    return fd;
+}
+// A module loaded at startup. A game's own DLLs are in its folder; a DLL the port supplies (a library it builds and
+// translates with the game) is in the app's Resources.
 static void load_module(const RtModule *m) {
-    char p[1300]; snprintf(p, sizeof p, "%s/%s", rt_game_dir, m->name);
-    int fd = open(p, O_RDONLY);
+    char p[1300];
+    int fd = open_shipped_module(m->name, p, sizeof p);
     if (fd < 0) rt_fatal("can't open the DLL %s: %s", p, strerror(errno));
     gvm_reserve(m->base, m->base + m->size);
     load_module_file(m, fd);
@@ -594,14 +609,7 @@ uint32_t rt_module_load(CPU *c, const char *windows_path) {
         snprintf(found_path, sizeof found_path, "%s", windows_path);
         fd = open(rt_host_path(found_path, host, sizeof host), O_RDONLY);
     } else {
-        const char *folders[3] = { rt_game_dir, NULL, rt_exe_dir };
-        char resources[1100];
-        snprintf(resources, sizeof resources, "%s/../Resources", rt_exe_dir);
-        folders[1] = resources;
-        for (int k = 0; k < 3 && fd < 0; k++) {
-            snprintf(host, sizeof host, "%s/%s", folders[k], m->name);
-            fd = open(host, O_RDONLY);
-        }
+        fd = open_shipped_module(m->name, host, sizeof host);
         if (fd < 0) {
             snprintf(found_path, sizeof found_path, "%s\\%s", rt_current_directory(), windows_path);
             fd = open(rt_host_path(found_path, host, sizeof host), O_RDONLY);
