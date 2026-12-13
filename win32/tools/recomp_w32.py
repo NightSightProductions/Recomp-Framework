@@ -34,6 +34,9 @@ usage: recomp_w32.py ORIG.exe OUTDIR [options]
                    to targets outside the image through call_ind.
   --cxx-eh         MSVC C++ exception handling: funclets and catch handlers become function starts, and functions
                    with catch blocks run under a setjmp frame (the runtime's _CxxThrowException needs RT_F_CXX_EH)
+  --table-memory-bounds
+                   a jump table's bound check may compare the memory its index is loaded from (GCC: the check
+                   hoisted above the prologue); see translator/options.py
   --jobs N         worker processes (default: one per CPU)
   --only ADDR,...  translate only these functions (hex), for debugging
 
@@ -244,6 +247,7 @@ def read_options():
     if option("--funcs"):
         read_known_functions(option("--funcs"))
     options.DISCOVER2 = "--discover2" in sys.argv
+    options.TABLE_MEMORY_BOUNDS = "--table-memory-bounds" in sys.argv
     options.CXX_EH = "--cxx-eh" in sys.argv
     options.OUTSIDE_IND = options.DISCOVER2 or bool(option("--module")) or bool(option("--code-patch"))
 

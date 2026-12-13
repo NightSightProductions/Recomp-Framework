@@ -58,6 +58,11 @@ CSHIM(crt__register_onexit_function) {
     add_atexit(ARG(1));
     return 0;
 }
+// A DLL's CRT runs its onexit table when it detaches. _register_onexit_function put those functions on the process's
+// atexit list instead, which runs them at exit, so there is nothing left in the table to run here.
+CSHIM(crt__execute_onexit_table) {
+    return 0;
+}
 CSHIM(crt__crt_atexit) {
     add_atexit(ARG(0));
     return 0;
@@ -1511,7 +1516,7 @@ CSHIM(crt__fstat64i32) {
 // The folders above the game's own and its save folder exist on a PC (C:\Users\Player, above
 // C:\Users\Player\Documents), though nothing on the Mac stands for them: making one fails as for any folder that
 // exists, so a game that makes a path one folder at a time goes on to the folders it owns
-static int is_folder_above_mapped(const char *windows_path) {
+int rt_is_folder_above_mapped(const char *windows_path) {
     const char *mapped[2] = { rt_game.docs_dir, rt_game.win_dir };
     size_t length = strlen(windows_path);
     while (length && (windows_path[length - 1] == '\\' || windows_path[length - 1] == '/'))
@@ -1534,7 +1539,7 @@ CSHIM(crt__wchdir) {
     char path[1024];
     char host[2048];
     w_to_utf8(WSTR(0), path, sizeof path);
-    if (is_folder_above_mapped(path))
+    if (rt_is_folder_above_mapped(path))
         return 0;
     if (!chdir(rt_host_path(path, host, sizeof host)))
         return 0;
@@ -1545,7 +1550,7 @@ CSHIM(crt__wmkdir) {
     char path[1024];
     char host[2048];
     w_to_utf8(WSTR(0), path, sizeof path);
-    if (is_folder_above_mapped(path)) {
+    if (rt_is_folder_above_mapped(path)) {
         set_crt_errno(c, CRT_EEXIST);
         return 0xFFFFFFFFu;
     }
@@ -1711,8 +1716,29 @@ CSHIM(crt__itoa_s) {   // (value, buf, size, radix)
     wr8(ARG(1) + (uint32_t)length, 0);
     return 0;
 }
+// The game sees an empty environment. For debugging the Wine DLLs translated as modules, RT_GUEST_WINEDEBUG=<spec>
+// hands them WINEDEBUG=<spec> (and VKD3D_SHADER_DEBUG / VKD3D_DEBUG from RT_GUEST_VKD3D_DEBUG): their debug channels
+// read it through getenv
 CSHIM(crt_getenv) {
-    return 0;   // the game sees an empty environment
+    static const struct { const char *name, *host_setting; } passed[] = {
+        { "WINEDEBUG", "RT_GUEST_WINEDEBUG" },
+        { "VKD3D_SHADER_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
+        { "VKD3D_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
+    };
+    static uint32_t copies[sizeof passed / sizeof passed[0]];
+    for (size_t k = 0; k < sizeof passed / sizeof passed[0]; k++) {
+        if (strcmp(STR(0), passed[k].name))
+            continue;
+        const char *value = getenv(passed[k].host_setting);
+        if (!value)
+            return 0;
+        if (!copies[k]) {
+            copies[k] = gmalloc((uint32_t)strlen(value) + 1);
+            memcpy(G2H(copies[k]), value, strlen(value) + 1);
+        }
+        return copies[k];
+    }
+    return 0;
 }
 CSHIM(crt_getenv_s) {
     if (ARG(0))
@@ -2981,4 +3007,644 @@ CSHIM(crt__itow) {
     }
     utf8_to_w(text, (uint16_t *)G2H(ARG(1)), 40);
     return ARG(1);
+}
+
+// ---------------- UCRT stdio streams and multibyte conversion (the C locale) ----------------
+// __acrt_iob_func(index): the UCRT's stdin, stdout and stderr, as pointers into the same FILE[3] __iob_func gives
+// (host_file maps them to the host's streams)
+CSHIM(crt___acrt_iob_func) {
+    if (!iob)
+        iob = gcalloc(3, 32);
+    return ARG(0) < 3 ? iob + 32 * ARG(0) : 0;
+}
+// In the C locale a byte is the character of the same value, and a wide character above 0xFF has no byte.
+#define CRT_EILSEQ 42
+#define MB_INCOMPLETE 0xFFFFFFFEu   // (size_t)-2: n was 0
+#define MB_INVALID 0xFFFFFFFFu   // (size_t)-1
+// mbrtowc(wchar_t *wide, const char *bytes, size_t n, mbstate_t *state)
+CSHIM(crt_mbrtowc) {
+    uint32_t wide = ARG(0), bytes = ARG(1), n = ARG(2);
+    if (!bytes)
+        return 0;
+    if (!n)
+        return MB_INCOMPLETE;
+    uint8_t byte = rd8(bytes);
+    if (wide)
+        wr16(wide, byte);
+    return byte ? 1 : 0;
+}
+// wcrtomb(char *bytes, wchar_t wide, mbstate_t *state)
+CSHIM(crt_wcrtomb) {
+    uint32_t bytes = ARG(0);
+    uint16_t wide = (uint16_t)ARG(1);
+    if (!bytes)
+        return 1;
+    if (wide > 0xFF) {
+        set_crt_errno(c, CRT_EILSEQ);
+        return MB_INVALID;
+    }
+    wr8(bytes, (uint8_t)wide);
+    return 1;
+}
+// Windows' character classes (ctype.h), which wctype returns and iswctype tests
+#define CT_UPPER 0x1
+#define CT_LOWER 0x2
+#define CT_DIGIT 0x4
+#define CT_SPACE 0x8
+#define CT_PUNCT 0x10
+#define CT_CONTROL 0x20
+#define CT_BLANK 0x40
+#define CT_HEX 0x80
+#define CT_ALPHA (0x100 | CT_UPPER | CT_LOWER)
+// wctype(const char *name)
+CSHIM(crt_wctype) {
+    static const struct { const char *name; uint16_t mask; } classes[] = {
+        { "alnum", CT_ALPHA | CT_DIGIT }, { "alpha", CT_ALPHA }, { "blank", CT_BLANK }, { "cntrl", CT_CONTROL },
+        { "digit", CT_DIGIT }, { "graph", CT_PUNCT | CT_ALPHA | CT_DIGIT }, { "lower", CT_LOWER },
+        { "print", CT_BLANK | CT_PUNCT | CT_ALPHA | CT_DIGIT }, { "punct", CT_PUNCT }, { "space", CT_SPACE },
+        { "upper", CT_UPPER }, { "xdigit", CT_HEX },
+    };
+    const char *name = ARG(0) ? (const char *)G2H(ARG(0)) : "";
+    for (size_t i = 0; i < sizeof classes / sizeof classes[0]; i++)
+        if (!strcmp(name, classes[i].name))
+            return classes[i].mask;
+    return 0;
+}
+// iswctype(wint_t character, wctype_t mask): the character's classes in the C locale (ASCII), masked
+CSHIM(crt_iswctype) {
+    uint32_t character = ARG(0) & 0xFFFF, mask = ARG(1) & 0xFFFF;
+    if (character > 0x7F)
+        return 0;
+    uint32_t classes = 0;
+    if (isupper((int)character)) classes |= CT_UPPER | 0x100;
+    if (islower((int)character)) classes |= CT_LOWER | 0x100;
+    if (isdigit((int)character)) classes |= CT_DIGIT;
+    if (isspace((int)character)) classes |= CT_SPACE;
+    if (ispunct((int)character)) classes |= CT_PUNCT;
+    if (iscntrl((int)character)) classes |= CT_CONTROL;
+    if (character == ' ' || character == '\t') classes |= CT_BLANK;
+    if (isxdigit((int)character)) classes |= CT_HEX;
+    return classes & mask;
+}
+
+// ---------------- batch 4 (BioShock Remastered, Visual C++ 2015, and Wine's msvcp140.dll) ----------------
+// vcruntime: std::exception's string ({ const char *what; bool do_free; }), and the C++ runtime's queries
+CSHIM(crt___std_exception_copy) {   // (from, to)
+    uint32_t from = ARG(0), to = ARG(1);
+    uint32_t what = rd32(from);
+    int owned = rd8(from + 4) && what;
+    wr32(to, owned ? gstrdup(G2H(what)) : what);
+    wr8(to + 4, (uint8_t)owned);
+    return 0;
+}
+CSHIM(crt___std_exception_destroy) {   // (data)
+    if (rd8(ARG(0) + 4))
+        gfree(rd32(ARG(0)));
+    wr32(ARG(0), 0);
+    wr8(ARG(0) + 4, 0);
+    return 0;
+}
+CSHIM(crt___std_terminate) {
+    rt_fatal("std::terminate() called by the game (from 0x%x)", rd32(c->esp));
+}
+CSHIM(crt__invalid_parameter_noinfo_noreturn) {
+    rt_fatal("_invalid_parameter_noinfo_noreturn() called by the game (from 0x%x)", rd32(c->esp));
+}
+CSHIM(crt___std_type_info_destroy_list) {   // the names type_info::name() made, freed at exit: kept
+    return 0;
+}
+CSHIM(crt___processing_throw) {   // int *: how many exceptions are being thrown right now (none tracked)
+    static uint32_t count;
+    if (!count)
+        count = gcalloc(1, 4);
+    return count;
+}
+CSHIM(crt__set_se_translator) {   // the previous translator: none (structured exceptions aren't translated)
+    return 0;
+}
+CSHIM(crt__seh_filter_dll) {   // EXCEPTION_CONTINUE_SEARCH
+    return 0;
+}
+CSHIM(crt__crt_at_quick_exit) {
+    return 0;
+}
+CSHIM(crt__callnewh) {   // no new handler installed: operator new reports the failure
+    return 0;
+}
+CSHIM(crt__heapchk) {   // _HEAPOK
+    return (uint32_t)-2;
+}
+// heap
+CSHIM(crt__aligned_realloc) {   // (block, size, alignment): a new aligned block with the old contents
+    uint32_t block = ARG(0), size = ARG(1);
+    uint32_t alignment = ARG(2) < 4 ? 4 : ARG(2);
+    if (!block) {
+        uint32_t args[2] = { size, alignment };
+        return crt_call(c, I_crt__aligned_malloc, 2, args);
+    }
+    if (!size) {
+        gfree(rd32(block - 4));
+        return 0;
+    }
+    uint32_t base = rd32(block - 4);
+    uint32_t old_size = gmsize(base) - (block - base);
+    uint32_t args[2] = { size, alignment };
+    uint32_t moved = crt_call(c, I_crt__aligned_malloc, 2, args);
+    if (!moved)
+        return 0;
+    memcpy(G2H(moved), G2H(block), old_size < size ? old_size : size);
+    gfree(base);
+    return moved;
+}
+CSHIM(crt__recalloc) {   // (block, count, size): realloc, with the new bytes zeroed
+    uint32_t size = ARG(1) * ARG(2);
+    uint32_t old_size = ARG(0) ? gmsize(ARG(0)) : 0;
+    uint32_t block = grealloc(ARG(0), size);
+    if (block && size > old_size)
+        memset(G2H(block + old_size), 0, size - old_size);
+    return block;
+}
+// stdio: the _nolock forms are the locked ones (the host's stdio locks for itself); _lock_file does nothing
+CSHIM(crt__fclose_nolock) {
+    uint32_t args[1] = { ARG(0) };
+    return crt_call(c, I_crt_fclose, 1, args);
+}
+CSHIM(crt__fread_nolock) {
+    uint32_t args[4] = { ARG(0), ARG(1), ARG(2), ARG(3) };
+    return crt_call(c, I_crt_fread, 4, args);
+}
+CSHIM(crt__fwrite_nolock) {
+    uint32_t args[4] = { ARG(0), ARG(1), ARG(2), ARG(3) };
+    return crt_call(c, I_crt_fwrite, 4, args);
+}
+CSHIM(crt__lock_file) {
+    return 0;
+}
+CSHIM(crt__unlock_file) {
+    return 0;
+}
+CSHIM(crt_clearerr) {
+    FILE *file = host_file(ARG(0));
+    if (file)
+        clearerr(file);
+    return 0;
+}
+// (FILE *, char ***base, char ***pointer, int **count): the stream's buffer as the CRT keeps it. The host FILE's
+// buffer isn't the guest's to read, so each points at a cell saying "empty"
+CSHIM(crt__get_stream_buffer_pointers) {
+    static uint32_t cells;
+    if (!cells)
+        cells = gcalloc(3, 4);
+    for (int i = 0; i < 3; i++)
+        if (ARG(1 + i))
+            wr32(ARG(1 + i), cells + 4 * (uint32_t)i);
+    return 0;
+}
+CSHIM(crt_tmpfile) {
+    return 0;
+}
+// __stdio_common_vfprintf(u64 options, FILE *, const char *format, locale, va_list)
+CSHIM(crt___stdio_common_vfprintf) {
+    FILE *file = host_file(ARG(2));
+    char *text = gfmt(STR(3), ARG(5), 0);
+    size_t length = strlen(text);
+    if (file)
+        fputs(text, file);
+    free(text);
+    return (uint32_t)length;
+}
+// __stdio_common_vfwprintf(u64 options, FILE *, const wchar_t *format, locale, va_list): written as UTF-8
+CSHIM(crt___stdio_common_vfwprintf) {
+    FILE *file = host_file(ARG(2));
+    char *text = format_wide(ARG(3), ARG(5));
+    uint16_t *wide = malloc((strlen(text) + 2) * 2);
+    utf8_to_w(text, wide, strlen(text) + 2);
+    uint32_t length = (uint32_t)w_len(wide);
+    if (file)
+        fputs(text, file);
+    free(wide);
+    free(text);
+    return length;
+}
+// __stdio_common_vsprintf_s(u64 options, char *buffer, size_t size, const char *format, locale, va_list): -1 and an
+// empty string when it doesn't fit
+CSHIM(crt___stdio_common_vsprintf_s) {
+    char *text = gfmt(STR(4), ARG(6), 0);
+    uint32_t buffer = ARG(2), size = ARG(3);
+    size_t length = strlen(text);
+    uint32_t result;
+    if (length < size) {
+        memcpy(G2H(buffer), text, length + 1);
+        result = (uint32_t)length;
+    } else {
+        if (buffer && size)
+            wr8(buffer, 0);
+        result = 0xFFFFFFFFu;
+    }
+    free(text);
+    return result;
+}
+// ntdll's _vsnprintf(buffer, count, format, va_list), which Wine's msvcp140 imports: msvcrt's
+CSHIM(ntdll__vsnprintf) {
+    char *text = gfmt(STR(2), ARG(3), 0);
+    uint32_t result = put_legacy(ARG(0), ARG(1), text);
+    free(text);
+    return result;
+}
+// files and folders, through the game's path mapping
+CSHIM(crt__access) {   // (path, mode): 0 if it exists (everything mapped is readable and writable)
+    char path[1024];
+    struct stat st;
+    if (stat(rt_host_path(STR(0), path, sizeof path), &st)) {
+        set_crt_errno(c, CRT_ENOENT);
+        return (uint32_t)-1;
+    }
+    return 0;
+}
+CSHIM(crt__unlink) {
+    void I_kernel32_DeleteFileA(CPU *);
+    uint32_t args[1] = { ARG(0) };
+    if (crt_call(c, I_kernel32_DeleteFileA, 1, args))
+        return 0;
+    set_crt_errno(c, CRT_ENOENT);
+    return (uint32_t)-1;
+}
+CSHIM(crt__rmdir) {
+    void I_kernel32_RemoveDirectoryA(CPU *);
+    uint32_t args[1] = { ARG(0) };
+    if (crt_call(c, I_kernel32_RemoveDirectoryA, 1, args))
+        return 0;
+    set_crt_errno(c, CRT_ENOENT);
+    return (uint32_t)-1;
+}
+// (fd, struct _stat32 *): dev, ino (16), mode (16), nlink (16), uid (16), gid (16), rdev, size, atime, mtime, ctime
+CSHIM(crt__fstat32) {
+    struct stat host_stat;
+    if (fstat((int)ARG(0), &host_stat))
+        return 0xFFFFFFFFu;
+    uint32_t guest = ARG(1);
+    memset(G2H(guest), 0, 36);
+    uint16_t mode = (S_ISDIR(host_stat.st_mode) ? 0x4000 : 0x8000) | 0x100 | 0x80 | (S_ISDIR(host_stat.st_mode) ? 0x40 : 0);
+    wr16(guest + 6, mode);
+    wr16(guest + 8, 1);
+    wr32(guest + 20, (uint32_t)host_stat.st_size);
+    wr32(guest + 24, (uint32_t)host_stat.st_atime);
+    wr32(guest + 28, (uint32_t)host_stat.st_mtime);
+    wr32(guest + 32, (uint32_t)host_stat.st_birthtime);
+    return 0;
+}
+// (pattern, struct _finddata32_t *): the first match, through FindFirstFileA; attrib, three times, size, name[260]
+CSHIM(crt__findfirst32) {
+    void I_kernel32_FindFirstFileA(CPU *);
+    uint32_t find_data = gcalloc(1, 320);
+    uint32_t args[2] = { ARG(0), find_data };
+    uint32_t handle = crt_call(c, I_kernel32_FindFirstFileA, 2, args);
+    if (handle == 0xFFFFFFFFu) {
+        gfree(find_data);
+        set_crt_errno(c, CRT_ENOENT);
+        return 0xFFFFFFFFu;
+    }
+    uint32_t out = ARG(1);
+    memset(G2H(out), 0, 280);
+    wr32(out, rd32(find_data));   // attributes
+    for (int i = 0; i < 3; i++) {   // FILETIME (100 ns since 1601) to seconds since 1970
+        uint64_t ticks = rd64(find_data + 4 + 8 * (uint32_t)i);
+        wr32(out + 4 + 4 * (uint32_t)i, ticks ? (uint32_t)(ticks / 10000000ull - 11644473600ull) : 0);
+    }
+    wr32(out + 16, rd32(find_data + 32));   // size, low part
+    memcpy(G2H(out + 20), G2H(find_data + 44), 260);
+    gfree(find_data);
+    return handle;
+}
+// time: the 32-bit forms of the 64-bit ones
+CSHIM(crt__time32) {
+    uint32_t now = (uint32_t)time(NULL);
+    if (ARG(0))
+        wr32(ARG(0), now);
+    return now;
+}
+CSHIM(crt__gmtime32) {
+    time_t seconds = (time_t)(int32_t)rd32(ARG(0));
+    struct tm host_tm;
+    if (!gmtime_r(&seconds, &host_tm))
+        return 0;
+    uint32_t result = tm_buf();
+    put_tm(result, &host_tm);
+    return result;
+}
+static void get_tm(uint32_t guest_tm, struct tm *host_tm) {
+    memset(host_tm, 0, sizeof *host_tm);
+    int *fields[9] = { &host_tm->tm_sec,  &host_tm->tm_min,  &host_tm->tm_hour, &host_tm->tm_mday, &host_tm->tm_mon,
+                       &host_tm->tm_year, &host_tm->tm_wday, &host_tm->tm_yday, &host_tm->tm_isdst };
+    for (int k = 0; k < 9; k++)
+        *fields[k] = (int)rd32(guest_tm + 4 * (uint32_t)k);
+}
+CSHIM(crt__mktime32) {
+    struct tm local;
+    get_tm(ARG(0), &local);
+    time_t result = mktime(&local);
+    put_tm(ARG(0), &local);
+    return (uint32_t)result;
+}
+CSHIM(crt__localtime64_s) {   // (struct tm *, const __time64_t *): errno
+    time_t seconds = (time_t)(int64_t)rd64(ARG(1));
+    struct tm local;
+    if (!localtime_r(&seconds, &local))
+        return 22;   // EINVAL
+    put_tm(ARG(0), &local);
+    return 0;
+}
+RAWSHIM(crt__difftime64) {   // (time64 end, time64 start): seconds, a double in st0
+    FPUSH(c, (double)((int64_t)rd64(c->esp + 4) - (int64_t)rd64(c->esp + 12)));
+}
+// (buffer, size, format, struct tm *): the host's strftime with the C locale's names, which match Windows' "C" locale
+CSHIM(crt_strftime) {
+    struct tm host_tm;
+    get_tm(ARG(3), &host_tm);
+    char text[512];
+    size_t length = strftime(text, sizeof text, STR(2), &host_tm);
+    if (!length || length >= ARG(1))
+        return 0;
+    memcpy(G2H(ARG(0)), text, length + 1);
+    return (uint32_t)length;
+}
+static uint32_t put_time_text(uint32_t buffer, const char *format, int wide) {   // _strdate/_strtime: 8 characters
+    time_t now = time(NULL);
+    struct tm local;
+    localtime_r(&now, &local);
+    char text[16];
+    strftime(text, sizeof text, format, &local);
+    for (int i = 0; i < 9; i++) {
+        if (wide)
+            wr16(buffer + 2 * (uint32_t)i, (uint8_t)text[i]);
+        else
+            wr8(buffer + (uint32_t)i, (uint8_t)text[i]);
+    }
+    return buffer;
+}
+CSHIM(crt__strdate) { return put_time_text(ARG(0), "%m/%d/%y", 0); }
+CSHIM(crt__strtime) { return put_time_text(ARG(0), "%H:%M:%S", 0); }
+CSHIM(crt__wstrdate) { return put_time_text(ARG(0), "%m/%d/%y", 1); }
+CSHIM(crt__wstrtime) { return put_time_text(ARG(0), "%H:%M:%S", 1); }
+// strings (narrow, multibyte in the C locale = bytes, and wide = 16-bit)
+CSHIM(crt_strnlen) {
+    return (uint32_t)strnlen(STR(0), ARG(1));
+}
+CSHIM(crt_strpbrk) {
+    const char *found = strpbrk(STR(0), STR(1));
+    return found ? ARG(0) + (uint32_t)(found - STR(0)) : 0;
+}
+CSHIM(crt__strlwr) {
+    for (char *p = (char *)STR(0); *p; p++)
+        *p = (char)tolower((unsigned char)*p);
+    return ARG(0);
+}
+CSHIM(crt__mbschr) {
+    const char *found = strchr(STR(0), (int)(ARG(1) & 0xFF));
+    return found ? ARG(0) + (uint32_t)(found - STR(0)) : 0;
+}
+CSHIM(crt__mbsrchr) {
+    const char *found = strrchr(STR(0), (int)(ARG(1) & 0xFF));
+    return found ? ARG(0) + (uint32_t)(found - STR(0)) : 0;
+}
+CSHIM(crt__mbspbrk) {
+    const char *found = strpbrk(STR(0), STR(1));
+    return found ? ARG(0) + (uint32_t)(found - STR(0)) : 0;
+}
+CSHIM(crt__mbsncmp) {
+    return (uint32_t)strncmp(STR(0), STR(1), ARG(2));
+}
+CSHIM(crt__mbsnbcpy) {   // (destination, source, count): strncpy
+    strncpy((char *)G2H(ARG(0)), STR(1), ARG(2));
+    return ARG(0);
+}
+static uint16_t wide_at(uint32_t string, uint32_t index) {
+    return rd16(string + 2 * index);
+}
+CSHIM(crt_wcscmp) {
+    for (uint32_t i = 0;; i++) {
+        uint16_t a = wide_at(ARG(0), i), b = wide_at(ARG(1), i);
+        if (a != b)
+            return a < b ? (uint32_t)-1 : 1;
+        if (!a)
+            return 0;
+    }
+}
+CSHIM(crt_wcsncpy) {   // (destination, source, count): pads with zeros, as strncpy
+    uint32_t i = 0;
+    for (; i < ARG(2) && wide_at(ARG(1), i); i++)
+        wr16(ARG(0) + 2 * i, wide_at(ARG(1), i));
+    for (; i < ARG(2); i++)
+        wr16(ARG(0) + 2 * i, 0);
+    return ARG(0);
+}
+CSHIM(crt_wcspbrk) {
+    for (uint32_t i = 0; wide_at(ARG(0), i); i++)
+        for (uint32_t j = 0; wide_at(ARG(1), j); j++)
+            if (wide_at(ARG(0), i) == wide_at(ARG(1), j))
+                return ARG(0) + 2 * i;
+    return 0;
+}
+CSHIM(crt__wcsupr) {
+    for (uint32_t i = 0; wide_at(ARG(0), i); i++) {
+        uint16_t ch = wide_at(ARG(0), i);
+        if (ch >= 'a' && ch <= 'z')
+            wr16(ARG(0) + 2 * i, (uint16_t)(ch - 32));
+    }
+    return ARG(0);
+}
+// (string, delimiters, context *): the next token; the string continues at *context
+CSHIM(crt_wcstok) {
+    uint32_t string = ARG(0) ? ARG(0) : rd32(ARG(2));
+    if (!string)
+        return 0;
+    #define IS_DELIMITER(ch) ({ int found_ = 0; for (uint32_t j_ = 0; wide_at(ARG(1), j_); j_++) if (wide_at(ARG(1), j_) == (ch)) found_ = 1; found_; })
+    while (wide_at(string, 0) && IS_DELIMITER(wide_at(string, 0)))
+        string += 2;
+    if (!wide_at(string, 0)) {
+        wr32(ARG(2), 0);
+        return 0;
+    }
+    uint32_t end = string;
+    while (wide_at(end, 0) && !IS_DELIMITER(wide_at(end, 0)))
+        end += 2;
+    if (wide_at(end, 0)) {
+        wr16(end, 0);
+        wr32(ARG(2), end + 2);
+    } else {
+        wr32(ARG(2), end);
+    }
+    #undef IS_DELIMITER
+    return string;
+}
+CSHIM(crt_iswspace) {
+    uint32_t ch = ARG(0) & 0xFFFF;
+    return ch == ' ' || (ch >= 0x09 && ch <= 0x0D) || ch == 0xA0 || ch == 0x3000;
+}
+// (destination, source, count): the C locale, one byte per character up to 0xFF; -1 for any other
+CSHIM(crt_wcstombs) {
+    uint32_t i = 0;
+    for (;; i++) {
+        uint16_t ch = wide_at(ARG(1), i);
+        if (ch > 0xFF)
+            return (uint32_t)-1;
+        if (ARG(0)) {
+            if (i >= ARG(2))
+                return i;
+            wr8(ARG(0) + i, (uint8_t)ch);
+        }
+        if (!ch)
+            return i;
+    }
+}
+// conversions with 64-bit results in edx:eax
+RAWSHIM(crt_atoll) {
+    int64_t value = strtoll(STR(0), NULL, 10);
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)((uint64_t)value >> 32);
+}
+static void strto64(CPU *c, int is_signed) {   // (string, end **, base)
+    char *end;
+    const char *start = STR(0);
+    uint64_t value = is_signed ? (uint64_t)strtoll(start, &end, (int)ARG(2)) : strtoull(start, &end, (int)ARG(2));
+    if (ARG(1))
+        wr32(ARG(1), ARG(0) + (uint32_t)(end - start));
+    c->eax = (uint32_t)value;
+    c->edx = (uint32_t)(value >> 32);
+}
+RAWSHIM(crt_strtoll) { strto64(c, 1); }
+RAWSHIM(crt_strtoull) { strto64(c, 0); }
+// math: doubles in pairs of stack slots, floats in one, results in st0
+RAWSHIM(crt_fmax) { FPUSH(c, fmax(ARGD(0), ARGD(2))); }
+RAWSHIM(crt_fmin) { FPUSH(c, fmin(ARGD(0), ARGD(2))); }
+RAWSHIM(crt_fmaxf) { FPUSH(c, fmaxf(ARGF(0), ARGF(1))); }
+RAWSHIM(crt_fminf) { FPUSH(c, fminf(ARGF(0), ARGF(1))); }
+RAWSHIM(crt__copysign) { FPUSH(c, copysign(ARGD(0), ARGD(2))); }
+RAWSHIM(crt__hypot) { FPUSH(c, hypot(ARGD(0), ARGD(2))); }
+RAWSHIM(crt__hypotf) { FPUSH(c, hypotf(ARGF(0), ARGF(1))); }
+RAWSHIM(crt_cosh) { FPUSH(c, cosh(ARGD(0))); }
+RAWSHIM(crt_sinh) { FPUSH(c, sinh(ARGD(0))); }
+RAWSHIM(crt_log2f) { FPUSH(c, log2f(ARGF(0))); }
+// (flags, operation, argument, result, control word, ...): the x87 math error hook; the result stands
+RAWSHIM(crt__except1) { FPUSH(c, ARGD(4)); }
+// ucrtbase extras Wine's msvcp140 imports: the C locale's day and month names (Wine's own exports) and its name
+static uint32_t wide_names(const char *names) {   // ":Sun:Sunday:Mon:Monday..." as a guest wide string
+    size_t length = strlen(names);
+    uint32_t text = gmalloc((uint32_t)(length + 1) * 2);
+    for (size_t i = 0; i <= length; i++)
+        wr16(text + 2 * (uint32_t)i, (uint8_t)names[i]);
+    return text;
+}
+CSHIM(crt__W_Getdays) {
+    return wide_names(":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday");
+}
+CSHIM(crt__W_Getmonths) {
+    return wide_names(":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August"
+                      ":Sep:September:Oct:October:Nov:November:Dec:December");
+}
+// ___lc_locale_name_func(): wchar_t **, the names of the six locale categories; NULL each, the C locale
+CSHIM(crt____lc_locale_name_func) {
+    static uint32_t names;
+    if (!names)
+        names = gcalloc(6, 4);
+    return names;
+}
+// what MinGW's libstdc++ (in DXMT's 32-bit DLLs) imports from the UCRT and ntdll
+CSHIM(ntdll_strncpy) {
+    uint32_t args[3] = { ARG(0), ARG(1), ARG(2) };
+    return crt_call(c, I_crt_strncpy, 3, args);
+}
+CSHIM(crt__assert) {   // (message, file, line)
+    rt_fatal("assertion failed: %s (%s:%u)", STR(0), STR(1), ARG(2));
+}
+CSHIM(crt__get_osfhandle) {   // descriptors have no Windows handle here: EBADF
+    set_crt_errno(c, 9);
+    return 0xFFFFFFFFu;
+}
+RAWSHIM(crt__ftelli64) {
+    FILE *file = fget(ARG(0));
+    int64_t position = file ? (int64_t)ftello(file) : -1;
+    c->eax = (uint32_t)position;
+    c->edx = (uint32_t)((uint64_t)position >> 32);
+}
+CSHIM(crt_getc) {
+    uint32_t args[1] = { ARG(0) };
+    return crt_call(c, I_crt_fgetc, 1, args);
+}
+CSHIM(crt_putc) {
+    uint32_t args[2] = { ARG(0), ARG(1) };
+    return crt_call(c, I_crt_fputc, 2, args);
+}
+CSHIM(crt_getwc) {   // a byte, as the C locale's text streams read one
+    uint32_t args[1] = { ARG(0) };
+    uint32_t ch = crt_call(c, I_crt_fgetc, 1, args);
+    return ch == 0xFFFFFFFFu ? 0xFFFFu : ch;   // WEOF
+}
+CSHIM(crt_putwc) {
+    uint32_t args[2] = { ARG(0) & 0xFF, ARG(1) };
+    uint32_t ch = crt_call(c, I_crt_fputc, 2, args);
+    return ch == 0xFFFFFFFFu ? 0xFFFFu : (ARG(0) & 0xFFFF);
+}
+// collation in the C locale: byte order, and the transformed string is the string
+CSHIM(crt_strcoll) {
+    return (uint32_t)strcmp(STR(0), STR(1));
+}
+CSHIM(crt_strxfrm) {   // (destination, source, size): the length it needs
+    size_t length = strlen(STR(1));
+    if (ARG(0) && length < ARG(2))
+        memcpy(G2H(ARG(0)), STR(1), length + 1);
+    return (uint32_t)length;
+}
+CSHIM(crt_wcsxfrm) {
+    uint32_t length = 0;
+    while (rd16(ARG(1) + 2 * length))
+        length++;
+    if (ARG(0) && length < ARG(2))
+        memcpy(G2H(ARG(0)), G2H(ARG(1)), 2 * (length + 1));
+    return length;
+}
+// (wide destination, const char **source, count, state): the C locale, a byte per character
+CSHIM(crt_mbsrtowcs) {
+    uint32_t source = rd32(ARG(1));
+    if (!source)
+        return 0;
+    uint32_t k = 0;
+    for (;; k++) {
+        uint8_t byte = rd8(source + k);
+        if (ARG(0)) {
+            if (k >= ARG(2)) {
+                wr32(ARG(1), source + k);
+                return k;
+            }
+            wr16(ARG(0) + 2 * k, byte);
+        }
+        if (!byte) {
+            if (ARG(0))
+                wr32(ARG(1), 0);
+            return k;
+        }
+    }
+}
+// (wide buffer, size, wide format, struct tm *): strftime on the UTF-8 form
+CSHIM(crt_wcsftime) {
+    size_t format_length = w_len(G2H(ARG(2)));
+    char *format = malloc(format_length * 4 + 1);
+    w_to_utf8(G2H(ARG(2)), format, format_length * 4 + 1);
+    struct tm host_tm;
+    get_tm(ARG(3), &host_tm);
+    char text[512];
+    size_t length = strftime(text, sizeof text, format, &host_tm);
+    free(format);
+    if (!length)
+        return 0;
+    uint16_t wide[512];
+    utf8_to_w(text, wide, 512);
+    uint32_t wide_length = (uint32_t)w_len(wide);
+    if (wide_length >= ARG(1))
+        return 0;
+    memcpy(G2H(ARG(0)), wide, 2 * (wide_length + 1));
+    return wide_length;
+}
+CSHIM(crt__putenv) {   // the guest's environment stays empty (getenv finds nothing): accepted, kept nowhere
+    return 0;
 }

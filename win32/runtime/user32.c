@@ -2086,3 +2086,186 @@ CSHIM(user32_wsprintfW) {
     memcpy(G2H(ARG(0)), wide, 2 * (length + 1));
     return (uint32_t)length;
 }
+
+// ---------------- batch 4 (BioShock Remastered) ----------------
+void I_user32_ToUnicodeEx(CPU *); void I_user32_SetWindowPos(CPU *); void I_user32_EnumDisplaySettingsW(CPU *);
+SHIM(user32_FindWindowExA, 4) {   // no other windows to find, as FindWindowA
+    return 0;
+}
+SHIM(user32_FindWindowExW, 4) {
+    return 0;
+}
+SHIM(user32_CallWindowProcA, 5) {
+    uint32_t args[4] = { ARG(1), ARG(2), ARG(3), ARG(4) };
+    return ARG(0) ? guest_call(c, ARG(0), 4, args) : 0;
+}
+// (device, mode, DEVMODEW *, flags): as EnumDisplaySettingsW
+SHIM(user32_EnumDisplaySettingsExW, 4) {
+    uint32_t args[3] = { ARG(0), ARG(1), ARG(2) };
+    return rt_call_shim(c, I_user32_EnumDisplaySettingsW, 3, args);
+}
+SHIM(user32_ChangeDisplaySettingsExW, 5) {   // DISP_CHANGE_SUCCESSFUL: the game stays in a window
+    return 0;
+}
+// (dc, clip, callback, data): the one monitor (MonitorFromWindow's handle), its rectangle, until the callback stops
+SHIM(user32_EnumDisplayMonitors, 4) {
+    screen();
+    uint32_t rect = gmalloc(16);
+    wr_rect(rect, 0, 0, rt_screen_w, rt_screen_h);
+    uint32_t args[4] = { 0x50001, 0, rect, ARG(3) };
+    if (ARG(2))
+        guest_call(c, ARG(2), 4, args);
+    gfree(rect);
+    return 1;
+}
+// (window, x, y, width, height, repaint): SetWindowPos with SWP_NOZORDER | SWP_NOACTIVATE
+SHIM(user32_MoveWindow, 6) {
+    uint32_t args[7] = { ARG(0), 0, ARG(1), ARG(2), ARG(3), ARG(4), 0x14 };
+    return rt_call_shim(c, I_user32_SetWindowPos, 7, args);
+}
+// registered messages: the same number for the same name, from 0xC000 as on Windows
+static uint32_t register_message(const char *name) {
+    static char names[64][64];
+    static int count;
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mutex);
+    int i = 0;
+    while (i < count && strcasecmp(names[i], name))
+        i++;
+    if (i == count && count < 64)
+        snprintf(names[count++], sizeof names[0], "%s", name);
+    pthread_mutex_unlock(&mutex);
+    return 0xC000u + (uint32_t)i;
+}
+SHIM(user32_RegisterWindowMessageA, 1) {
+    return register_message(STR(0));
+}
+SHIM(user32_RegisterWindowMessageW, 1) {
+    char name[64];
+    w_to_utf8(WSTR(0), name, sizeof name);
+    return register_message(name);
+}
+// (window, message, wparam, lparam, flags, timeout, result *): sent at once, so it never times out
+SHIM(user32_SendMessageTimeoutW, 7) {
+    uint32_t result = send(c, ARG(0), ARG(1), ARG(2), ARG(3));
+    if (ARG(6))
+        wr32(ARG(6), result);
+    return 1;
+}
+// (vk, scan, key state, buffer, size, flags): as ToUnicodeEx with the current layout
+SHIM(user32_ToUnicode, 6) {
+    uint32_t args[7] = { ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), 0 };
+    return rt_call_shim(c, I_user32_ToUnicodeEx, 7, args);
+}
+// (lparam, buffer, size): the key's name, as a key-binding screen shows it; lparam bits 16-23 are the scan code,
+// bit 24 the extended flag
+SHIM(user32_GetKeyNameTextW, 3) {
+    uint32_t scan = (ARG(0) >> 16) & 0xFF;
+    int extended = (ARG(0) >> 24) & 1;
+    uint32_t vk = 0;
+    for (int i = 1; i < 256 && !vk; i++)
+        if (vk_scan[i] == scan)
+            vk = (uint32_t)i;
+    static const struct { uint8_t scan; const char *name, *extended_name; } names[] = {
+        { 0x01, "Esc", NULL }, { 0x0E, "Backspace", NULL }, { 0x0F, "Tab", NULL }, { 0x1C, "Enter", "Num Enter" },
+        { 0x1D, "Ctrl", "Right Ctrl" }, { 0x2A, "Shift", NULL }, { 0x36, "Right Shift", NULL },
+        { 0x38, "Alt", "Right Alt" }, { 0x39, "Space", NULL }, { 0x3A, "Caps Lock", NULL },
+        { 0x47, "Num 7", "Home" }, { 0x48, "Num 8", "Up" }, { 0x49, "Num 9", "Page Up" }, { 0x4B, "Num 4", "Left" },
+        { 0x4D, "Num 6", "Right" }, { 0x4F, "Num 1", "End" }, { 0x50, "Num 2", "Down" },
+        { 0x51, "Num 3", "Page Down" }, { 0x52, "Num 0", "Insert" }, { 0x53, "Num Del", "Delete" },
+    };
+    char name[32] = "";
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && !name[0]; i++)
+        if (names[i].scan == scan)
+            snprintf(name, sizeof name, "%s", extended && names[i].extended_name ? names[i].extended_name : names[i].name);
+    if (!name[0] && scan >= 0x3B && scan <= 0x44)
+        snprintf(name, sizeof name, "F%u", scan - 0x3B + 1);
+    if (!name[0] && (scan == 0x57 || scan == 0x58))
+        snprintf(name, sizeof name, "F%u", scan - 0x57 + 11);
+    if (!name[0] && vk) {
+        uint32_t ch = vk_char(vk, 0);
+        if (ch > ' ' && ch < 0x7F)
+            snprintf(name, sizeof name, "%c", ch >= 'a' && ch <= 'z' ? (char)(ch - 32) : (char)ch);
+    }
+    uint16_t wide[32];
+    utf8_to_w(name, wide, 32);
+    uint32_t length = (uint32_t)w_len(wide);
+    if (!ARG(1) || !ARG(2))
+        return 0;
+    if (length >= ARG(2))
+        length = ARG(2) - 1;
+    memcpy(G2H(ARG(1)), wide, 2 * length);
+    wr16(ARG(1) + 2 * length, 0);
+    return length;
+}
+// Raw input isn't available: registering fails, so a game reads the mouse and keyboard from window messages or
+// DirectInput instead
+#define ERROR_CALL_NOT_IMPLEMENTED 120
+SHIM(user32_RegisterRawInputDevices, 3) {
+    LAST_ERROR = ERROR_CALL_NOT_IMPLEMENTED;
+    return 0;
+}
+SHIM(user32_GetRawInputDeviceList, 3) {   // (list, count *, size): no devices
+    if (ARG(1))
+        wr32(ARG(1), 0);
+    return 0;
+}
+SHIM(user32_GetRawInputData, 5) {
+    return 0xFFFFFFFFu;
+}
+SHIM(user32_GetRawInputDeviceInfoA, 4) {
+    return 0xFFFFFFFFu;
+}
+SHIM(user32_GetMessageTime, 0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+}
+SHIM(user32_WaitMessage, 0) {   // a short sleep: the caller looks at its queue again
+    usleep(1000);
+    return 1;
+}
+// windows' class information, menus, icons, layering, focus and drawing that the game's window doesn't use: they
+// report success without doing anything, or nothing found
+SHIM(user32_GetClassInfoExA, 3) { LAST_ERROR = 1411; return 0; }   // ERROR_CLASS_DOES_NOT_EXIST
+SHIM(user32_GetClassInfoExW, 3) { LAST_ERROR = 1411; return 0; }
+SHIM(user32_GetClassLongW, 2) { return 0; }
+SHIM(user32_SetClassLongA, 3) { return 0; }
+SHIM(user32_SetClassLongW, 3) { return 0; }
+SHIM(user32_GetDlgCtrlID, 1) { return 0; }
+SHIM(user32_GetIconInfo, 2) { return 0; }
+SHIM(user32_DrawIcon, 4) { return 1; }
+SHIM(user32_DrawTextA, 5) { return 0; }
+SHIM(user32_DrawTextW, 5) { return 0; }
+SHIM(user32_DrawTextExA, 6) { return 0; }
+SHIM(user32_GetSysColorBrush, 1) { return 0x30010u + (ARG(0) & 0x1F); }
+SHIM(user32_CreatePopupMenu, 0) { return 0x60001; }
+SHIM(user32_AppendMenuW, 4) { return 1; }
+SHIM(user32_InsertMenuItemA, 4) { return 1; }
+SHIM(user32_GetMenuItemInfoA, 4) { return 0; }
+SHIM(user32_GetMenuItemInfoW, 4) { return 0; }
+SHIM(user32_SetMenuItemInfoA, 4) { return 1; }
+SHIM(user32_SetMenuItemInfoW, 4) { return 1; }
+SHIM(user32_TrackPopupMenu, 7) { return 0; }
+SHIM(user32_GetLayeredWindowAttributes, 4) { return 0; }
+SHIM(user32_SetLayeredWindowAttributes, 4) { return 1; }
+SHIM(user32_EnableWindow, 2) { return 0; }   // it was enabled
+SHIM(user32_IsWindowEnabled, 1) { return 1; }
+SHIM(user32_BringWindowToTop, 1) { return 1; }
+SHIM(user32_SetParent, 2) { return 0; }
+SHIM(user32_AttachThreadInput, 3) { return 1; }
+SHIM(user32_FlashWindow, 2) { return 0; }
+SHIM(user32_MessageBeep, 1) { return 1; }
+SHIM(user32_TrackMouseEvent, 1) { return 1; }
+SHIM(user32_ValidateRect, 2) { return 1; }
+SHIM(user32_WindowFromPoint, 2) { return 0; }   // POINT by value: two stack slots
+SHIM(user32_SetKeyboardState, 1) { return 1; }
+SHIM(user32_keybd_event, 4) { return 0; }
+SHIM(user32_MonitorFromPoint, 3) {   // (POINT by value: two slots, flags): the one monitor
+    return 0x50001;
+}
+SHIM(user32_CharLowerBuffA, 2) {   // (text, length): in place, ASCII
+    for (uint32_t k = 0; k < ARG(1); k++)
+        wr8(ARG(0) + k, (uint8_t)tolower(rd8(ARG(0) + k)));
+    return ARG(1);
+}

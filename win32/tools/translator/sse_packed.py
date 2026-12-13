@@ -84,6 +84,21 @@ FIXED = {
               " + __builtin_shufflevector(d_.vf, s_.vf, 1, 3, 5, 7); %(dst)s = d_; }",
     "hsubps": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.vf = __builtin_shufflevector(d_.vf, s_.vf, 0, 2, 4, 6)"
               " - __builtin_shufflevector(d_.vf, s_.vf, 1, 3, 5, 7); %(dst)s = d_; }",
+    # SSE3: subtract in the even lanes, add in the odd ones
+    "addsubps": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.f[0] -= s_.f[0]; d_.f[1] += s_.f[1]; d_.f[2] -= s_.f[2];"
+                " d_.f[3] += s_.f[3]; %(dst)s = d_; }",
+    "addsubpd": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.d[0] -= s_.d[0]; d_.d[1] += s_.d[1]; %(dst)s = d_; }",
+    # SSSE3: unsigned bytes of the destination times signed bytes of the source, adjacent pairs added with signed
+    # saturation into words
+    "pmaddubsw": "{ XMM s_ = %(src)s, d_ = %(dst)s, r_; for (int k = 0; k < 8; k++) {"
+                 " int t = d_.b[2*k] * s_.c[2*k] + d_.b[2*k+1] * s_.c[2*k+1];"
+                 " r_.h[k] = (int16_t)(t > 32767 ? 32767 : t < -32768 ? -32768 : t); } %(dst)s = r_; }",
+    # SSE4.1 unsigned maxima, and zero-extending the low four bytes to dwords
+    "pmaxud": "{ XMM s_ = %(src)s, d_ = %(dst)s; for (int k = 0; k < 4; k++)"
+              " if (s_.u[k] > d_.u[k]) d_.u[k] = s_.u[k]; %(dst)s = d_; }",
+    "pmaxuw": "{ XMM s_ = %(src)s, d_ = %(dst)s; for (int k = 0; k < 8; k++)"
+              " if (s_.w[k] > d_.w[k]) d_.w[k] = s_.w[k]; %(dst)s = d_; }",
+    "pmovzxbd": "{ XMM s_ = %(src)s, r_; for (int k = 0; k < 4; k++) r_.u[k] = s_.b[k]; %(dst)s = r_; }",
 }
 
 # packed conversions: the statements from s_ to r_

@@ -23,6 +23,11 @@ OUTSIDE_IND = False
 # (call_ind on the address the runtime bound) instead of an import shim
 VIA_IAT = set()
 
+# --table-memory-bounds: a jump table's bound check may compare the memory its index is then loaded from
+# (cmp dword [m], N; ja default; ...; mov index, [m]; jmp [index*4 + table]), as GCC writes a switch whose bound check
+# it hoists above the prologue. Found, the table reads N + 1 entries (MinGW-built DLLs such as Wine's)
+TABLE_MEMORY_BOUNDS = False
+
 # --funcs FILE: function starts and sizes known exactly (a decompilation's function list): address -> size
 KNOWN = {}
 

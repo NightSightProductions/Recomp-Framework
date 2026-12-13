@@ -45,8 +45,11 @@ RECOMP_IR ?= 0
 # default: a game that sets neither gets the translator output it always had.
 DISCOVER2 ?= 0
 CXX_EH    ?= 0
+# TABLE_MEMORY_BOUNDS = 1: jump tables whose bound check compares the memory the index is loaded from, as GCC writes
+# them (--table-memory-bounds; for MinGW-built DLLs translated as modules). Off by default, like the two above.
+TABLE_MEMORY_BOUNDS ?= 0
 # the switches the game's DLLs are translated with too (fnv-win32 translated them with its newer discovery)
-MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(filter 1,$(RECOMP_IR)),--ir)
+MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(filter 1,$(TABLE_MEMORY_BOUNDS)),--table-memory-bounds) $(if $(filter 1,$(RECOMP_IR)),--ir)
 TRANSLATE_OPTS = $(MOD_TRANSLATE_OPTS) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):
@@ -115,6 +118,30 @@ else
 W32_RT_CPP ?=
 D3D9_LIB    =
 CFLAGS     += -DRT_NO_D3D9_BRIDGE
+endif
+# D3D11_BACKEND = dxmt: for a game that translates DXMT's 32-bit Windows d3d11.dll and dxgi.dll with itself (MODULES),
+# their Metal layer comes from DXMT's native build (winemetal32.c; dxmt/dxmt.mk, the first build of which takes a while,
+# for LLVM), and the app carries winemetal.dylib. Empty: none of it, as before.
+D3D11_BACKEND ?=
+ifeq ($(D3D11_BACKEND),dxmt)
+W32_RT_C  += winemetal32.c
+include $(FW)/dxmt/dxmt.mk
+D3D11_LIB  = $(DXMT_STAGE)/winemetal.dylib
+$(D3D11_LIB):
+	$(MAKE) dxmt
+else
+D3D11_LIB  =
+endif
+# HLSL_COMPILER = vkd3d: the vkd3d_shader_* functions Wine's d3dcompiler_43.dll (translated as a module) imports from
+# wined3d.dll run on a native libvkd3d-shader (vkd3d32.c), which the app carries; the project names the library and
+# its headers (VKD3D_LIB = .../libvkd3d-shader.1.dylib, VKD3D_INCLUDE = .../include). Empty: none of it, as before.
+HLSL_COMPILER ?=
+ifeq ($(HLSL_COMPILER),vkd3d)
+W32_RT_C  += vkd3d32.c
+$(BUILD)/w32/vkd3d32.o: CFLAGS += -I$(VKD3D_INCLUDE)
+HLSL_LIB   = $(VKD3D_LIB)
+else
+HLSL_LIB   =
 endif
 include $(W32)/dxvk.mk
 include $(W32)/ffmpeg.mk
@@ -200,12 +227,12 @@ APP_ICON       ?=
 APP_FLAGS      ?=
 #   APP_RESOURCES            more files for Contents/Resources (FILE[=NAME] ...), e.g. a native renderer's metallib
 APP_RESOURCES  ?=
-app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
+app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(D3D11_LIB) $(HLSL_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
 	@test "$(D3D9_BACKEND)" != dxvk || test -d $(KK_STAGE) || { echo "error: no $(KK_STAGE): run 'make kosmickrisp' first (the Vulkan driver DXVK runs on)" >&2; exit 1; }
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/$(APP_NAME) $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
 	    --resource "$(APP_IMAGE)=$(APP_IMAGE_NAME)" $(foreach r,$(APP_RESOURCES),--resource "$(r)") \
-	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
+	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(D3D11_LIB),--lib $(D3D11_LIB)) $(if $(HLSL_LIB),--lib $(HLSL_LIB)) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
 
 clean:
 	rm -rf $(BUILD)

@@ -67,6 +67,7 @@ typedef struct {
     char name[128];
     pthread_cond_t cv;
     int cv_init, waiters;   // single-object waiters sleep here
+    int duplicate;   // H_THREAD: made by DuplicateHandle for `thread`, not by CreateThread
 } Handle;
 #define NHANDLES 8192
 static Handle handles[NHANDLES];
@@ -412,8 +413,15 @@ static pthread_mutex_t *cs_get(uint32_t cs) {
 #define CS_OWNER 0x0C
 #define CS_LOCK_SEMAPHORE 0x10
 #define CS_SPIN_COUNT 0x14
+#define CS_DEBUG_SIZE 32   // RTL_CRITICAL_SECTION_DEBUG: type, the section, list links, counts, flags, spare words
+#define CS_DEBUG_SECTION 4
 static void cs_init_fields(uint32_t cs) {
-    wr32(cs + CS_DEBUG_INFO, 0xFFFFFFFFu);   // -1, "no debug info" (Windows 8+)
+    uint32_t debug_info = 0xFFFFFFFFu;   // -1, "no debug info" (Windows 8+)
+    if (rt_game.features2 & RT_F2_CS_DEBUG_INFO) {   // never freed: DeleteCriticalSection keeps the section's mutex too
+        debug_info = gcalloc(1, CS_DEBUG_SIZE);
+        wr32(debug_info + CS_DEBUG_SECTION, cs);
+    }
+    wr32(cs + CS_DEBUG_INFO, debug_info);
     wr32(cs + CS_LOCK_COUNT, 0xFFFFFFFFu);
     wr32(cs + CS_RECURSION, 0);
     wr32(cs + CS_OWNER, 0);
@@ -473,6 +481,18 @@ typedef struct {
     pthread_override_t qos_override;
 } ThreadStart;
 static __thread uint32_t current_thread_handle;   // this guest thread's own handle (CreateThread's result)
+// Handles DuplicateHandle made for a thread (H_THREAD with `duplicate` set) are signaled when it ends, like its own.
+// Called with handles_mutex held.
+static void finish_duplicated_thread_handles(RtThread *thread, uint32_t exit_code) {
+    for (int i = 1; i < NHANDLES; i++) {
+        Handle *object = &handles[i];
+        if (object->type != H_THREAD || !object->duplicate || object->thread != thread)
+            continue;
+        object->done = 1;
+        object->exit_code = exit_code;
+        kick_obj(object);
+    }
+}
 // the thread is done: its handle becomes signaled with the exit code (Windows does this however the thread ends)
 static void thread_finished(uint32_t handle, uint32_t exit_code) {
     void rt_user32_thread_exit(void);
@@ -484,6 +504,7 @@ static void thread_finished(uint32_t handle, uint32_t exit_code) {
         object->exit_code = exit_code;
     }
     kick_obj(object);
+    finish_duplicated_thread_handles(rt_thread(), exit_code);
     pthread_mutex_unlock(&handles_mutex);
 }
 // ExitThread / _endthreadex: finish the handle, then end the host thread
@@ -565,6 +586,31 @@ SHIM(kernel32_GetExitCodeThread, 2) {
     wr32(ARG(1), o->done ? o->exit_code : STILL_ACTIVE);
     return 1;
 }
+// DuplicateHandle, for what threading libraries ask of it: a real handle for the current thread's pseudo-handle
+// (MinGW's winpthreads does this in pthread_self). The new handle is signaled when the thread ends. Other handles
+// aren't duplicated: the handle table keeps no reference counts to share an object between two handles.
+#define ERROR_NOT_SUPPORTED 50
+#define CURRENT_THREAD_PSEUDO_HANDLE 0xFFFFFFFEu
+SHIM(kernel32_DuplicateHandle, 7) {
+    uint32_t source_process = ARG(0);
+    uint32_t source_handle = ARG(1);
+    uint32_t target_process = ARG(2);
+    uint32_t target_handle_out = ARG(3);
+    int same_process = source_process == CURRENT_PROCESS_HANDLE && target_process == CURRENT_PROCESS_HANDLE;
+    if (!same_process || source_handle != CURRENT_THREAD_PSEUDO_HANDLE || !target_handle_out) {
+        rt_log("[k32] DuplicateHandle(0x%x): only the current thread's pseudo-handle is duplicated", source_handle);
+        LAST_ERROR = ERROR_NOT_SUPPORTED;
+        return 0;
+    }
+    uint32_t handle = hnew(H_THREAD);
+    pthread_mutex_lock(&handles_mutex);
+    Handle *object = hget(handle);
+    object->thread = rt_thread();
+    object->duplicate = 1;
+    pthread_mutex_unlock(&handles_mutex);
+    wr32(target_handle_out, handle);
+    return 1;
+}
 // RT_F_THREAD_QOS: a Windows thread priority as the macOS QoS class, which decides which cores a thread may run on.
 // IDLE and the lowers are UTILITY, not BACKGROUND, which also throttles disk reads (the game streams from its loaders).
 // The game's main thread (no handle of its own) keeps USER_INTERACTIVE. Another thread that is already running can only
@@ -577,6 +623,10 @@ static qos_class_t priority_qos(int32_t priority) {
     if (priority == 0)
         return QOS_CLASS_DEFAULT;
     return QOS_CLASS_UTILITY;
+}
+// THREAD_PRIORITY_NORMAL: the runtime keeps no priority per thread (SetThreadPriority at most picks a QoS class)
+SHIM(kernel32_GetThreadPriority, 1) {
+    return 0;
 }
 SHIM(kernel32_SetThreadPriority, 2) {
     if (!(rt_game.features & RT_F_THREAD_QOS))
@@ -948,7 +998,16 @@ SHIM(kernel32_DeleteFileA, 1) {
 }
 SHIM(kernel32_CreateDirectoryA, 2) {
     char path[1024];
-    if (mkdir(rt_host_path(STR(0), path, sizeof path), 0755)) {
+    if ((rt_game.features2 & RT_F2_FOLDERS_ABOVE_EXIST) && rt_is_folder_above_mapped(STR(0))) {
+        LAST_ERROR = ERROR_ALREADY_EXISTS;
+        return 0;
+    }
+    int failed = mkdir(rt_host_path(STR(0), path, sizeof path), 0755);
+    if (trace_files < 0)
+        trace_files = getenv("RT_TRACE_FILES") != NULL;
+    if (trace_files)
+        rt_log("[file] CreateDirectory %s -> %s", path, failed ? strerror(errno) : "ok");
+    if (failed) {
         LAST_ERROR = errno == EEXIST ? ERROR_ALREADY_EXISTS : file_error();
         return 0;
     }
@@ -1386,6 +1445,7 @@ SHIM(kernel32_GetCommandLineA, 0) {
     return command_line;
 }
 static int dll_known(const char *name);
+int rt_optional_dll(const char *name);
 static uint32_t dll_load(const char *name);   // below (batch 2)
 const RtModule *rt_module_find(const char *name);   // rt32.c
 int rt_module_is_loaded(const RtModule *m);
@@ -1395,6 +1455,8 @@ uint32_t rt_module_load(CPU *c, const char *windows_path);
 static int module_handle_known(const char *name) {
     const RtModule *m = rt_module_find(name);
     if (m && rt_module_is_loaded(m))
+        return 1;
+    if (rt_optional_dll(name))
         return 1;
     return (rt_game.features & RT_F_SYSTEM_DLL_HANDLES) && dll_known(name);
 }
@@ -1417,6 +1479,14 @@ SHIM(kernel32_GetModuleHandleW, 1) {
     if (module_handle_known(name))
         return dll_load(name);
     LAST_ERROR = 126;   // ERROR_MOD_NOT_FOUND
+    return 0;
+}
+// A DLL's data export that the runtime provides (a variable, not a function), for GetProcAddress: its guest address,
+// or 0. None here; an optional runtime file defines this to provide some (winemetal32.c: ntdll's
+// __wine_unix_call_dispatcher).
+__attribute__((weak)) uint32_t rt_data_export(const char *dll, const char *name) {
+    (void)dll;
+    (void)name;
     return 0;
 }
 // (flags, name or an address in the module, out handle): the handle, as GetModuleHandle gives it
@@ -1720,8 +1790,15 @@ SHIM(kernel32_GetTimeZoneInformation, 1) { if (ARG(0)) memset(G2H(ARG(0)), 0, 17
 static char dll_names[64][64]; static int ndlls;
 const RtModule *rt_module_find(const char *name); const RtModule *rt_module_at(uint32_t base);   // rt32.c
 uint32_t rt_module_export(const RtModule *m, const char *name, uint32_t ord);
+// A system DLL that an optional runtime file provides, for GetModuleHandle and LoadLibrary: 1 if it does. None here
+// (winemetal32.c: ntdll, for DXMT's winemetal.dll).
+__attribute__((weak)) int rt_optional_dll(const char *name) {
+    (void)name;
+    return 0;
+}
 static int dll_known(const char *n) {
     if (rt_module_find(n)) return 1;
+    if (rt_optional_dll(n)) return 1;
     static const char *ok[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32", "oleaut32", "winmm",
         "ws2_32", "wsock32", "dinput8", "xinput1_3", "xinput1_4", "xinput9_1_0", "d3d9", "d3dx9_43", "steam_api",
         "dsound", "imm32", "iphlpapi", "psapi", "dbghelp", "msvcr110", "msvcp110", "x3daudio1_7", "xapofx1_5", "wininet", 0};
@@ -1768,6 +1845,9 @@ SHIM(kernel32_GetProcAddress, 2) {
       } }
     if (name < 0x10000u) { LAST_ERROR = 127; return 0; }   // by ordinal: not supported
     const char *n = G2H(name);
+    uint32_t data = rt_data_export(dll, n);
+    if (data)
+        return data;
     gfn f = rt_import_by_name(dll, n);
     if (!f && dll) {   // any shim the runtime has (I_<dll>_<name>), even if the game itself never imports it
         char sym[256], d[64]; snprintf(d, sizeof d, "%s", dll);
@@ -1796,7 +1876,7 @@ SHIM(kernel32_GetModuleFileNameW, 3) {   // (module, buf, size): the exe (or a r
 }
 
 // run another shim with its own argument frame below ours (the caller's return address and arguments stay intact)
-static uint32_t call_a(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args) {
+uint32_t rt_call_shim(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args) {
     uint32_t sp = c->esp; c->esp = sp - 4u * (uint32_t)(n + 1);
     wr32(c->esp, rd32(sp));
     for (int i = 0; i < n; i++) wr32(c->esp + 4 + 4u * (uint32_t)i, args[i]);
@@ -1827,14 +1907,14 @@ SHIM(kernel32_FlushFileBuffers, 1) { return 1; }
 SHIM(kernel32_GetFileSizeEx, 2) {   // via GetFileSize(h, &high)
     void I_kernel32_GetFileSize(CPU *);
     uint32_t h = ARG(0), out = ARG(1), hi = gcalloc(1, 4);
-    uint32_t a[2] = {h, hi}; uint32_t lo = call_a(c, I_kernel32_GetFileSize, 2, a); uint32_t high = rd32(hi); gfree(hi);
+    uint32_t a[2] = {h, hi}; uint32_t lo = rt_call_shim(c, I_kernel32_GetFileSize, 2, a); uint32_t high = rd32(hi); gfree(hi);
     if (lo == 0xFFFFFFFFu && LAST_ERROR) return 0;
     wr32(out, lo); wr32(out + 4, high); return 1;
 }
 SHIM(kernel32_GetCurrentDirectoryW, 2) {
     void I_kernel32_GetCurrentDirectoryA(CPU *);
     uint32_t n = ARG(0), buf = ARG(1), tmp = gmalloc(1024);
-    uint32_t a[2] = {1024, tmp}; call_a(c, I_kernel32_GetCurrentDirectoryA, 2, a);
+    uint32_t a[2] = {1024, tmp}; rt_call_shim(c, I_kernel32_GetCurrentDirectoryA, 2, a);
     uint16_t w[1024]; utf8_to_w(G2H(tmp), w, 1024); gfree(tmp);
     uint32_t len = (uint32_t)w_len(w);
     if (n <= len) return len + 1;
@@ -1846,7 +1926,7 @@ static uint32_t full_path(const char *in, char *out, size_t cap) {   // relative
     if ((in[0] && in[1] == ':') || in[0] == '\\' || in[0] == '/') snprintf(out, cap, "%s", in);
     else {
         CPU *c = rt_cpu(); uint32_t tmp = gmalloc(1024);
-        uint32_t a[2] = {1024, tmp}, ea = c->eax; call_a(c, I_kernel32_GetCurrentDirectoryA, 2, a); c->eax = ea;
+        uint32_t a[2] = {1024, tmp}, ea = c->eax; rt_call_shim(c, I_kernel32_GetCurrentDirectoryA, 2, a); c->eax = ea;
         snprintf(out, cap, "%s\\%s", (char *)G2H(tmp), in); gfree(tmp);
     }
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
@@ -1885,7 +1965,11 @@ SHIM(kernel32_GetComputerNameW, 2) {
     if (rd32(ARG(1)) <= len) { wr32(ARG(1), len + 1); LAST_ERROR = 111; return 0; }
     memcpy(G2H(ARG(0)), w, 8); wr32(ARG(1), len); return 1;
 }
-SHIM(kernel32_GetProcessId, 1) { return 1000; }
+SHIM(kernel32_GetProcessId, 1) {
+    if ((rt_game.features2 & RT_F2_OWN_PROCESS_ID) && ARG(0) == CURRENT_PROCESS_HANDLE)
+        return PROCESS_ID;
+    return 1000;
+}
 SHIM(kernel32_GetLocaleInfoW, 4) {   // English (US) for whatever is asked; enough for locale-name probes
     uint16_t w[16]; utf8_to_w("en-US", w, 16); uint32_t len = 6;
     if (!ARG(3)) return len;
@@ -1945,13 +2029,13 @@ SHIM(kernel32_SuspendThread, 1) { return 0; }
 SHIM(kernel32_WaitForMultipleObjectsEx, 5) {
     void I_kernel32_WaitForMultipleObjects(CPU *);
     uint32_t a[4] = {ARG(0), ARG(1), ARG(2), ARG(3)};   // the 4-argument version, without "alertable"
-    return call_a(c, I_kernel32_WaitForMultipleObjects, 4, a);
+    return rt_call_shim(c, I_kernel32_WaitForMultipleObjects, 4, a);
 }
 SHIM(kernel32_PulseEvent, 1) { return 1; }
 SHIM(kernel32_CreateEventW, 4) {
     void I_kernel32_CreateEventA(CPU *);
     uint32_t nm = 0; if (ARG(3)) { char b[260]; w_to_utf8(WSTR(3), b, sizeof b); nm = gstrdup(b); }
-    uint32_t a[4] = {ARG(0), ARG(1), ARG(2), nm}; uint32_t h = call_a(c, I_kernel32_CreateEventA, 4, a);
+    uint32_t a[4] = {ARG(0), ARG(1), ARG(2), nm}; uint32_t h = rt_call_shim(c, I_kernel32_CreateEventA, 4, a);
     if (nm) gfree(nm); return h;
 }
 SHIM(kernel32_OpenEventW, 3) { LAST_ERROR = 2; return 0; }
@@ -1986,12 +2070,12 @@ static void find_widen(uint32_t a, uint32_t w) {   // WIN32_FIND_DATAA (320 byte
 SHIM(kernel32_FindFirstFileW, 2) {
     char p[1024]; w_to_utf8(WSTR(0), p, sizeof p);
     uint32_t ps = gstrdup(p), a = gcalloc(1, 320), w = ARG(1);
-    uint32_t args[2] = {ps, a}; uint32_t h = call_a(c, I_kernel32_FindFirstFileA, 2, args); if (h != 0xFFFFFFFFu) find_widen(a, w);
+    uint32_t args[2] = {ps, a}; uint32_t h = rt_call_shim(c, I_kernel32_FindFirstFileA, 2, args); if (h != 0xFFFFFFFFu) find_widen(a, w);
     gfree(ps); gfree(a); return h;
 }
 SHIM(kernel32_FindNextFileW, 2) {
     uint32_t a = gcalloc(1, 320), w = ARG(1);
-    uint32_t args[2] = {ARG(0), a}; uint32_t r = call_a(c, I_kernel32_FindNextFileA, 2, args); if (r) find_widen(a, w);
+    uint32_t args[2] = {ARG(0), a}; uint32_t r = rt_call_shim(c, I_kernel32_FindNextFileA, 2, args); if (r) find_widen(a, w);
     gfree(a); return r;
 }
 // consoles: the game has none
@@ -2306,4 +2390,392 @@ SHIM(kernel32_GetWindowsDirectoryA, 2) {   // (buffer, size): length without the
     const char *w = "C:\\Windows"; uint32_t n = (uint32_t)strlen(w);
     if (!ARG(0) || ARG(1) <= n) return n + 1;
     memcpy(G2H(ARG(0)), w, n + 1); return n;
+}
+
+// ---------------- batch 4 (BioShock Remastered, Visual C++ 2015, and Wine's msvcp140.dll) ----------------
+void I_kernel32_CreateEventW(CPU *); void I_kernel32_CreateMutexA(CPU *); void I_kernel32_CreateSemaphoreA(CPU *);
+void I_kernel32_CreateSemaphoreW(CPU *); void I_kernel32_WaitForSingleObject(CPU *); void I_kernel32_GetLocaleInfoW(CPU *);
+void I_kernel32_CompareStringW(CPU *); void I_kernel32_MoveFileA(CPU *);
+FWD_W(CreateMutex, 2) FWD_W(CreateSemaphore, 3)
+SHIM(kernel32_InitializeCriticalSectionEx, 3) {
+    cs_init_fields(ARG(0));
+    cs_get(ARG(0));
+    return 1;
+}
+// (handle, milliseconds, alertable): no asynchronous procedure calls are queued, so alertable changes nothing
+SHIM(kernel32_WaitForSingleObjectEx, 3) {
+    uint32_t args[2] = { ARG(0), ARG(1) };
+    return rt_call_shim(c, I_kernel32_WaitForSingleObject, 2, args);
+}
+// (attributes, name, flags, access): CREATE_EVENT_MANUAL_RESET 1, CREATE_EVENT_INITIAL_SET 2
+SHIM(kernel32_CreateEventExW, 4) {
+    uint32_t args[4] = { ARG(0), (ARG(2) & 1) != 0, (ARG(2) & 2) != 0, ARG(1) };
+    return rt_call_shim(c, I_kernel32_CreateEventW, 4, args);
+}
+// (attributes, initial, maximum, name, flags, access)
+SHIM(kernel32_CreateSemaphoreExW, 6) {
+    uint32_t args[4] = { ARG(0), ARG(1), ARG(2), ARG(3) };
+    return rt_call_shim(c, I_kernel32_CreateSemaphoreW, 4, args);
+}
+// (name, level, WIN32_FILE_ATTRIBUTE_DATA *): attributes, creation/access/write times, size high, size low
+#define FILE_ATTRIBUTE_DATA_SIZE 36
+SHIM(kernel32_GetFileAttributesExA, 3) {
+    char path[1024];
+    struct stat st;
+    if (stat(rt_host_path(STR(0), path, sizeof path), &st)) {
+        LAST_ERROR = file_error();
+        return 0;
+    }
+    uint32_t data = ARG(2);
+    memset(G2H(data), 0, FILE_ATTRIBUTE_DATA_SIZE);
+    wr32(data, attrs_of(&st));
+    unix_to_filetime(st.st_birthtime, data + 4);
+    unix_to_filetime(st.st_atime, data + 12);
+    unix_to_filetime(st.st_mtime, data + 20);
+    wr32(data + 28, (uint32_t)((uint64_t)st.st_size >> 32));
+    wr32(data + 32, (uint32_t)st.st_size);
+    return 1;
+}
+// (from, to, flags): rename() replaces an existing file, as MOVEFILE_REPLACE_EXISTING (1) asks; without it, an
+// existing destination fails as on Windows
+#define MOVEFILE_REPLACE_EXISTING 1
+#define ERROR_ALREADY_EXISTS_FILE 183
+SHIM(kernel32_MoveFileExA, 3) {
+    char to[1024];
+    struct stat st;
+    if (ARG(1) && !(ARG(2) & MOVEFILE_REPLACE_EXISTING) && !stat(rt_host_path(STR(1), to, sizeof to), &st)) {
+        LAST_ERROR = ERROR_ALREADY_EXISTS_FILE;
+        return 0;
+    }
+    uint32_t args[2] = { ARG(0), ARG(1) };
+    return rt_call_shim(c, I_kernel32_MoveFileA, 2, args);
+}
+SHIM(kernel32_SetFileAttributesA, 2) {
+    return 1;
+}
+// (directory, free to the caller, total, free): the disk that holds the game's data folder
+SHIM(kernel32_GetDiskFreeSpaceExA, 4) {
+    struct statfs fs;
+    if (statfs(rt_data_dir[0] ? rt_data_dir : ".", &fs))
+        return 0;
+    uint64_t available = (uint64_t)fs.f_bavail * fs.f_bsize;
+    uint64_t total = (uint64_t)fs.f_blocks * fs.f_bsize;
+    uint64_t free_bytes = (uint64_t)fs.f_bfree * fs.f_bsize;
+    if (ARG(1)) wr64(ARG(1), available);
+    if (ARG(2)) wr64(ARG(2), total);
+    if (ARG(3)) wr64(ARG(3), free_bytes);
+    return 1;
+}
+void I_kernel32_GetFileAttributesExA(CPU *); void I_kernel32_MoveFileExA(CPU *);
+void I_kernel32_GetDiskFreeSpaceExA(CPU *);
+FWD_W(GetFileAttributesEx, 0) FWD_W(MoveFileEx, 0, 1) FWD_W(GetDiskFreeSpaceEx, 0)
+SHIM(kernel32_GetEnvironmentVariableA, 3) {   // no environment, as GetEnvironmentVariableW
+    LAST_ERROR = 203;   // ERROR_ENVVAR_NOT_FOUND
+    return 0;
+}
+// (source, destination, size in characters): nothing to expand, as ExpandEnvironmentStringsA; the length with the
+// terminator
+SHIM(kernel32_ExpandEnvironmentStringsW, 3) {
+    uint32_t n = (uint32_t)w_len(WSTR(0)) + 1;
+    if (ARG(1) && ARG(2) >= n)
+        memcpy(G2H(ARG(1)), WSTR(0), n * 2);
+    return n;
+}
+SHIM(kernel32_GetComputerNameA, 2) {   // "MAC", as GetComputerNameW
+    uint32_t length = 3;
+    if (rd32(ARG(1)) <= length) {
+        wr32(ARG(1), length + 1);
+        LAST_ERROR = 111;   // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    memcpy(G2H(ARG(0)), "MAC", length + 1);
+    wr32(ARG(1), length);
+    return 1;
+}
+// (locale name, type, buffer, size): as GetLocaleInfoW for English (US)
+SHIM(kernel32_GetLocaleInfoEx, 4) {
+    uint32_t args[4] = { LANG_EN_US, ARG(1), ARG(2), ARG(3) };
+    return rt_call_shim(c, I_kernel32_GetLocaleInfoW, 4, args);
+}
+SHIM(kernel32_LocaleNameToLCID, 2) {
+    return LANG_EN_US;
+}
+SHIM(kernel32_GetSystemDefaultLangID, 0) {
+    return LANG_EN_US;
+}
+// (locale name, flags, s1, n1, s2, n2, version, reserved, parameter): as CompareStringW
+SHIM(kernel32_CompareStringEx, 9) {
+    uint32_t args[6] = { LANG_EN_US, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5) };
+    return rt_call_shim(c, I_kernel32_CompareStringW, 6, args);
+}
+SHIM(kernel32_GetWindowsDirectoryW, 2) {   // (buffer, size): length without the terminator, or the size needed
+    uint16_t w[16];
+    utf8_to_w("C:\\Windows", w, 16);
+    uint32_t n = (uint32_t)w_len(w);
+    if (!ARG(0) || ARG(1) <= n)
+        return n + 1;
+    memcpy(G2H(ARG(0)), w, (n + 1) * 2);
+    return n;
+}
+// global atoms: a number per call (0xC000 up, as Windows' string atoms); nothing looks them up again here
+SHIM(kernel32_GlobalAddAtomW, 1) {
+    static uint32_t next_atom = 0xC000;
+    return __atomic_fetch_add(&next_atom, 1, __ATOMIC_RELAXED);
+}
+SHIM(kernel32_GlobalDeleteAtom, 1) {
+    return 0;
+}
+// (flags): the previous state; ES_CONTINUOUS alone, as for a thread that never set one
+SHIM(kernel32_SetThreadExecutionState, 1) {
+    return 0x80000000u;
+}
+SHIM(kernel32_lstrcmpA, 2) {
+    int result = strcmp(STR(0), STR(1));
+    return (uint32_t)(result < 0 ? -1 : result > 0);
+}
+SHIM(kernel32_GetTickCount64, 0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    c->edx = (uint32_t)(ms >> 32);
+    return (uint32_t)ms;
+}
+SHIM(kernel32_GetCurrentProcessorNumber, 0) {
+    return 0;
+}
+SHIM(kernel32_FlushProcessWriteBuffers, 0) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 0;
+}
+SHIM(kernel32_IsBadStringPtrA, 2) {
+    return 0;
+}
+SHIM(kernel32_IsBadStringPtrW, 2) {
+    return 0;
+}
+SHIM(kernel32_SetFileTime, 4) {
+    return 1;
+}
+// (file, BY_HANDLE_FILE_INFORMATION *): attributes, times, volume serial, size, link count, file index
+SHIM(kernel32_GetFileInformationByHandle, 2) {
+    Handle *file = hget(ARG(0));
+    struct stat st;
+    if (!file || file->type != H_FILE || fstat(file->fd, &st)) {
+        LAST_ERROR = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    uint32_t info = ARG(1);
+    memset(G2H(info), 0, 52);
+    wr32(info, attrs_of(&st));
+    unix_to_filetime(st.st_birthtime, info + 4);
+    unix_to_filetime(st.st_atime, info + 12);
+    unix_to_filetime(st.st_mtime, info + 20);
+    wr32(info + 28, (uint32_t)st.st_dev);
+    wr32(info + 32, (uint32_t)((uint64_t)st.st_size >> 32));
+    wr32(info + 36, (uint32_t)st.st_size);
+    wr32(info + 40, (uint32_t)st.st_nlink);
+    wr32(info + 44, (uint32_t)((uint64_t)st.st_ino >> 32));
+    wr32(info + 48, (uint32_t)st.st_ino);
+    return 1;
+}
+
+// Slim reader/writer locks and condition variables. Both are one zero-initialized word in guest memory that the game
+// never reads. Every operation on them holds srw_mutex, so the lock's word itself can be its state: bit 0 an
+// exclusive owner, the rest twice the number of shared owners. A condition variable's word counts its wake-ups;
+// a sleeper waits for it to change. All waiters share srw_wake (a wake-up for one wakes every sleeper to look again,
+// which condition variables allow).
+static pthread_mutex_t srw_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t srw_wake = PTHREAD_COND_INITIALIZER;
+#define SRW_EXCLUSIVE 1u
+#define SRW_SHARED 2u
+#define CONDITION_VARIABLE_LOCKMODE_SHARED 1
+#define ERROR_TIMEOUT 1460
+static void srw_acquire(uint32_t lock, int shared) {   // srw_mutex held
+    if (shared) {
+        while (rd32(lock) & SRW_EXCLUSIVE)
+            pthread_cond_wait(&srw_wake, &srw_mutex);
+        wr32(lock, rd32(lock) + SRW_SHARED);
+    } else {
+        while (rd32(lock))
+            pthread_cond_wait(&srw_wake, &srw_mutex);
+        wr32(lock, SRW_EXCLUSIVE);
+    }
+}
+static void srw_release(uint32_t lock, int shared) {   // srw_mutex held
+    wr32(lock, shared ? rd32(lock) - SRW_SHARED : 0);
+    pthread_cond_broadcast(&srw_wake);
+}
+static uint32_t srw_try(uint32_t lock, int shared) {
+    pthread_mutex_lock(&srw_mutex);
+    uint32_t state = rd32(lock);
+    int taken = shared ? !(state & SRW_EXCLUSIVE) : state == 0;
+    if (taken)
+        wr32(lock, shared ? state + SRW_SHARED : SRW_EXCLUSIVE);
+    pthread_mutex_unlock(&srw_mutex);
+    return (uint32_t)taken;
+}
+#define SRW_SHIMS(mode, shared)                                                                                       \
+    SHIM(kernel32_AcquireSRWLock##mode, 1) {                                                                          \
+        pthread_mutex_lock(&srw_mutex);                                                                               \
+        srw_acquire(ARG(0), shared);                                                                                  \
+        pthread_mutex_unlock(&srw_mutex);                                                                             \
+        return 0;                                                                                                     \
+    }                                                                                                                 \
+    SHIM(kernel32_ReleaseSRWLock##mode, 1) {                                                                          \
+        pthread_mutex_lock(&srw_mutex);                                                                               \
+        srw_release(ARG(0), shared);                                                                                  \
+        pthread_mutex_unlock(&srw_mutex);                                                                             \
+        return 0;                                                                                                     \
+    }                                                                                                                 \
+    SHIM(kernel32_TryAcquireSRWLock##mode, 1) {                                                                       \
+        return srw_try(ARG(0), shared);                                                                               \
+    }
+SRW_SHIMS(Exclusive, 0)
+SRW_SHIMS(Shared, 1)
+SHIM(kernel32_InitializeSRWLock, 1) {
+    wr32(ARG(0), 0);
+    return 0;
+}
+SHIM(kernel32_InitializeConditionVariable, 1) {
+    wr32(ARG(0), 0);
+    return 0;
+}
+// (condition variable, lock, milliseconds, flags): releases the lock, sleeps until woken or timed out, takes it back
+SHIM(kernel32_SleepConditionVariableSRW, 4) {
+    uint32_t variable = ARG(0), lock = ARG(1), ms = ARG(2);
+    int shared = (ARG(3) & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
+    struct timespec deadline;
+    if (ms != 0xFFFFFFFFu) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += ms / 1000;
+        deadline.tv_nsec += (long)(ms % 1000) * 1000000;
+        if (deadline.tv_nsec >= 1000000000) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000;
+        }
+    }
+    pthread_mutex_lock(&srw_mutex);
+    uint32_t wakeups = rd32(variable);
+    srw_release(lock, shared);
+    int timed_out = 0;
+    while (rd32(variable) == wakeups && !timed_out) {
+        if (ms == 0xFFFFFFFFu)
+            pthread_cond_wait(&srw_wake, &srw_mutex);
+        else
+            timed_out = pthread_cond_timedwait(&srw_wake, &srw_mutex, &deadline) == ETIMEDOUT;
+    }
+    srw_acquire(lock, shared);
+    pthread_mutex_unlock(&srw_mutex);
+    if (timed_out) {
+        LAST_ERROR = ERROR_TIMEOUT;
+        return 0;
+    }
+    return 1;
+}
+static void condition_wake(uint32_t variable) {
+    pthread_mutex_lock(&srw_mutex);
+    wr32(variable, rd32(variable) + 1);
+    pthread_cond_broadcast(&srw_wake);
+    pthread_mutex_unlock(&srw_mutex);
+}
+SHIM(kernel32_WakeConditionVariable, 1) {
+    condition_wake(ARG(0));
+    return 0;
+}
+SHIM(kernel32_WakeAllConditionVariable, 1) {
+    condition_wake(ARG(0));
+    return 0;
+}
+// (INIT_ONCE *, function, parameter, context *): runs function(once, parameter, context) the first time; later
+// callers wait for it. The word: 0 not run, 1 running, 2 done (the context it returned isn't kept).
+SHIM(kernel32_InitOnceExecuteOnce, 4) {
+    uint32_t once = ARG(0);
+    pthread_mutex_lock(&srw_mutex);
+    while (rd32(once) == 1)
+        pthread_cond_wait(&srw_wake, &srw_mutex);
+    if (rd32(once) == 2) {
+        pthread_mutex_unlock(&srw_mutex);
+        return 1;
+    }
+    wr32(once, 1);
+    pthread_mutex_unlock(&srw_mutex);
+    uint32_t args[3] = { once, ARG(2), ARG(3) };
+    uint32_t ok = guest_call(c, ARG(1), 3, args);
+    pthread_mutex_lock(&srw_mutex);
+    wr32(once, ok ? 2 : 0);
+    pthread_cond_broadcast(&srw_wake);
+    pthread_mutex_unlock(&srw_mutex);
+    return ok ? 1 : 0;
+}
+// ntdll (version *, family *, form *): a desktop running Windows 10 (10.0.19041), the only Windows that has this
+// function (GetVersionEx says Windows 7: a game that asks this knows it is on 10 or later)
+SHIM(ntdll_RtlGetDeviceFamilyInfoEnum, 3) {
+    if (ARG(0))
+        wr64(ARG(0), (10ull << 48) | (19041ull << 16));
+    if (ARG(1))
+        wr32(ARG(1), 3);   // DEVICEFAMILYINFOENUM_DESKTOP
+    if (ARG(2))
+        wr32(ARG(2), 0);
+    return 0;
+}
+// (thread, CONTEXT *): no thread's registers are read or written from outside it
+SHIM(kernel32_GetThreadContext, 2) {
+    LAST_ERROR = 50;   // ERROR_NOT_SUPPORTED
+    return 0;
+}
+SHIM(kernel32_SetThreadContext, 2) {
+    LAST_ERROR = 50;
+    return 0;
+}
+SHIM(kernel32_ProcessIdToSessionId, 2) {   // (process id, session *): the console session
+    if (ARG(1))
+        wr32(ARG(1), 1);
+    return 1;
+}
+// what FMOD Ex and Bink 2 import
+SHIM(kernel32_GetDriveTypeW, 1) { return 3; }   // DRIVE_FIXED
+SHIM(kernel32_DeviceIoControl, 8) {             // no devices to talk to (FMOD's CD audio)
+    LAST_ERROR = ERROR_NOT_SUPPORTED;
+    return 0;
+}
+SHIM(kernel32_CreateWaitableTimerA, 3) {
+    LAST_ERROR = ERROR_NOT_SUPPORTED;
+    return 0;
+}
+SHIM(kernel32_SetWaitableTimer, 6) {
+    LAST_ERROR = ERROR_INVALID_HANDLE;
+    return 0;
+}
+SHIM(kernel32_OpenEventA, 3) {   // as OpenEventW: no named event made elsewhere to open
+    LAST_ERROR = ERROR_FILE_NOT_FOUND;
+    return 0;
+}
+SHIM(kernel32_OpenThread, 3) {   // (access, inherit, thread id): handles to other threads by id aren't kept
+    LAST_ERROR = ERROR_NOT_SUPPORTED;
+    return 0;
+}
+// (name, OFSTRUCT *, style): only OF_EXIST, the use that remains in new code; HFILE_ERROR otherwise
+SHIM(kernel32_OpenFile, 3) {
+    void I_kernel32_GetFileAttributesA(CPU *);
+    if (ARG(2) & 0x4000) {   // OF_EXIST
+        uint32_t args[1] = { ARG(0) };
+        if (rt_call_shim(c, I_kernel32_GetFileAttributesA, 1, args) != 0xFFFFFFFFu)
+            return 1;
+        return 0xFFFFFFFFu;
+    }
+    LAST_ERROR = ERROR_NOT_SUPPORTED;
+    return 0xFFFFFFFFu;
+}
+// (name, info level, data, search op, filter, flags): FindExInfoStandard/Basic fill the same WIN32_FIND_DATAA
+SHIM(kernel32_FindFirstFileExA, 6) {
+    void I_kernel32_FindFirstFileA(CPU *);
+    uint32_t args[2] = { ARG(0), ARG(2) };
+    return rt_call_shim(c, I_kernel32_FindFirstFileA, 2, args);
+}
+// (thread, wide name): logged as SetThreadName's exception is
+SHIM(kernel32_SetThreadDescription, 2) {
+    char name[128];
+    w_to_utf8(WSTR(1), name, sizeof name);
+    rt_log("[k32] thread handle 0x%x is \"%s\"", ARG(0), name);
+    return 0;   // S_OK
 }

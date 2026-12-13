@@ -580,3 +580,289 @@ SHIM(shell32_ShellExecuteA, 6) {   // opening a web page or file from the game: 
 SHIM(comctl32_InitCommonControlsEx, 1) { return 1; }
 SHIM(comctl32_ImageList_LoadImageA, 7) { return 0; }
 SHIM(comctl32_ImageList_Destroy, 1) { return 1; }
+
+// ---------------- batch 4 (BioShock Remastered) ----------------
+#include <CommonCrypto/CommonDigest.h>
+// MD5 is what CALG_MD5 asks for; CommonCrypto marks it deprecated for new designs
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <uuid/uuid.h>
+// advapi32's CryptoAPI, for what games use it for: random bytes and MD5/SHA-1/SHA-256 hashes (CommonCrypto)
+#define CALG_MD5 0x8003
+#define CALG_SHA1 0x8004
+#define CALG_SHA_256 0x800C
+#define HP_HASHVAL 2
+#define HP_HASHSIZE 4
+#define NTE_BAD_ALGID 0x80090008u
+#define CRYPT_HASHES 64
+typedef struct {
+    uint32_t algorithm;   // 0: a free slot
+    union {
+        CC_MD5_CTX md5;
+        CC_SHA1_CTX sha1;
+        CC_SHA256_CTX sha256;
+    };
+} CryptHash;
+static CryptHash crypt_hashes[CRYPT_HASHES];
+static pthread_mutex_t crypt_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define CRYPT_HASH_HANDLE(i) (0x70000u + (uint32_t)(i))
+static CryptHash *crypt_hash(uint32_t handle) {
+    uint32_t i = handle - 0x70000u;
+    return i < CRYPT_HASHES && crypt_hashes[i].algorithm ? &crypt_hashes[i] : NULL;
+}
+SHIM(advapi32_CryptAcquireContextA, 5) {   // (provider *, container, name, type, flags): one provider
+    if (ARG(0))
+        wr32(ARG(0), 0x7FFF0001u);
+    return 1;
+}
+SHIM(advapi32_CryptReleaseContext, 2) {
+    return 1;
+}
+SHIM(advapi32_CryptGenRandom, 3) {   // (provider, length, buffer)
+    if (ARG(1))
+        arc4random_buf(G2H(ARG(2)), ARG(1));
+    return 1;
+}
+SHIM(advapi32_CryptCreateHash, 5) {   // (provider, algorithm, key, flags, hash *)
+    uint32_t algorithm = ARG(1);
+    if (algorithm != CALG_MD5 && algorithm != CALG_SHA1 && algorithm != CALG_SHA_256) {
+        LAST_ERROR = NTE_BAD_ALGID;
+        return 0;
+    }
+    pthread_mutex_lock(&crypt_mutex);
+    int i = 0;
+    while (i < CRYPT_HASHES && crypt_hashes[i].algorithm)
+        i++;
+    if (i < CRYPT_HASHES) {
+        crypt_hashes[i].algorithm = algorithm;
+        if (algorithm == CALG_MD5)
+            CC_MD5_Init(&crypt_hashes[i].md5);
+        else if (algorithm == CALG_SHA1)
+            CC_SHA1_Init(&crypt_hashes[i].sha1);
+        else
+            CC_SHA256_Init(&crypt_hashes[i].sha256);
+    }
+    pthread_mutex_unlock(&crypt_mutex);
+    if (i == CRYPT_HASHES) {
+        LAST_ERROR = 8;   // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+    wr32(ARG(4), CRYPT_HASH_HANDLE(i));
+    return 1;
+}
+SHIM(advapi32_CryptHashData, 4) {   // (hash, data, length, flags)
+    CryptHash *hash = crypt_hash(ARG(0));
+    if (!hash) {
+        LAST_ERROR = 6;
+        return 0;
+    }
+    const void *data = G2H(ARG(1));
+    if (hash->algorithm == CALG_MD5)
+        CC_MD5_Update(&hash->md5, data, ARG(2));
+    else if (hash->algorithm == CALG_SHA1)
+        CC_SHA1_Update(&hash->sha1, data, ARG(2));
+    else
+        CC_SHA256_Update(&hash->sha256, data, ARG(2));
+    return 1;
+}
+// (hash, parameter, data, length *, flags): HP_HASHSIZE, or HP_HASHVAL, which finishes the hash (as on Windows)
+SHIM(advapi32_CryptGetHashParam, 5) {
+    CryptHash *hash = crypt_hash(ARG(0));
+    if (!hash) {
+        LAST_ERROR = 6;
+        return 0;
+    }
+    uint32_t size = hash->algorithm == CALG_MD5 ? 16 : hash->algorithm == CALG_SHA1 ? 20 : 32;
+    uint32_t parameter = ARG(1), data = ARG(2), length = ARG(3);
+    uint32_t needed = parameter == HP_HASHSIZE ? 4 : size;
+    if (parameter != HP_HASHSIZE && parameter != HP_HASHVAL) {
+        LAST_ERROR = 0x80090027u;   // NTE_BAD_TYPE
+        return 0;
+    }
+    if (!data || rd32(length) < needed) {
+        wr32(length, needed);
+        if (!data)
+            return 1;
+        LAST_ERROR = 234;   // ERROR_MORE_DATA
+        return 0;
+    }
+    if (parameter == HP_HASHSIZE) {
+        wr32(data, size);
+    } else {
+        unsigned char digest[32];
+        if (hash->algorithm == CALG_MD5)
+            CC_MD5_Final(digest, &hash->md5);
+        else if (hash->algorithm == CALG_SHA1)
+            CC_SHA1_Final(digest, &hash->sha1);
+        else
+            CC_SHA256_Final(digest, &hash->sha256);
+        memcpy(G2H(data), digest, size);
+    }
+    wr32(length, needed);
+    return 1;
+}
+#pragma clang diagnostic pop
+SHIM(advapi32_CryptDestroyHash, 1) {
+    CryptHash *hash = crypt_hash(ARG(0));
+    if (hash)
+        hash->algorithm = 0;
+    return 1;
+}
+// (HW_PROFILE_INFOA *): docking state, the profile's GUID as a string, its name; the same GUID on every run
+SHIM(advapi32_GetCurrentHwProfileA, 1) {
+    uint32_t info = ARG(0);
+    memset(G2H(info), 0, 4 + 39 + 80);
+    wr32(info, 1);   // DOCKINFO_UNDOCKED
+    snprintf((char *)G2H(info + 4), 39, "{6b29fc40-ca47-1067-b31d-00dd010662da}");
+    snprintf((char *)G2H(info + 43), 80, "Mac");
+    return 1;
+}
+// rpcrt4: random (version 4) UUIDs, and their text
+SHIM(rpcrt4_UuidCreate, 1) {   // RPC_S_OK
+    uuid_t uuid;
+    uuid_generate_random(uuid);
+    // a GUID's first three fields are little-endian
+    uint8_t *out = G2H(ARG(0));
+    out[0] = uuid[3]; out[1] = uuid[2]; out[2] = uuid[1]; out[3] = uuid[0];
+    out[4] = uuid[5]; out[5] = uuid[4]; out[6] = uuid[7]; out[7] = uuid[6];
+    memcpy(out + 8, uuid + 8, 8);
+    return 0;
+}
+SHIM(rpcrt4_UuidToStringA, 2) {   // (uuid, char ** out): freed with RpcStringFreeA
+    const uint8_t *g = G2H(ARG(0));
+    char text[40];
+    snprintf(text, sizeof text, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             (unsigned)(g[0] | g[1] << 8 | g[2] << 16 | (uint32_t)g[3] << 24), (unsigned)(g[4] | g[5] << 8),
+             (unsigned)(g[6] | g[7] << 8), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    wr32(ARG(1), gstrdup(text));
+    return 0;
+}
+SHIM(rpcrt4_RpcStringFreeA, 1) {
+    if (ARG(0) && rd32(ARG(0))) {
+        gfree(rd32(ARG(0)));
+        wr32(ARG(0), 0);
+    }
+    return 0;
+}
+SHIM(secur32_GetUserNameExA, 3) {   // no domain account
+    LAST_ERROR = 1332;   // ERROR_NONE_MAPPED
+    return 0;
+}
+SHIM(msimg32_TransparentBlt, 11) {
+    return 1;
+}
+SHIM(comdlg32_ChooseColorA, 1) {   // cancelled
+    return 0;
+}
+SHIM(comctl32__TrackMouseEvent, 1) {
+    return 1;
+}
+// AMD's GPU Services library (amd_ags_x86.dll, cdecl): not an AMD driver, so initializing fails and the game takes its
+// generic path
+#define AGS_FAILURE 1
+CSHIM(amd_ags_x86_agsInit) {   // (AGSContext **, const AGSConfiguration *, AGSGPUInfo *)
+    if (ARG(0))
+        wr32(ARG(0), 0);
+    return AGS_FAILURE;
+}
+CSHIM(amd_ags_x86_agsDeInit) {
+    return 0;
+}
+// crypt32: no certificate stores. Each fails (or frees nothing), with its stdcall arguments popped
+SHIM(crypt32_CertOpenStore, 5) { LAST_ERROR = 2; return 0; }
+SHIM(crypt32_CertCloseStore, 2) { return 1; }
+SHIM(crypt32_CertAddCertificateContextToStore, 4) { LAST_ERROR = 6; return 0; }
+SHIM(crypt32_CertEnumCertificatesInStore, 2) { LAST_ERROR = 0x80092004u; return 0; }   // CRYPT_E_NOT_FOUND
+SHIM(crypt32_CertFindCertificateInStore, 6) { LAST_ERROR = 0x80092004u; return 0; }
+SHIM(crypt32_CertFindExtension, 3) { return 0; }
+SHIM(crypt32_CertFreeCertificateContext, 1) { return 1; }
+SHIM(crypt32_CertCreateCertificateChainEngine, 2) { LAST_ERROR = 50; return 0; }
+SHIM(crypt32_CertFreeCertificateChainEngine, 1) { return 0; }
+SHIM(crypt32_CertGetCertificateChain, 8) { LAST_ERROR = 50; return 0; }
+SHIM(crypt32_CertFreeCertificateChain, 1) { return 0; }
+SHIM(crypt32_CertGetNameStringA, 6) {   // (context, type, flags, parameter, buffer, size): an empty name
+    if (ARG(4) && ARG(5))
+        wr8(ARG(4), 0);
+    return 1;
+}
+SHIM(crypt32_CryptDecodeObjectEx, 8) { LAST_ERROR = 50; return 0; }
+SHIM(crypt32_CryptQueryObject, 11) { LAST_ERROR = 50; return 0; }
+SHIM(crypt32_CryptStringToBinaryA, 7) { LAST_ERROR = 50; return 0; }
+SHIM(crypt32_PFXImportCertStore, 3) { LAST_ERROR = 50; return 0; }
+// shell32: dropped files and the notification area, which the game's window doesn't take part in
+SHIM(shell32_DragFinish, 1) { return 0; }
+SHIM(shell32_DragQueryPoint, 2) { return 0; }
+SHIM(shell32_Shell_NotifyIconA, 2) { return 1; }
+// gdi32's D3DKMT (the Windows display kernel's interface): DXMT's DLLs import it for shared resources and adapter
+// queries. There's no such kernel here: each fails with STATUS_NOT_SUPPORTED, its stdcall arguments popped.
+#define STATUS_NOT_SUPPORTED 0xC00000BBu
+#define D3DKMT_UNSUPPORTED(name) SHIM(gdi32_##name, 1) { return STATUS_NOT_SUPPORTED; }
+D3DKMT_UNSUPPORTED(D3DKMTOpenAdapterFromLuid) D3DKMT_UNSUPPORTED(D3DKMTCloseAdapter) D3DKMT_UNSUPPORTED(D3DKMTEscape)
+D3DKMT_UNSUPPORTED(D3DKMTCreateDevice) D3DKMT_UNSUPPORTED(D3DKMTDestroyDevice)
+D3DKMT_UNSUPPORTED(D3DKMTCreateAllocation2) D3DKMT_UNSUPPORTED(D3DKMTDestroyAllocation)
+D3DKMT_UNSUPPORTED(D3DKMTCreateKeyedMutex2) D3DKMT_UNSUPPORTED(D3DKMTOpenKeyedMutex2)
+D3DKMT_UNSUPPORTED(D3DKMTDestroyKeyedMutex) D3DKMT_UNSUPPORTED(D3DKMTAcquireKeyedMutex)
+D3DKMT_UNSUPPORTED(D3DKMTReleaseKeyedMutex) D3DKMT_UNSUPPORTED(D3DKMTCreateSynchronizationObject2)
+D3DKMT_UNSUPPORTED(D3DKMTDestroySynchronizationObject) D3DKMT_UNSUPPORTED(D3DKMTOpenSyncObjectFromNtHandle2)
+D3DKMT_UNSUPPORTED(D3DKMTOpenResource2) D3DKMT_UNSUPPORTED(D3DKMTOpenResourceFromNtHandle)
+D3DKMT_UNSUPPORTED(D3DKMTQueryResourceInfo) D3DKMT_UNSUPPORTED(D3DKMTQueryResourceInfoFromNtHandle)
+D3DKMT_UNSUPPORTED(D3DKMTOpenNtHandleFromName)
+// (count, objects, attributes, access, shared handle *)
+SHIM(gdi32_D3DKMTShareObjects, 5) { return STATUS_NOT_SUPPORTED; }
+// winmm's waveOut and waveIn: no wave devices here (sound goes through DirectSound or XAudio2), so a library that
+// counts them (FMOD Ex, Bink) picks its DirectSound output
+#define MMSYSERR_BADDEVICEID 2
+#define MMSYSERR_INVALHANDLE 5
+SHIM(winmm_waveOutGetNumDevs, 0) { return 0; }
+SHIM(winmm_waveInGetNumDevs, 0) { return 0; }
+SHIM(winmm_waveOutGetDevCapsA, 3) { return MMSYSERR_BADDEVICEID; }
+SHIM(winmm_waveOutGetDevCapsW, 3) { return MMSYSERR_BADDEVICEID; }
+SHIM(winmm_waveInGetDevCapsA, 3) { return MMSYSERR_BADDEVICEID; }
+SHIM(winmm_waveInGetDevCapsW, 3) { return MMSYSERR_BADDEVICEID; }
+SHIM(winmm_waveOutOpen, 6) { return MMSYSERR_BADDEVICEID; }
+SHIM(winmm_waveInOpen, 6) { return MMSYSERR_BADDEVICEID; }
+// no device was opened, so every handle is invalid
+SHIM(winmm_waveOutClose, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutReset, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutRestart, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutPause, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutSetVolume, 2) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutPrepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutUnprepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutWrite, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveOutGetPosition, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInClose, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInReset, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInStart, 1) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInPrepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInUnprepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(winmm_waveInAddBuffer, 3) { return MMSYSERR_INVALHANDLE; }
+// msacm32 (the Audio Compression Manager): no codecs, so FMOD decodes its ACM formats (MS ADPCM WAVs) itself or not
+#define ACMERR_NOTPOSSIBLE 512
+SHIM(msacm32_acmFormatSuggest, 5) { return ACMERR_NOTPOSSIBLE; }
+SHIM(msacm32_acmStreamOpen, 8) { return ACMERR_NOTPOSSIBLE; }
+SHIM(msacm32_acmStreamSize, 4) { return MMSYSERR_INVALHANDLE; }
+SHIM(msacm32_acmStreamPrepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(msacm32_acmStreamUnprepareHeader, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(msacm32_acmStreamConvert, 3) { return MMSYSERR_INVALHANDLE; }
+SHIM(advapi32_RegEnumKeyA, 4) { return 259; }   // (key, index, name, size): ERROR_NO_MORE_ITEMS, as RegEnumKeyExA
+SHIM(ole32_PropVariantClear, 1) {   // PROPVARIANT is 16 bytes; nothing here allocates what one points at
+    if (ARG(0))
+        memset(G2H(ARG(0)), 0, 16);
+    return 0;
+}
+// (wide "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}", GUID *)
+SHIM(ole32_CLSIDFromString, 2) {
+    char text[64];
+    w_to_utf8(WSTR(0), text, sizeof text);
+    unsigned d1, d2, d3, b[8];
+    if (sscanf(text, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
+               &b[6], &b[7]) != 11)
+        return 0x800401F3u;   // CO_E_CLASSSTRING
+    wr32(ARG(1), d1);
+    wr16(ARG(1) + 4, (uint16_t)d2);
+    wr16(ARG(1) + 6, (uint16_t)d3);
+    for (int k = 0; k < 8; k++)
+        wr8(ARG(1) + 8 + k, (uint8_t)b[k]);
+    return 0;
+}

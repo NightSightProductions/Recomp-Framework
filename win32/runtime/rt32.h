@@ -66,6 +66,8 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void rt_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 void rt_game_on_fatal(void) __attribute__((weak));   // optional, in the game project: called by rt_fatal before abort
 uint32_t guest_call(CPU *c, uint32_t addr, int nargs, const uint32_t *args);   // any convention: esp restored
+// run another shim with its own argument frame below the caller's (kernel32.c): a shim built on another shim
+uint32_t rt_call_shim(CPU *c, void (*fn)(CPU *), int n, const uint32_t *args);
 uint32_t rt_host_fn(gfn f, const char *name);   // native function -> guest-callable address (stdcall/cdecl as f does)
 uint32_t rt_host_fn_ctx(void (*f)(CPU *, uintptr_t), uintptr_t ctx, const char *name);   // same, with a context value
 gfn rt_import_by_name(const char *dll, const char *name);   // shim for GetProcAddress
@@ -184,7 +186,16 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // the child window under the cursor, in its coordinates, as on Windows
 #define RT_F2_FIT_DRAWABLE        (1u << 2)    // cocoa: the game's layer keeps its drawable's size and aspect, fitted in
                                                // the window on black (host fitted_drawable), mouse positions inside it
+#define RT_F2_CS_DEBUG_INFO       (1u << 3)    // InitializeCriticalSection gives each section a zeroed DebugInfo block,
+                                               // as Windows 7 and Wine do, instead of -1 (Windows 8+): for code that
+                                               // writes to it (Wine's msvcp140 names its _Lockit sections there)
+#define RT_F2_FOLDERS_ABOVE_EXIST (1u << 4)    // CreateDirectoryA/W on a folder above the save or game folder (C:\Users,
+                                               // C:\Users\Player) fails with ERROR_ALREADY_EXISTS, as _wmkdir does, so
+                                               // a game that makes its save path one folder at a time gets past them
+#define RT_F2_OWN_PROCESS_ID      (1u << 5)    // GetProcessId(GetCurrentProcess()) gives GetCurrentProcessId's id (the one
+                                               // GetWindowThreadProcessId reports) instead of 1000: DXMT compares them
 extern RtGame32 rt_game;
+int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
 const char *rt_host_path(const char *win, char *out, size_t n);

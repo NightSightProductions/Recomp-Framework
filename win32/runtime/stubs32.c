@@ -128,3 +128,27 @@ SHIM(msimg32_AlphaBlend, 11) { return 1; }
 SHIM(advapi32_RegCreateKeyExA, 9) { return 5; }   // ERROR_ACCESS_DENIED: nothing is written to a registry
 SHIM(advapi32_RegSetValueExA, 6) { return 6; }    // ERROR_INVALID_HANDLE
 SHIM(powrprof_CallNtPowerInformation, 5) { return 0xC0000001u; }
+// batch 4 (BioShock Remastered): GDI that draws nothing (gdi32.c, with GDI = 1, has real ones of some)
+WEAK_SHIM(gdi32_CreateBitmap, 5) { return 0x30020; }
+WEAK_SHIM(gdi32_CreateDIBitmap, 6) { return 0x30021; }
+WEAK_SHIM(gdi32_CreateDCW, 4) { return 0x30022; }
+WEAK_SHIM(gdi32_CreateFontW, 14) { return 0x30023; }
+WEAK_SHIM(gdi32_DescribePixelFormat, 4) { return 0; }
+WEAK_SHIM(gdi32_ExtTextOutA, 8) { return 1; }
+WEAK_SHIM(gdi32_GetPixel, 3) { return 0; }
+WEAK_SHIM(gdi32_PatBlt, 6) { return 1; }
+WEAK_SHIM(gdi32_GetTextExtentPoint32A, 4) {   // (dc, text, count, SIZE *): 8 by 16 pixels a character
+    if (ARG(3)) {
+        wr32(ARG(3), 8 * ARG(2));
+        wr32(ARG(3) + 4, 16);
+    }
+    return 1;
+}
+// the gamma ramp (three arrays of 256 WORDs): a straight line, and setting it changes nothing on the Mac's display
+WEAK_SHIM(gdi32_GetDeviceGammaRamp, 2) {
+    for (uint32_t channel = 0; channel < 3; channel++)
+        for (uint32_t i = 0; i < 256; i++)
+            wr16(ARG(1) + 2 * (channel * 256 + i), (uint16_t)(i * 257));
+    return 1;
+}
+WEAK_SHIM(gdi32_SetDeviceGammaRamp, 2) { return 1; }

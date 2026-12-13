@@ -335,3 +335,48 @@ SHIM(ws2_32_getaddrinfo, 4) {   // (node, service, hints, ADDRINFOA **result) ->
     return first ? 0 : 11001;
 }
 SHIM(ws2_32_freeaddrinfo, 1) { for (uint32_t e = ARG(0); e; ) { uint32_t n = rd32(e + 28); gfree(e); e = n; } return 0; }
+
+// ---------------- batch 4 (BioShock Remastered): WSA events ----------------
+// The events are kernel32 events. Sockets don't signal them (WSAEventSelect isn't supported), so a game that waits on
+// one for network activity waits for its timeout.
+void I_kernel32_CreateEventA(CPU *); void I_kernel32_CloseHandle(CPU *); void I_kernel32_SetEvent(CPU *);
+void I_kernel32_ResetEvent(CPU *); void I_kernel32_WaitForMultipleObjects(CPU *);
+#define WSAEOPNOTSUPP 10045
+SHIM(ws2_32_WSACreateEvent, 0) {   // manual reset, not signaled
+    uint32_t args[4] = { 0, 1, 0, 0 };
+    return rt_call_shim(c, I_kernel32_CreateEventA, 4, args);
+}
+SHIM(ws2_32_WSACloseEvent, 1) {
+    uint32_t args[1] = { ARG(0) };
+    return rt_call_shim(c, I_kernel32_CloseHandle, 1, args);
+}
+SHIM(ws2_32_WSASetEvent, 1) {
+    uint32_t args[1] = { ARG(0) };
+    return rt_call_shim(c, I_kernel32_SetEvent, 1, args);
+}
+SHIM(ws2_32_WSAResetEvent, 1) {
+    uint32_t args[1] = { ARG(0) };
+    return rt_call_shim(c, I_kernel32_ResetEvent, 1, args);
+}
+// (count, events, wait all, timeout, alertable): as WaitForMultipleObjects (WSA_WAIT_EVENT_0 is WAIT_OBJECT_0)
+SHIM(ws2_32_WSAWaitForMultipleEvents, 5) {
+    uint32_t args[4] = { ARG(0), ARG(1), ARG(2), ARG(3) };
+    return rt_call_shim(c, I_kernel32_WaitForMultipleObjects, 4, args);
+}
+SHIM(ws2_32_WSAEventSelect, 3) {
+    LAST_ERROR = WSAEOPNOTSUPP;
+    return 0xFFFFFFFFu;   // SOCKET_ERROR
+}
+SHIM(ws2_32_WSAEnumNetworkEvents, 3) {   // (socket, event, WSANETWORKEVENTS *): nothing happened
+    if (ARG(2))
+        memset(G2H(ARG(2)), 0, 44);
+    return 0;
+}
+// (family, text, address): AF_INET (2) as on the host; AF_INET6 is 23 on Windows
+SHIM(ws2_32_inet_pton, 3) {
+    int family = ARG(0) == 23 ? AF_INET6 : (int)ARG(0);
+    return (uint32_t)inet_pton(family, STR(1), G2H(ARG(2)));
+}
+// the asynchronous lookups (window-message replies) aren't offered: FMOD's net streams fall back or fail
+SHIM(wsock32_ord103, 5) { LAST_ERROR = 10045; return 0; }               // WSAAsyncGetHostByName: WSAEOPNOTSUPP
+SHIM(wsock32_ord108, 1) { LAST_ERROR = 10022; return SOCKET_ERROR; }    // WSACancelAsyncRequest: WSAEINVAL

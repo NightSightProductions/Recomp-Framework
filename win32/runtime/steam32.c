@@ -703,15 +703,19 @@ static const SteamIface *find_iface(const char *version) {
         if (!strcasecmp(steam_ifaces[i].version, version))
             return &steam_ifaces[i];
     // family match: same name without the trailing number ("SteamFriends018" -> "SteamFriends017"); exact_only rows
-    // (older SDK versions added for one game) never match this way, so they don't change what other games get
+    // (older SDK versions added for one game) never match this way, so they don't change what other games get. The
+    // rest of the row's version must be the number alone: "SteamUser020" is not of "SteamUserStats013"'s family
     size_t family_length = strlen(version);
     while (family_length && version[family_length - 1] >= '0' && version[family_length - 1] <= '9')
         family_length--;
     const SteamIface *best = NULL;
-    for (int i = 0; i < NSTEAM_IFACES; i++)
-        if (!steam_ifaces[i].exact_only && !strncasecmp(steam_ifaces[i].version, version, family_length) &&
-            strlen(steam_ifaces[i].version) > family_length)
+    for (int i = 0; i < NSTEAM_IFACES; i++) {
+        const char *row = steam_ifaces[i].version;
+        if (steam_ifaces[i].exact_only || strncasecmp(row, version, family_length) || !row[family_length])
+            continue;
+        if (strspn(row + family_length, "0123456789") == strlen(row + family_length))
             best = &steam_ifaces[i];
+    }
     if (best)
         rt_log("[steam] no table for %s: using %s's (check the slots the game calls)", version, best->version);
     // ISteamClient's json entry has no version string

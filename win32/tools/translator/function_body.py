@@ -18,6 +18,8 @@ LOOPS = ("loop", "loope", "loopne", "jecxz", "jcxz")
 JUMP_TABLE_SEARCH_BYTES = 96
 # how many instructions before the table load to look for its bound check
 NEARBY_INSTRUCTIONS = 11
+# --table-memory-bounds: how far before the index's load to look for the bound check on the same memory
+MEMORY_BOUND_INSTRUCTIONS = 24
 # the entry limit of a table without a bound check found
 DEFAULT_TABLE_ENTRIES = 4096
 # a table read backwards from its end (--discover2): at most this many entries, all near the jump
@@ -44,6 +46,11 @@ def register_operand(op):
 def nearby_before(k):
     """Indices of the instructions shortly before the one at index k, nearest first."""
     return range(k - 1, max(-1, k - 1 - NEARBY_INSTRUCTIONS), -1)
+
+
+def same_memory(a, b):
+    """Whether two memory operands address the same place: segment, base, index, scale and displacement."""
+    return (a.segment, a.base, a.index, a.scale, a.disp) == (b.segment, b.base, b.index, b.scale, b.disp)
 
 
 def by_address(instructions):
@@ -231,7 +238,26 @@ class FunctionBody:
                 continue
             if mnemonic == "movzx" and sets_index and ops[1].type == X.X86_OP_MEM:
                 return self.byte_table_bound(before, j, ops[1].mem)
+            if options.TABLE_MEMORY_BOUNDS and mnemonic == "mov" and sets_index and len(ops) == 2 \
+                    and ops[1].type == X.X86_OP_MEM:
+                return self.memory_bound(before, j, ops[1].mem)
             if sets_index and mnemonic not in ("test", "cmp"):
+                return None
+        return None
+
+    def memory_bound(self, before, j, memory):
+        """The index was loaded from memory at before[j]: the entry count from a cmp of that same memory with an
+        immediate shortly before it (N + 1), provided nothing in between changes the registers that address it."""
+        address_registers = [register for register in (memory.base, memory.index) if register]
+        for i in range(j - 1, max(-1, j - 1 - MEMORY_BOUND_INSTRUCTIONS), -1):
+            instruction = before[i]
+            ops = instruction.operands
+            if instruction.mnemonic == "cmp" and len(ops) == 2 and ops[0].type == X.X86_OP_MEM \
+                    and ops[1].type == X.X86_OP_IMM and same_memory(ops[0].mem, memory):
+                return (ops[1].imm & ADDRESS_MASK) + 1
+            if any(self.writes_register(instruction, register) for register in address_registers):
+                return None
+            if instruction.mnemonic in ("call", "ret", "jmp"):
                 return None
         return None
 

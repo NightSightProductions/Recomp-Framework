@@ -1,0 +1,187 @@
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 8224a0c..00d5b7d 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -826,7 +826,7 @@ public:
+ 
+   Reference<Library>
+   newLibrary(const void *bytecode, uint64_t bytecode_length, Error &error) {
+-    auto data = DispatchData_alloc_init((uint64_t)bytecode, bytecode_length);
++    auto data = DispatchData_alloc_init(WMTAccessiblePointer(bytecode), bytecode_length);
+     auto ret = Reference<Library>(MTLDevice_newLibrary(handle, data, &error.handle));
+     NSObject_release(data);
+     return ret;
+@@ -1100,7 +1100,7 @@ MakeDispatchData(uint64_t native_ptr, uint64_t length) {
+ 
+ inline Reference<DispatchData>
+ MakeDispatchData(void *native_ptr, uint64_t length) {
+-  return Reference<DispatchData>(DispatchData_alloc_init((uint64_t)native_ptr, length));
++  return Reference<DispatchData>(DispatchData_alloc_init(WMTAccessiblePointer(native_ptr), length));
+ }
+ 
+ inline Object
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2776e47..e6a301c 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1866,12 +1866,24 @@ thunk_SM50GetArgumentsInfo(void *args) {
+   return STATUS_SUCCESS;
+ }
+ 
++#ifdef DXMT_NATIVE
++/*
++ * A 32-bit caller in the same process (a static recompilation running 32-bit Windows code, which reaches this
++ * library through __wine_unix_call_wow64_funcs) keeps its memory in a window that starts here; the program sets it
++ * before its first call. 0, as under Wine, for memory in the low 4 GiB.
++ */
++uint64_t __wine_unix_call_wow64_base = 0;
++
++static inline void *
++UInt32ToPtr(uint32_t v) {
++  return v ? (void *)(__wine_unix_call_wow64_base + v) : NULL;
++}
++#else
+ static inline void *
+ UInt32ToPtr(uint32_t v) {
+   return (void *)(uint64_t)v;
+ }
+-
+-#ifndef DXMT_NATIVE
++#endif
+ 
+ static NTSTATUS
+ thunk32_SM50Initialize(void *args) {
+@@ -2193,7 +2205,6 @@ thunk32_SM50GetArgumentsInfo(void *args) {
+ 
+   return STATUS_SUCCESS;
+ }
+-#endif /* DXMT_NATIVE */
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_error(void *obj) {
+@@ -3330,7 +3341,6 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLTexture_getBytes,
+ };
+ 
+-#ifndef DXMT_NATIVE
+ const void *__wine_unix_call_wow64_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -3479,4 +3489,3 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
+ };
+-#endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 97fffc7..8bd7dd0 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -122,6 +122,23 @@ enum WMTResourceOptions : uint64_t {
+   WMTResourceOptionCPUCacheModeWriteCombined = 1,
+ };
+ 
++#if defined(__i386__) && !defined(WMT_ACCESSIBLE_HIGH_PART)
++// The upper half of a 64-bit pointer to memory a 32-bit caller can reach: 0 under Wine, where it's the low 4 GiB of
++// the process. A static recompilation whose 4 GiB guest window starts at a 4 GiB boundary defines it as the window's
++// upper half, so a pointer the guest writes is already the host address of that memory.
++#define WMT_ACCESSIBLE_HIGH_PART 0
++#endif
++
++/* A pointer to the caller's own memory, as a 64-bit integer the other side can use (what WMTMemoryPointer stores) */
++static inline uint64_t
++WMTAccessiblePointer(const void *pointer) {
++#if defined(__i386__)
++  return pointer ? ((uint64_t)WMT_ACCESSIBLE_HIGH_PART << 32) | (uint32_t)(uintptr_t)pointer : 0;
++#else
++  return (uint64_t)(uintptr_t)pointer;
++#endif
++}
++
+ struct WMTMemoryPointer {
+   void *ptr;
+ #if defined(__i386__)
+@@ -132,7 +149,7 @@ struct WMTMemoryPointer {
+   void
+   set(void *p) {
+ #if defined(__i386__)
+-    high_part = 0;
++    high_part = p ? WMT_ACCESSIBLE_HIGH_PART : 0; /* NULL stays NULL on the other side */
+ #endif
+     ptr = p;
+   }
+@@ -140,7 +157,7 @@ struct WMTMemoryPointer {
+   void *
+   get() {
+ #if defined(__i386__)
+-    assert(!high_part && "inaccessible 64-bit pointer");
++    assert(high_part == WMT_ACCESSIBLE_HIGH_PART && "inaccessible 64-bit pointer");
+ #endif
+     return ptr;
+   }
+@@ -148,7 +165,7 @@ struct WMTMemoryPointer {
+   void *
+   get_accessible_or_null() {
+ #if defined(__i386__)
+-    if (high_part)
++    if (high_part != WMT_ACCESSIBLE_HIGH_PART)
+       return nullptr;
+ #endif
+     return ptr;
+@@ -166,7 +183,7 @@ struct WMTConstMemoryPointer {
+   void
+   set(const void *p) {
+ #if defined(__i386__)
+-    high_part = 0;
++    high_part = p ? WMT_ACCESSIBLE_HIGH_PART : 0; /* NULL stays NULL on the other side */
+ #endif
+     ptr = p;
+   }
+@@ -174,7 +191,7 @@ struct WMTConstMemoryPointer {
+   const void *
+   get() {
+ #if defined(__i386__)
+-    assert(!high_part && "inaccessible 64-bit pointer");
++    assert(high_part == WMT_ACCESSIBLE_HIGH_PART && "inaccessible 64-bit pointer");
+ #endif
+     return ptr;
+   }
+@@ -183,7 +200,7 @@ struct WMTConstMemoryPointer {
+ 
+ #if defined(__i386__)
+ #define WMT_MEMPTR_SET(obj, value)                                                                                     \
+-  obj.high_part = 0;                                                                                                   \
++  obj.high_part = WMT_ACCESSIBLE_HIGH_PART;                                                                            \
+   obj.ptr = value
+ #else
+ #define WMT_MEMPTR_SET(obj, value) obj.ptr = value
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 42286c9..bd234ae 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -89,7 +89,7 @@ WINEMETAL_API uint32_t
+ NSString_getCString(obj_handle_t str, char *buffer, uint64_t maxLength, enum WMTStringEncoding encoding) {
+   struct unixcall_nsstring_getcstring params;
+   params.str = str;
+-  params.buffer_ptr = PtrToUInt64(buffer);
++  params.buffer_ptr = WMTAccessiblePointer(buffer);
+   params.max_length = maxLength;
+   params.encoding = encoding;
+   UNIX_CALL(8, &params);
+@@ -272,7 +272,7 @@ WINEMETAL_API obj_handle_t
+ MTLLibrary_newFunction(obj_handle_t library, const char *name) {
+   struct unixcall_generic_obj_uint64_obj_ret params;
+   params.handle = library;
+-  params.arg = PtrToUInt64(name);
++  params.arg = WMTAccessiblePointer(name);
+   params.ret = 0;
+   UNIX_CALL(26, &params);
+   return params.ret;
+@@ -334,7 +334,7 @@ WINEMETAL_API obj_handle_t
+ MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info) {
+   struct unixcall_generic_obj_uint64_obj_ret params;
+   params.handle = cmdbuf;
+-  params.arg = PtrToUInt64(info);
++  params.arg = WMTAccessiblePointer(info);
+   params.ret = 0;
+   UNIX_CALL(32, &params);
+   return params.ret;
