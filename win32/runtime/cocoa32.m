@@ -183,6 +183,7 @@ typedef struct {
     int covers;
     int user_placed;   // the player has dragged the window (RT_F_CENTER_WINDOW stops centering)
     int refit;   // the display's mode is being put back: the kept frame again once it has been
+    int shown;   // put on screen at least once (RT_F2_HIDDEN_WINDOWS: a window made hidden isn't until ShowWindow)
 } Window;
 
 // the guest's windows, main thread only; they last until the game destroys them
@@ -203,11 +204,18 @@ static Window *find_window_of_host(HostWindow *host) {
     return NULL;
 }
 // the game's main window: the first one made (the lowest handle)
+// the game's main window: its first, or with RT_F2_HIDDEN_WINDOWS its first that has been shown
 static Window *first_window(void) {
     Window *first = NULL;
-    for (int i = 0; i < window_count; i++)
+    Window *first_shown = NULL;
+    for (int i = 0; i < window_count; i++) {
         if (!first || windows[i]->hwnd < first->hwnd)
             first = windows[i];
+        if (windows[i]->shown && (!first_shown || windows[i]->hwnd < first_shown->hwnd))
+            first_shown = windows[i];
+    }
+    if ((rt_game.features2 & RT_F2_HIDDEN_WINDOWS) && first_shown)
+        return first_shown;
     return first;
 }
 
@@ -837,7 +845,7 @@ static void show_new_window(Window *window) {
 }
 
 // called from the game thread; returns the window's CAMetalLayer (retained)
-void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int height) {
+void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int height, int shown) {
     __block CAMetalLayer *layer = nil;
     char *title_copy = strdup(title ? title : "");
     dispatch_sync(dispatch_get_main_queue(), ^{
@@ -849,7 +857,9 @@ void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int width, int he
         layer = (__bridge CAMetalLayer *)host_window_layer(window->host);
         setup_layer(layer);
         window->layer = (__bridge void *)layer;
-        show_new_window(window);
+        window->shown = shown;
+        if (shown)
+            show_new_window(window);
         windows = realloc(windows, (size_t)(window_count + 1) * sizeof *windows);
         windows[window_count++] = window;
         screen_info(window);
@@ -876,6 +886,11 @@ void rt_cocoa_set_visible(uint32_t hwnd, int visible) {
         Window *window = find_window(hwnd);
         if (!window)
             return;
+        if (visible && !window->shown) {   // made hidden (RT_F2_HIDDEN_WINDOWS): placed and shown as a new window is
+            window->shown = 1;
+            show_new_window(window);
+            return;
+        }
         host_window_show(window->host, visible, 0);
         if (!visible)
             focus_main();

@@ -35,6 +35,9 @@ TRANSLATE = $(PYTHON) $(W32)/tools/recomp_w32.py
 CODE_PATCH ?=
 # FUNCS: "address size" lines, function starts known exactly (a decompilation's function list), see recomp_w32.py --funcs
 FUNCS ?=
+# The same for a DLL translated as a module: a file $(MOD_FUNCS_PREFIX)<name>.txt (funcs_fmodex.txt for fmodex.dll), if
+# the project has one, is that module's --funcs. Addresses are where the module is loaded (its MODULES base).
+MOD_FUNCS_PREFIX ?= funcs_
 # HOOKS: "address C code" lines run before the instruction at that address (game fixes hooked into translated code;
 # same format as recomp_w32.py --probes)
 HOOKS ?=
@@ -74,7 +77,8 @@ gen:
 ifneq ($(MODULES),)
 	@mkdir -p $(MOD_GEN)
 	@set -e; for m in $(MODULES); do n=$${m%@*}; b=$${m#*@}; c=$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g'); \
-	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $(VIA_IAT); done
+	    f="$(MOD_FUNCS_PREFIX)$$c.txt"; funcs=$$(test -f "$$f" && echo "--funcs $$f" || true); \
+	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $(VIA_IAT) $$funcs; done
 	@{ echo '#include "tables32.h"'; for n in $(MOD_NAMES); do echo "extern const RtModule rt_mod_$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g');"; done; \
 	   printf 'const RtModule *const rt_modules[] = {'; for n in $(MOD_NAMES); do printf '&rt_mod_%s, ' "$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')"; done; echo '0};'; } > $(MOD_GEN)/modules.c.new
 	@cmp -s $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c && rm -f $(MOD_GEN)/modules.c.new || mv $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c

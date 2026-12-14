@@ -15,7 +15,7 @@
 
 id<MTLDevice> rt_metal_device(void);
 void *rt_window_layer(uint32_t hwnd);
-void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h);
+void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h, int shown);
 
 #define FRAMES_IN_FLIGHT 3
 #define UPLOAD_RING_SIZE (24u << 20)   // per-frame upload ring (constants)
@@ -846,7 +846,7 @@ void mtlr_set_window(uint32_t hwnd, int width, int height) {
     if (mtlr_shadow()) {
         if (!layer)
             layer =
-                (__bridge_transfer CAMetalLayer *)rt_cocoa_create_window(0xFFFF0001u, "Metal (shadow)", width, height);
+                (__bridge_transfer CAMetalLayer *)rt_cocoa_create_window(0xFFFF0001u, "Metal (shadow)", width, height, 1);
     } else {
         window_hwnd = hwnd;
         layer = (__bridge CAMetalLayer *)rt_window_layer(hwnd);

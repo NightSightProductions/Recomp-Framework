@@ -58,6 +58,11 @@ static void frame_lr(const Buffer *b, uint64_t f, float *l, float *r) {   // one
     case 1: *l = *r = sample(b, f, 0); break;
     case 2: *l = sample(b, f, 0); *r = sample(b, f, 1); break;
     case 4: *l = sample(b, f, 0) + 0.707f * sample(b, f, 2); *r = sample(b, f, 1) + 0.707f * sample(b, f, 3); break;
+    case 5: {   // FL FR FC BL BR (FMOD Ex's surround output)
+        float cc = 0.707f * sample(b, f, 2);
+        *l = sample(b, f, 0) + cc + 0.707f * sample(b, f, 3); *r = sample(b, f, 1) + cc + 0.707f * sample(b, f, 4);
+        break;
+    }
     default:   // FL FR FC LFE BL BR (SL SR)
         if (b->channels >= 6) {
             float cc = 0.707f * sample(b, f, 2);
@@ -447,4 +452,47 @@ SHIM(dsound_ord1, 3)  { if (!ARG(1)) return DSERR_INVALIDPARAM; wr32(ARG(1), rt_
 // by name, for a DLL that loads dsound.dll itself (Bink: LoadLibrary + GetProcAddress "DirectSoundCreate")
 SHIM(dsound_DirectSoundCreate, 3)  { if (!ARG(1)) return DSERR_INVALIDPARAM; wr32(ARG(1), rt_dsound_create()); return DS_OK; }
 SHIM(dsound_DirectSoundCreate8, 3) { if (!ARG(1)) return DSERR_INVALIDPARAM; wr32(ARG(1), rt_dsound_create()); return DS_OK; }
+// RT_F2_DSOUND_ENUMERATE: DirectSoundEnumerateA/W(callback, context) list what Windows lists for one output: the
+// "Primary Sound Driver" (no GUID), then the device itself. The callback (stdcall: guid, description, module,
+// context) returns FALSE to stop. Without the flag GetProcAddress doesn't find them (kernel32.c), as before.
+static const uint8_t output_device_guid[16] = { 0x52, 0x43, 0x4f, 0x4d, 0x50, 0x2d, 0x44, 0x53,
+                                                0x4f, 0x55, 0x4e, 0x44, 0x2d, 0x4f, 0x55, 0x54 };
+static uint32_t guest_text(const char *text, int wide) {   // a lasting copy in guest memory
+    size_t length = strlen(text);
+    uint32_t copy = gmalloc((uint32_t)((length + 1) * (wide ? 2 : 1)));
+    if (wide)
+        utf8_to_w(text, (uint16_t *)G2H(copy), length + 1);
+    else
+        memcpy(G2H(copy), text, length + 1);
+    return copy;
+}
+static uint32_t enumerate_outputs(CPU *c, int wide) {
+    static uint32_t guid, names[2][2], module[2];   // [wide]
+    if (!guid) {
+        guid = gmalloc(16);
+        memcpy(G2H(guid), output_device_guid, 16);
+        for (int w = 0; w < 2; w++) {
+            names[w][0] = guest_text("Primary Sound Driver", w);
+            names[w][1] = guest_text("Speakers (CoreAudio)", w);
+            module[w] = guest_text("", w);
+        }
+    }
+    uint32_t callback = ARG(0);
+    if (!callback)
+        return DSERR_INVALIDPARAM;
+    uint32_t guids[2] = { 0, guid };
+    for (int k = 0; k < 2; k++) {
+        uint32_t args[4] = { guids[k], names[wide][k], module[wide], ARG(1) };
+        if (!guest_call(c, callback, 4, args))
+            break;
+    }
+    return DS_OK;
+}
+SHIM(dsound_DirectSoundEnumerateA, 2) { return enumerate_outputs(c, 0); }
+SHIM(dsound_DirectSoundEnumerateW, 2) { return enumerate_outputs(c, 1); }
+// kernel32.c's GetProcAddress: whether dsound.dll's export of this name is hidden (the flag is off)
+int rt_dsound_export_hidden(const char *name) {
+    int enumerate = !strcmp(name, "DirectSoundEnumerateA") || !strcmp(name, "DirectSoundEnumerateW");
+    return enumerate && !(rt_game.features2 & RT_F2_DSOUND_ENUMERATE);
+}
 SHIM(dsound_ord11, 3) { if (!ARG(1)) return DSERR_INVALIDPARAM; wr32(ARG(1), rt_dsound_create()); return DS_OK; }   // DirectSoundCreate8

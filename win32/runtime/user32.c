@@ -11,7 +11,7 @@ typedef struct {
     int window_extra_bytes;   // cbWndExtra: GetWindowLong/SetWindowLong with an index >= 0
     uint32_t instance, background;
 } WClass;
-void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h);
+void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h, int shown);
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h);
 void rt_cocoa_screen_size(int *w, int *h);
 extern uint8_t rt_keys[256];
@@ -240,7 +240,9 @@ static uint32_t create_window(CPU *c, int wide) {
            window->w, window->h, style, window->parent, hwnd);
     if (!(style & WS_CHILD)) {   // top-level
         extern uint64_t rt_last_surface_hwnd;
-        window->layer = rt_cocoa_create_window(hwnd, title_text, window->w, window->h);
+        // RT_F2_HIDDEN_WINDOWS: shown now only if made with WS_VISIBLE (0x10000000), else when ShowWindow says
+        int shown = !(rt_game.features2 & RT_F2_HIDDEN_WINDOWS) || (style & 0x10000000u);
+        window->layer = rt_cocoa_create_window(hwnd, title_text, window->w, window->h, shown);
         rt_last_surface_hwnd = hwnd;
     }
     uint32_t create_struct = gcalloc(1, CREATESTRUCT_SIZE);
@@ -294,7 +296,8 @@ SHIM(user32_ShowWindow, 2) {   // SW_HIDE (0) orders the Mac window out; any oth
     int was = window && window->visible;
     if (window) {
         int visible = ARG(1) != 0;
-        if (visible != window->visible && (rt_game.features & RT_F_THREAD_MSGQ))
+        int mac_window_follows = (rt_game.features & RT_F_THREAD_MSGQ) || (rt_game.features2 & RT_F2_HIDDEN_WINDOWS);
+        if (visible != window->visible && mac_window_follows)
             rt_cocoa_set_visible(ARG(0), visible);
         window->visible = visible;
     }

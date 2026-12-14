@@ -197,6 +197,17 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
 #define RT_F2_NO_FOLDER_OPEN      (1u << 6)    // CreateFileA on a folder fails with ERROR_ACCESS_DENIED unless it asks
                                                // for FILE_FLAG_BACKUP_SEMANTICS, as on Windows: a game that opens a file
                                                // whose name came out empty (just the folder) then takes its fallback
+#define RT_F2_HIDDEN_WINDOWS      (1u << 7)    // a top-level window made without WS_VISIBLE stays hidden on the Mac
+                                               // until ShowWindow shows it, and ShowWindow(SW_HIDE) hides it, as on
+                                               // Windows: a game's never-shown helper windows (Unreal's log windows)
+                                               // don't appear, take the focus or count as its main window
+#define RT_F2_DSOUND_ENUMERATE    (1u << 8)    // dsound.dll's DirectSoundEnumerateA/W exist (GetProcAddress finds
+                                               // them) and list the one output, as Windows does: FMOD Ex's DirectSound
+                                               // output looks them up and fails to start without a device
+#define RT_F2_SYSTEM_DLL_FILES    (1u << 9)    // CreateFileA reading a DLL in the system folder that the runtime stands in
+                                               // for (d3d9.dll, dsound.dll...) opens an empty file, as the file exists on
+                                               // Windows: FMOD Ex opens d3d9.dll to tell DirectX 9 from 8, and without
+                                               // DirectX 9 it refuses any output with more than two channels
 extern RtGame32 rt_game;
 const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents

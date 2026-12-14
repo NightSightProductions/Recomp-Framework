@@ -763,6 +763,15 @@ static int trace_files = -1;
 #define FILE_FLAG_OVERLAPPED 0x40000000u
 #define FILE_FLAG_BACKUP_SEMANTICS 0x02000000u   // what opening a folder needs
 enum { CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5 };
+static int dll_known(const char *name);
+// RT_F2_SYSTEM_DLL_FILES: 1 if the Windows path names a DLL in the system folder that the runtime stands in for
+static int system_dll_file(const char *windows_path) {
+    size_t length = strlen(windows_path);
+    if (length < 4 || strcasecmp(windows_path + length - 4, ".dll")) return 0;
+    if (!strcasestr(windows_path, "\\system32\\") && !strcasestr(windows_path, "\\syswow64\\")) return 0;
+    const char *name = strrchr(windows_path, '\\');
+    return dll_known(name + 1);
+}
 SHIM(kernel32_CreateFileA, 7) {
     if (trace_files < 0)
         trace_files = getenv("RT_TRACE_FILES") != NULL;
@@ -789,6 +798,9 @@ SHIM(kernel32_CreateFileA, 7) {
         break;
     }
     int fd = open(path, open_flags, 0644);
+    if (fd < 0 && errno == ENOENT && (rt_game.features2 & RT_F2_SYSTEM_DLL_FILES) && open_flags == O_RDONLY &&
+        system_dll_file(STR(0)))
+        fd = open("/dev/null", O_RDONLY);
     if (fd < 0) {
         if (trace_files) {
             char callers[256] = "";   // code addresses on the stack: the callers, roughly
@@ -1878,6 +1890,9 @@ SHIM(kernel32_GetProcAddress, 2) {
         snprintf(sym, sizeof sym, "I_%s_%s", crt ? "crt" : d, n);
         for (char *p = sym; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_') *p = '_';
         f = (gfn)dlsym(RTLD_DEFAULT, sym);
+        int rt_dsound_export_hidden(const char *name);   // dsound.c: exports a flag turns on
+        if (f && !strcmp(d, "dsound") && rt_dsound_export_hidden(n))
+            f = NULL;
     }
     if (!f) { static int trace = -1; if (trace < 0) trace = getenv("RT_DLL_TRACE") != NULL;
               if (trace) rt_log("[dll] GetProcAddress %s!%s -> not found", dll ? dll : "?", n);
