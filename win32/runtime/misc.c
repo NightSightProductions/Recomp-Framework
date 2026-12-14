@@ -797,7 +797,23 @@ SHIM(shell32_Shell_NotifyIconA, 2) { return 1; }
 // queries. There's no such kernel here: each fails with STATUS_NOT_SUPPORTED, its stdcall arguments popped.
 #define STATUS_NOT_SUPPORTED 0xC00000BBu
 #define D3DKMT_UNSUPPORTED(name) SHIM(gdi32_##name, 1) { return STATUS_NOT_SUPPORTED; }
-D3DKMT_UNSUPPORTED(D3DKMTOpenAdapterFromLuid) D3DKMT_UNSUPPORTED(D3DKMTCloseAdapter) D3DKMT_UNSUPPORTED(D3DKMTEscape)
+D3DKMT_UNSUPPORTED(D3DKMTOpenAdapterFromLuid) D3DKMT_UNSUPPORTED(D3DKMTCloseAdapter)
+// D3DKMTEscape(D3DKMT_ESCAPE *{hAdapter, hDevice, Type, Flags, pPrivateDriverData, PrivateDriverDataSize, hContext}):
+// with RT_F2_DXMT_FULLSCREEN, Wine's "set present rect" (DXMT entering fullscreen with the monitor's rect, leaving it
+// with an empty one; hContext is the window) is the window's macOS fullscreen; any other escape is not supported
+#define D3DKMT_ESCAPE_SET_PRESENT_RECT_WINE 0x80000001u
+int rt_cocoa_set_fullscreen(uint32_t hwnd, int on);   // cocoa32.m
+SHIM(gdi32_D3DKMTEscape, 1) {
+    uint32_t escape = ARG(0);
+    if (!escape || !(rt_game.features2 & RT_F2_DXMT_FULLSCREEN) || rd32(escape + 8) != D3DKMT_ESCAPE_SET_PRESENT_RECT_WINE)
+        return STATUS_NOT_SUPPORTED;
+    uint32_t rect = rd32(escape + 16), size = rd32(escape + 20), window = rd32(escape + 24);
+    if (!rect || size < 16)
+        return 0xC000000Du;   // STATUS_INVALID_PARAMETER
+    int on = rd32(rect + 8) != rd32(rect) && rd32(rect + 12) != rd32(rect + 4);   // right != left, bottom != top
+    rt_cocoa_set_fullscreen(window, on);
+    return 0;
+}
 D3DKMT_UNSUPPORTED(D3DKMTCreateDevice) D3DKMT_UNSUPPORTED(D3DKMTDestroyDevice)
 D3DKMT_UNSUPPORTED(D3DKMTCreateAllocation2) D3DKMT_UNSUPPORTED(D3DKMTDestroyAllocation)
 D3DKMT_UNSUPPORTED(D3DKMTCreateKeyedMutex2) D3DKMT_UNSUPPORTED(D3DKMTOpenKeyedMutex2)

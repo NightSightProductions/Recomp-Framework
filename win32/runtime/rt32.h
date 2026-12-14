@@ -208,6 +208,10 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // for (d3d9.dll, dsound.dll...) opens an empty file, as the file exists on
                                                // Windows: FMOD Ex opens d3d9.dll to tell DirectX 9 from 8, and without
                                                // DirectX 9 it refuses any output with more than two channels
+#define RT_F2_DXMT_FULLSCREEN     (1u << 10)   // D3DKMTEscape's Wine "set present rect", which DXMT sends when a swap
+                                               // chain enters (a rect) or leaves (an empty one) fullscreen, turns the
+                                               // window's macOS fullscreen on or off; otherwise a D3D11 game's
+                                               // fullscreen stays a window
 extern RtGame32 rt_game;
 const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents
