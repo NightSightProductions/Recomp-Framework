@@ -37,6 +37,8 @@ usage: recomp_w32.py ORIG.exe OUTDIR [options]
   --table-memory-bounds
                    a jump table's bound check may compare the memory its index is loaded from (GCC: the check
                    hoisted above the prologue); see translator/options.py
+  --eflags-id      popfd keeps EFLAGS' ID and AC bits and pushfd pushes them back, for code that checks for CPUID
+                   (translator/options.py)
   --jobs N         worker processes (default: one per CPU)
   --only ADDR,...  translate only these functions (hex), for debugging
 
@@ -249,6 +251,7 @@ def read_options():
     options.DISCOVER2 = "--discover2" in sys.argv
     options.TABLE_MEMORY_BOUNDS = "--table-memory-bounds" in sys.argv
     options.CXX_EH = "--cxx-eh" in sys.argv
+    options.EFLAGS_ID = "--eflags-id" in sys.argv
     options.OUTSIDE_IND = options.DISCOVER2 or bool(option("--module")) or bool(option("--code-patch"))
 
 

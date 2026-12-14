@@ -761,6 +761,7 @@ static int trace_files = -1;
 #define GENERIC_READ 0x80000000u
 #define GENERIC_WRITE 0x40000000u
 #define FILE_FLAG_OVERLAPPED 0x40000000u
+#define FILE_FLAG_BACKUP_SEMANTICS 0x02000000u   // what opening a folder needs
 enum { CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5 };
 SHIM(kernel32_CreateFileA, 7) {
     if (trace_files < 0)
@@ -801,6 +802,15 @@ SHIM(kernel32_CreateFileA, 7) {
                    callers);
         }
         LAST_ERROR = file_error();
+        return INVALID_HANDLE;
+    }
+    struct stat opened;
+    if ((rt_game.features2 & RT_F2_NO_FOLDER_OPEN) && !(flags & FILE_FLAG_BACKUP_SEMANTICS) && !fstat(fd, &opened) &&
+        S_ISDIR(opened.st_mode)) {
+        close(fd);
+        if (trace_files)
+            rt_log("[file] CreateFileA %s -> a folder: access denied", path);
+        LAST_ERROR = 5;   // ERROR_ACCESS_DENIED
         return INVALID_HANDLE;
     }
     uint32_t handle = hnew(H_FILE);
@@ -1833,6 +1843,17 @@ SHIM(kernel32_LoadLibraryExA, 3) { rt_module_load(c, STR(0)); return dll_load(ST
 SHIM(kernel32_LoadLibraryW, 1) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); rt_module_load(c, n); return dll_load(n); }
 SHIM(kernel32_LoadLibraryExW, 3) { char n[260]; if (!ARG(0)) return 0; w_to_utf8(WSTR(0), n, sizeof n); rt_module_load(c, n); return dll_load(n); }
 SHIM(kernel32_FreeLibrary, 1) { return 1; }
+// char *wine_get_unix_file_name(LPCWSTR dos_path) (cdecl): Wine's kernel32 export, which DXMT looks up with
+// GetProcAddress to save a frame capture. The Mac path of a Windows one (relative paths from the current folder), in
+// a block from the process heap the caller frees.
+CSHIM(kernel32_wine_get_unix_file_name) {
+    char windows_path[1024], host_path[1024];
+    w_to_utf8(WSTR(0), windows_path, sizeof windows_path);
+    rt_host_path(windows_path, host_path, sizeof host_path);
+    uint32_t copy = gmalloc((uint32_t)strlen(host_path) + 1);
+    memcpy(G2H(copy), host_path, strlen(host_path) + 1);
+    return copy;
+}
 SHIM(kernel32_GetProcAddress, 2) {
     uint32_t h = ARG(0), name = ARG(1);
     const char *dll = NULL;
@@ -1954,7 +1975,24 @@ WEAK_SHIM(kernel32_GetTempPathW, 2) {
     if (ARG(0) <= len) return len + 1;
     memcpy(G2H(ARG(1)), w, (len + 1) * 2); return len;
 }
-SHIM(kernel32_GetEnvironmentVariableW, 3) { LAST_ERROR = 203; return 0; }   // ERROR_ENVVAR_NOT_FOUND
+// (name, buffer, size in characters): only the variables crt.c's rt_guest_environment hands over. The length
+// without the terminator, or the size needed (with it) when the buffer is too small.
+SHIM(kernel32_GetEnvironmentVariableW, 3) {
+    char name[256];
+    w_to_utf8(WSTR(0), name, sizeof name);
+    const char *value = rt_guest_environment(name);
+    if (!value) {
+        LAST_ERROR = 203;   // ERROR_ENVVAR_NOT_FOUND
+        return 0;
+    }
+    uint16_t wide[1024];
+    utf8_to_w(value, wide, 1024);
+    uint32_t length = (uint32_t)w_len(wide);
+    if (!ARG(1) || ARG(2) <= length)
+        return length + 1;
+    memcpy(G2H(ARG(1)), wide, 2 * (length + 1));
+    return length;
+}
 SHIM(kernel32_ExpandEnvironmentStringsA, 3) {
     const char *s = STR(0); uint32_t n = (uint32_t)strlen(s) + 1;
     if (ARG(2) >= n) memcpy(G2H(ARG(1)), s, n);
@@ -2469,9 +2507,17 @@ SHIM(kernel32_GetDiskFreeSpaceExA, 4) {
 void I_kernel32_GetFileAttributesExA(CPU *); void I_kernel32_MoveFileExA(CPU *);
 void I_kernel32_GetDiskFreeSpaceExA(CPU *);
 FWD_W(GetFileAttributesEx, 0) FWD_W(MoveFileEx, 0, 1) FWD_W(GetDiskFreeSpaceEx, 0)
-SHIM(kernel32_GetEnvironmentVariableA, 3) {   // no environment, as GetEnvironmentVariableW
-    LAST_ERROR = 203;   // ERROR_ENVVAR_NOT_FOUND
-    return 0;
+SHIM(kernel32_GetEnvironmentVariableA, 3) {   // as GetEnvironmentVariableW
+    const char *value = rt_guest_environment(STR(0));
+    if (!value) {
+        LAST_ERROR = 203;   // ERROR_ENVVAR_NOT_FOUND
+        return 0;
+    }
+    uint32_t length = (uint32_t)strlen(value);
+    if (!ARG(1) || ARG(2) <= length)
+        return length + 1;
+    memcpy(G2H(ARG(1)), value, length + 1);
+    return length;
 }
 // (source, destination, size in characters): nothing to expand, as ExpandEnvironmentStringsA; the length with the
 // terminator

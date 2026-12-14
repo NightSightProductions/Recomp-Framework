@@ -1716,20 +1716,57 @@ CSHIM(crt__itoa_s) {   // (value, buf, size, radix)
     wr8(ARG(1) + (uint32_t)length, 0);
     return 0;
 }
-// The game sees an empty environment. For debugging the Wine DLLs translated as modules, RT_GUEST_WINEDEBUG=<spec>
-// hands them WINEDEBUG=<spec> (and VKD3D_SHADER_DEBUG / VKD3D_DEBUG from RT_GUEST_VKD3D_DEBUG): their debug channels
-// read it through getenv
-CSHIM(crt_getenv) {
-    static const struct { const char *name, *host_setting; } passed[] = {
-        { "WINEDEBUG", "RT_GUEST_WINEDEBUG" },
-        { "VKD3D_SHADER_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
-        { "VKD3D_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
-    };
-    static uint32_t copies[sizeof passed / sizeof passed[0]];
-    for (size_t k = 0; k < sizeof passed / sizeof passed[0]; k++) {
-        if (strcmp(STR(0), passed[k].name))
+// The game sees an empty environment. For debugging the DLLs translated as modules, a few variables are handed over
+// from the Mac's: RT_GUEST_WINEDEBUG=<spec> gives Wine's DLLs WINEDEBUG=<spec> (and VKD3D_SHADER_DEBUG / VKD3D_DEBUG
+// from RT_GUEST_VKD3D_DEBUG), RT_GUEST_DXMT_LOG_LEVEL gives DXMT its DXMT_LOG_LEVEL, and RT_GUEST_ENV="NAME=value;..."
+// sets any others (e.g. DXMT's frame capture: MTL_CAPTURE_ENABLED, DXMT_CAPTURE_EXECUTABLE, DXMT_CAPTURE_FRAME). They
+// read them through getenv or GetEnvironmentVariable (kernel32.c). Returns the guest variable's value, or NULL when it
+// isn't set.
+static const struct {
+    const char *name, *host_setting;
+} passed_variables[] = {
+    { "WINEDEBUG", "RT_GUEST_WINEDEBUG" },
+    { "VKD3D_SHADER_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
+    { "VKD3D_DEBUG", "RT_GUEST_VKD3D_DEBUG" },
+    { "DXMT_LOG_LEVEL", "RT_GUEST_DXMT_LOG_LEVEL" },
+};
+// RT_GUEST_ENV's NAME=value pairs, split once
+#define MAX_LISTED_VARIABLES 32
+static char *listed_names[MAX_LISTED_VARIABLES], *listed_values[MAX_LISTED_VARIABLES];
+static int listed_count;
+static pthread_once_t listed_once = PTHREAD_ONCE_INIT;
+static void split_listed_variables(void) {
+    const char *list = getenv("RT_GUEST_ENV");
+    if (!list)
+        return;
+    char *copy = strdup(list);
+    for (char *save = NULL, *pair = strtok_r(copy, ";", &save); pair && listed_count < MAX_LISTED_VARIABLES;
+         pair = strtok_r(NULL, ";", &save)) {
+        char *equals = strchr(pair, '=');
+        if (!equals)
             continue;
-        const char *value = getenv(passed[k].host_setting);
+        *equals = 0;
+        listed_names[listed_count] = pair;
+        listed_values[listed_count] = equals + 1;
+        listed_count++;
+    }
+}
+const char *rt_guest_environment(const char *name) {
+    for (size_t k = 0; k < sizeof passed_variables / sizeof passed_variables[0]; k++)
+        if (!strcmp(name, passed_variables[k].name))
+            return getenv(passed_variables[k].host_setting);
+    pthread_once(&listed_once, split_listed_variables);
+    for (int k = 0; k < listed_count; k++)
+        if (!strcmp(name, listed_names[k]))
+            return listed_values[k];
+    return NULL;
+}
+CSHIM(crt_getenv) {
+    static uint32_t copies[sizeof passed_variables / sizeof passed_variables[0]];
+    for (size_t k = 0; k < sizeof passed_variables / sizeof passed_variables[0]; k++) {
+        if (strcmp(STR(0), passed_variables[k].name))
+            continue;
+        const char *value = rt_guest_environment(STR(0));
         if (!value)
             return 0;
         if (!copies[k]) {

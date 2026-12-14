@@ -28,6 +28,11 @@ VIA_IAT = set()
 # it hoists above the prologue. Found, the table reads N + 1 entries (MinGW-built DLLs such as Wine's)
 TABLE_MEMORY_BOUNDS = False
 
+# --eflags-id: popfd keeps EFLAGS' ID (bit 21) and AC (bit 18) bits and pushfd pushes them back, as a real CPU does.
+# Code that checks for CPUID flips ID and reads it back (Bink 2 does, before it picks its SSE2 decoder); without this
+# it finds no CPUID and takes its no-SIMD path, or none
+EFLAGS_ID = False
+
 # --funcs FILE: function starts and sizes known exactly (a decompilation's function list): address -> size
 KNOWN = {}
 

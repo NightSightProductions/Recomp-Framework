@@ -6,6 +6,8 @@ so the postpasses (register caching, plain stack accesses, constant loads) treat
 from ir.c_target import CTarget, ParityByte, translate, translate_condition
 from ir.emit_c import CEmitter
 
+from . import options
+
 # the parts of the x87 state (cpu32.h's CPU)
 X87_STATE = {"control": "C.fcw", "status": "C.fsw", "top": "c->top"}
 
@@ -55,6 +57,8 @@ class IrInstructions:
         # test translators (tests/w32_fuzz.py) may not have use_ir
         if not getattr(self.tr, "use_ir", False):
             return False
+        if options.EFLAGS_ID and mnemonic in ("pushfd", "popfd"):
+            return False   # codegen.py's FLAGS_WITH_ID carries the ID and AC bits; the IR doesn't
         code = translate(EMITTER, instruction, mnemonic, self.reg_name)
         if code is None:
             return False

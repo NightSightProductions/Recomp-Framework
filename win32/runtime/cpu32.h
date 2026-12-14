@@ -76,6 +76,7 @@ typedef struct CPU {
     uint32_t fn;   // guest function currently executing (debug)
     void *thread;   // runtime per-thread data
     uint64_t mm[8];   // MMX registers
+    uint32_t pushed_flags;   // EFLAGS bits only popfd sets and pushfd reads (AC, ID), with the translator's --eflags-id
 } CPU;
 
 typedef void (*gfn)(CPU *);

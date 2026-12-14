@@ -11,6 +11,7 @@ removes the ones nothing reads.
 """
 from capstone import x86 as X
 
+from . import options
 from .registers import REG, UNSIGNED, SIGNED, CONDITIONS, ADDRESS_MASK, Unsupported
 from .postpasses import plain_stack_accesses, const_loads, cache_registers
 from .function_body import FunctionBody, direct_branch_target
@@ -45,6 +46,13 @@ SIGN_EXTENSIONS = {
     # edx: the sign of eax
     "cdq": "C.edx = (uint32_t)((int32_t)C.eax >> 31);",
     "cwd": "C.edx = (C.edx & ~0xFFFFu) | (uint16_t)((int16_t)C.eax >> 15);",
+}
+# --eflags-id: pushfd and popfd also carry EFLAGS' AC (18) and ID (21) bits, kept in the CPU state
+KEPT_FLAGS = "0x240000u"
+FLAGS_WITH_ID = {
+    "pushfd": "PUSH(c, %s | C.pushed_flags);" % PUSHED_FLAGS,
+    "popfd": "{ uint32_t v = POP(c); cf = v & 1; zf = (v >> 6) & 1; sf = (v >> 7) & 1; df = (v >> 10) & 1;"
+             " of = (v >> 11) & 1; pr = (v & 4) ? 0 : 1; C.pushed_flags = v & %s; }" % KEPT_FLAGS,
 }
 FLAG_FIXED = {
     "cld": "df = 0;", "std": "df = 1;",
@@ -266,6 +274,9 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
                 self.emit("{ uint16_t v = rds16(C.esp); C.esp += 2; %s }" % self.write(op, "v"))
             else:
                 self.emit("{ uint32_t v = POP(c); %s }" % self.write(op, "v"))
+            return True
+        if options.EFLAGS_ID and mnemonic in FLAGS_WITH_ID:
+            self.emit(FLAGS_WITH_ID[mnemonic])
             return True
         if mnemonic in FLAG_FIXED:
             self.emit(FLAG_FIXED[mnemonic])

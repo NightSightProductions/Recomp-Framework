@@ -48,8 +48,11 @@ CXX_EH    ?= 0
 # TABLE_MEMORY_BOUNDS = 1: jump tables whose bound check compares the memory the index is loaded from, as GCC writes
 # them (--table-memory-bounds; for MinGW-built DLLs translated as modules). Off by default, like the two above.
 TABLE_MEMORY_BOUNDS ?= 0
+# EFLAGS_ID = 1: popfd keeps EFLAGS' ID and AC bits and pushfd pushes them back (--eflags-id), for code that checks
+# for CPUID that way. Off by default, like the three above.
+EFLAGS_ID ?= 0
 # the switches the game's DLLs are translated with too (fnv-win32 translated them with its newer discovery)
-MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(filter 1,$(TABLE_MEMORY_BOUNDS)),--table-memory-bounds) $(if $(filter 1,$(RECOMP_IR)),--ir)
+MOD_TRANSLATE_OPTS = $(if $(filter 1,$(DISCOVER2)),--discover2) $(if $(filter 1,$(CXX_EH)),--cxx-eh) $(if $(filter 1,$(TABLE_MEMORY_BOUNDS)),--table-memory-bounds) $(if $(filter 1,$(EFLAGS_ID)),--eflags-id) $(if $(filter 1,$(RECOMP_IR)),--ir)
 TRANSLATE_OPTS = $(MOD_TRANSLATE_OPTS) $(if $(HOOKS),--probes $(HOOKS)) $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(if $(CODE_PATCH),--code-patch $(CODE_PATCH)) $(if $(FUNCS),--funcs $(FUNCS))
 
 # DLLs that ship with the game and are recompiled with it (their imports and exports bound at startup):

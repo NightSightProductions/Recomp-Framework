@@ -194,7 +194,11 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // a game that makes its save path one folder at a time gets past them
 #define RT_F2_OWN_PROCESS_ID      (1u << 5)    // GetProcessId(GetCurrentProcess()) gives GetCurrentProcessId's id (the one
                                                // GetWindowThreadProcessId reports) instead of 1000: DXMT compares them
+#define RT_F2_NO_FOLDER_OPEN      (1u << 6)    // CreateFileA on a folder fails with ERROR_ACCESS_DENIED unless it asks
+                                               // for FILE_FLAG_BACKUP_SEMANTICS, as on Windows: a game that opens a file
+                                               // whose name came out empty (just the folder) then takes its fallback
 extern RtGame32 rt_game;
+const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
