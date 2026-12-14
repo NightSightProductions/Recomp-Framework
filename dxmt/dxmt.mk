@@ -23,6 +23,11 @@ DXMT_LLVM = $$(cd $(DXMT_LLVM_DIR) && pwd -P)/install
 # Like the runtime and KosmicKrisp, the libraries target the app's minimum macOS. Meson keeps these from the first
 # setup: remove $(DXMT_BUILD) after changing MACOS_MIN.
 DXMT_MIN = -mmacosx-version-min=$(MACOS_MIN)
+# the framework's patches, each applied once (dxmt-win32.mk builds from the same patched source)
+DXMT_APPLY_PATCHES = patches="$$(cd $(FW)/dxmt/patches && pwd -P)"; for p in "$$patches"/*.patch; do \
+	    git -C $(DXMT_DIR) apply --reverse --check "$$p" 2>/dev/null && continue; \
+	    git -C $(DXMT_DIR) apply "$$p" && echo "applied $$(basename $$p)" || exit 1; \
+	done
 dxmt:
 	@test -f $(DXMT_DIR)/meson.build || git -C $(FW) submodule update --init third_party/dxmt
 	@test -f $(DXMT_DIR)/include/native/directx/d3d11.h || \
@@ -38,10 +43,7 @@ dxmt:
 	        -DLLVM_INCLUDE_TESTS=Off -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_EXAMPLES=Off \
 	        -DLLVM_ENABLE_ZLIB=Off -DLLVM_ENABLE_ZSTD=Off -DLLVM_ENABLE_TERMINFO=Off -DLLVM_ENABLE_LIBXML2=Off && \
 	    cmake --build $(DXMT_LLVM_DIR)/build --target install; }
-	@patches="$$(cd $(FW)/dxmt/patches && pwd -P)"; for p in "$$patches"/*.patch; do \
-	    git -C $(DXMT_DIR) apply --reverse --check "$$p" 2>/dev/null && continue; \
-	    git -C $(DXMT_DIR) apply "$$p" && echo "applied $$(basename $$p)" || exit 1; \
-	done
+	@$(DXMT_APPLY_PATCHES)
 	@test -d $(DXMT_BUILD) || MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) meson setup $(DXMT_BUILD) $(DXMT_DIR) \
 	    --buildtype=release -Dnative_llvm_path="$(DXMT_LLVM)" \
 	    -Dc_args=$(DXMT_MIN) -Dcpp_args=$(DXMT_MIN) -Dc_link_args=$(DXMT_MIN) -Dcpp_link_args=$(DXMT_MIN)

@@ -92,16 +92,17 @@ SHIM(dbghelp_StackWalk64, 9) { return 0; }
 SHIM(dbghelp_MiniDumpWriteDump, 7) { return 0; }
 SHIM(faultrep_ReportFault, 2) { return 0; }
 
-// ---- D3DX / D3DCompiler: shaders come precompiled; compiling at run time fails ----
+// ---- D3DX / D3DCompiler: shaders come precompiled; compiling at run time fails (HLSL_COMPILER = vkd3d replaces the
+// d3dcompiler_43 ones with d3dcompiler32.c's) ----
 SHIM(d3dx9_43_D3DXCheckVersion, 2) { return 1; }
 SHIM(d3dx9_43_D3DXDebugMute, 1) { return 0; }
 SHIM(d3dx9_43_D3DXCompileShader, 10) { if (ARG(8)) wr32(ARG(8), 0); if (ARG(7)) wr32(ARG(7), 0); return 0x80004005u; }
 SHIM(d3dx9_43_D3DXDisassembleShader, 4) { if (ARG(3)) wr32(ARG(3), 0); return 0x80004005u; }
 SHIM(d3dx9_43_D3DXPreprocessShader, 6) { if (ARG(4)) wr32(ARG(4), 0); if (ARG(5)) wr32(ARG(5), 0); return 0x80004005u; }
 SHIM(d3dx11_43_D3DX11CheckVersion, 2) { return 1; }
-SHIM(d3dcompiler_43_D3DCompile, 11) { if (ARG(9)) wr32(ARG(9), 0); if (ARG(10)) wr32(ARG(10), 0); return 0x80004005u; }
-SHIM(d3dcompiler_43_D3DPreprocess, 7) { if (ARG(5)) wr32(ARG(5), 0); if (ARG(6)) wr32(ARG(6), 0); return 0x80004005u; }
-SHIM(d3dcompiler_43_D3DReflect, 4) { if (ARG(3)) wr32(ARG(3), 0); return 0x80004005u; }
+WEAK_SHIM(d3dcompiler_43_D3DCompile, 11) { if (ARG(9)) wr32(ARG(9), 0); if (ARG(10)) wr32(ARG(10), 0); return 0x80004005u; }
+WEAK_SHIM(d3dcompiler_43_D3DPreprocess, 7) { if (ARG(5)) wr32(ARG(5), 0); if (ARG(6)) wr32(ARG(6), 0); return 0x80004005u; }
+WEAK_SHIM(d3dcompiler_43_D3DReflect, 4) { if (ARG(3)) wr32(ARG(3), 0); return 0x80004005u; }
 SHIM(d3d9_D3DPERF_BeginEvent, 2) { return 0; }
 SHIM(d3d9_D3DPERF_EndEvent, 0) { return 0; }
 

@@ -86,8 +86,10 @@ $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/ta
 $(BUILD)/libgame.a: $(GEN_OBJ)
 	rm -f $@; ar rcs $@ $^
 
-# the recompiled DLLs: modgen/<dll>/code_*.c + tables.c, and modgen/modules.c (the list)
-MOD_SRC = $(if $(MODULES),$(sort $(wildcard $(MOD_GEN)/*/code_*.c)) $(wildcard $(MOD_GEN)/*/tables.c) $(wildcard $(MOD_GEN)/modules.c))
+# the recompiled DLLs: modgen/<dll>/code_*.c + tables.c, and modgen/modules.c (the list). Only the folders of the DLLs
+# MODULES names: one a project dropped keeps its folder until deleted, and isn't linked.
+MOD_DIRS = $(foreach n,$(MOD_NAMES),$(MOD_GEN)/$(call mod_cname,$(n)))
+MOD_SRC = $(if $(MODULES),$(sort $(foreach d,$(MOD_DIRS),$(wildcard $(d)/code_*.c))) $(foreach d,$(MOD_DIRS),$(wildcard $(d)/tables.c)) $(wildcard $(MOD_GEN)/modules.c))
 MOD_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(MOD_SRC))
 MOD_LIB = $(if $(MODULES),$(BUILD)/libmodules.a)
 $(BUILD)/$(MOD_GEN)/%.o: $(MOD_GEN)/%.c $(W32)/runtime/cpu32.h $(W32)/runtime/tables32.h
@@ -126,23 +128,37 @@ D3D11_BACKEND ?=
 ifeq ($(D3D11_BACKEND),dxmt)
 W32_RT_C  += winemetal32.c
 include $(FW)/dxmt/dxmt.mk
+include $(FW)/dxmt/dxmt-win32.mk
 D3D11_LIB  = $(DXMT_STAGE)/winemetal.dylib
 $(D3D11_LIB):
 	$(MAKE) dxmt
 else
 D3D11_LIB  =
 endif
-# HLSL_COMPILER = vkd3d: the vkd3d_shader_* functions Wine's d3dcompiler_43.dll (translated as a module) imports from
-# wined3d.dll run on a native libvkd3d-shader (vkd3d32.c), which the app carries; the project names the library and
-# its headers (VKD3D_LIB = .../libvkd3d-shader.1.dylib, VKD3D_INCLUDE = .../include). Empty: none of it, as before.
-HLSL_COMPILER ?=
+# HLSL_COMPILER = vkd3d: d3dcompiler_43's D3DCompile, D3DPreprocess and D3DReflect run natively (d3dcompiler32.c) on a
+# libvkd3d-shader the app carries, which `make vkd3d` builds (win32/vkd3d.mk). Empty: those calls fail, as before.
+# HLSL_PRECOMPILE = a list of the game's compiles (the lines RT_HLSL_RECORD writes): tools/hlsl_precompile.c compiles
+# them into Resources/hlsl_cache.bin when the app is built, and D3DCompile takes them from there.
+HLSL_COMPILER   ?=
+HLSL_PRECOMPILE ?=
 ifeq ($(HLSL_COMPILER),vkd3d)
-W32_RT_C  += vkd3d32.c
-$(BUILD)/w32/vkd3d32.o: CFLAGS += -I$(VKD3D_INCLUDE)
+include $(W32)/vkd3d.mk
+W32_RT_C  += d3dcompiler32.c
+$(BUILD)/w32/d3dcompiler32.o: CFLAGS += -I$(VKD3D_INCLUDE)
+$(BUILD)/w32/d3dcompiler32.o: $(W32)/runtime/hlsl_vkd3d.h
 HLSL_LIB   = $(VKD3D_LIB)
+ifneq ($(HLSL_PRECOMPILE),)
+HLSL_CACHE = $(BUILD)/hlsl_cache.bin
+$(BUILD)/hlsl_precompile: $(W32)/tools/hlsl_precompile.c $(W32)/runtime/hlsl_vkd3d.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -I$(VKD3D_INCLUDE) $< -o $@
+$(HLSL_CACHE): $(BUILD)/hlsl_precompile $(HLSL_PRECOMPILE) $(GAME_EXE) $(VKD3D_LIB)
+	$(BUILD)/hlsl_precompile $(VKD3D_LIB) $(GAME_EXE) $(HLSL_PRECOMPILE) $@
+endif
 else
 HLSL_LIB   =
 endif
+HLSL_CACHE ?=
 include $(W32)/dxvk.mk
 include $(W32)/ffmpeg.mk
 include $(W32)/sm3msl.mk
@@ -227,11 +243,12 @@ APP_ICON       ?=
 APP_FLAGS      ?=
 #   APP_RESOURCES            more files for Contents/Resources (FILE[=NAME] ...), e.g. a native renderer's metallib
 APP_RESOURCES  ?=
-app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(D3D11_LIB) $(HLSL_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
+app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(D3D11_LIB) $(HLSL_LIB) $(HLSL_CACHE) $(firstword $(subst =, ,$(APP_RESOURCES)))
 	@test "$(D3D9_BACKEND)" != dxvk || test -d $(KK_STAGE) || { echo "error: no $(KK_STAGE): run 'make kosmickrisp' first (the Vulkan driver DXVK runs on)" >&2; exit 1; }
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/$(APP_NAME) $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
 	    --resource "$(APP_IMAGE)=$(APP_IMAGE_NAME)" $(foreach r,$(APP_RESOURCES),--resource "$(r)") \
+	    $(if $(HLSL_CACHE),--resource "$(HLSL_CACHE)=hlsl_cache.bin") \
 	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(D3D11_LIB),--lib $(D3D11_LIB)) $(if $(HLSL_LIB),--lib $(HLSL_LIB)) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
 
 clean:
