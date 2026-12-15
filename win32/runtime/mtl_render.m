@@ -1933,7 +1933,8 @@ static void map_put(Map *map, const void *key, uint32_t key_size, uint64_t hash,
     map->entries[slot] = (MapEntry){ hash, key_copy, key_size, value };
     map->count++;
 }
-static Map pso_map, dss_map, samp_map;
+// pso_failed remembers keys Metal rejected so a bad shader pair logs once instead of stalling every draw.
+static Map pso_map, pso_failed, dss_map, samp_map;
 static id<MTLBinaryArchive> archive_read;   // the pipeline archive pipelines are looked up in (below)
 
 typedef struct {
@@ -2025,6 +2026,26 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const PsoKey *key) {
                 }
                 rt_log("[mtl] %s input v%u (usage %u.%u) has no vertex element; layout %u:%s", vertex_shader->function,
                        input->reg, input->usage, input->index, key->layout, element_list);
+            }
+        }
+    }
+    // Any active vertex attribute still missing from the descriptor (for example if a shader's input scan missed a
+    // semantic) causes Metal to refuse the whole pipeline; fall back to zero_buf so the pipeline still compiles.
+    for (MTLVertexAttribute *vertex_attribute in descriptor.vertexFunction.vertexAttributes) {
+        if (!vertex_attribute.active || vertex_attribute.attributeIndex >= 31)
+            continue;
+        MTLVertexAttributeDescriptor *attribute = vertex_descriptor.attributes[vertex_attribute.attributeIndex];
+        if (attribute.format == MTLVertexFormatInvalid) {
+            attribute.format = zero_attr_format();
+            attribute.offset = 0;
+            attribute.bufferIndex = 15;
+            need_zero = 1;
+            static int missing_logged;
+            if (missing_logged < 20) {
+                missing_logged++;
+                rt_log("[mtl] %s active attribute %s(%lu) missing from shader info; bound to zero_buf",
+                       vertex_shader->function, vertex_attribute.name.UTF8String,
+                       (unsigned long)vertex_attribute.attributeIndex);
             }
         }
     }
@@ -2535,7 +2556,8 @@ static void pso_prefetch(const PsoKey *key) {
     uint64_t hash = fnv1a(key, sizeof *key);
     pthread_mutex_lock(&pso_mutex);
     void *state = map_get(&pso_state, key, sizeof *key, hash);
-    int skip = map_get(&pso_map, key, sizeof *key, hash) || state == (void *)3;
+    int skip = map_get(&pso_map, key, sizeof *key, hash) || map_get(&pso_failed, key, sizeof *key, hash) ||
+               state == (void *)3;
     if (!skip) {
         map_set(&pso_state, key, sizeof *key, hash, (void *)3);
         if (!state) {   // queued ones are counted
@@ -2601,6 +2623,10 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     uint64_t hash = fnv1a(key, sizeof *key);
     pthread_mutex_lock(&pso_mutex);
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pso_map, key, sizeof *key, hash);
+    if (!pso && map_get(&pso_failed, key, sizeof *key, hash)) {
+        pthread_mutex_unlock(&pso_mutex);
+        return nil;
+    }
     void *state = pso ? NULL : map_get(&pso_state, key, sizeof *key, hash);
     double started = now_ms();
     if (!pso) {
@@ -2643,6 +2669,10 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     pso = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     if (!pso) {
         rt_log("[mtl] pipeline %08x/%08x: %s", key->vs, key->ps, error.localizedDescription.UTF8String);
+        pthread_mutex_lock(&pso_mutex);
+        if (!map_get(&pso_failed, key, sizeof *key, hash))
+            map_put(&pso_failed, key, sizeof *key, hash, (void *)1);
+        pthread_mutex_unlock(&pso_mutex);
         return nil;
     }
     pthread_mutex_lock(&pso_mutex);
