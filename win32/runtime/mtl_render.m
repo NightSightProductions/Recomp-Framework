@@ -2,6 +2,7 @@
 // and uploaded from any thread.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <MetalFX/MetalFX.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -17,6 +18,21 @@
 id<MTLDevice> rt_metal_device(void);
 void *rt_window_layer(uint32_t hwnd);
 void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h);
+int rt_cocoa_fullscreen_transitioning(void);
+int rt_cocoa_fullscreen_generation(void);
+
+// CAMetalLayer properties are configured on the main thread inside a disabled-actions CATransaction so they don't race
+// with AppKit's fullscreen space transitions.
+static void run_on_main_sync(void (^work)(void)) {
+    if ([NSThread isMainThread])
+        work();
+    else
+        dispatch_sync(dispatch_get_main_queue(), work);
+}
+static int layer_width;
+static int layer_height;
+static int layer_sync = -1;
+static int layer_fullscreen_generation = -1;
 
 #define FRAMES_IN_FLIGHT 3
 #define UPLOAD_RING_SIZE (24u << 20)   // per-frame upload ring (constants)
@@ -867,17 +883,30 @@ void mtlr_set_window(uint32_t hwnd, int width, int height) {
            mtlr_shadow() ? " (shadow)" : "");
     if (!layer)
         rt_log("[mtl] no Metal layer for window %08x: nothing will be shown", hwnd);
-    layer.device = device;
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = NO;
-    // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged, they
-    // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
-    if (feat(RT_F_SRGB_LAYER)) {
-        CGColorSpaceRef srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        layer.colorspace = srgb_space;
-        CGColorSpaceRelease(srgb_space);
+    if (layer) {
+        CAMetalLayer *target = layer;
+        run_on_main_sync(^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            target.device = device;
+            target.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            target.opaque = YES;
+            target.framebufferOnly = NO;
+            // the game's colors are sRGB (D3D9-era content): tagged so, macOS converts them for the display. Untagged,
+            // they were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
+            if (feat(RT_F_SRGB_LAYER)) {
+                CGColorSpaceRef srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                target.colorspace = srgb_space;
+                CGColorSpaceRelease(srgb_space);
+            }
+            target.drawableSize = CGSizeMake(width, height);
+            [CATransaction commit];
+        });
+        layer_width = width;
+        layer_height = height;
+        layer_sync = -1;
+        layer_fullscreen_generation = rt_cocoa_fullscreen_generation();
     }
-    layer.drawableSize = CGSizeMake(width, height);
     MtlTexDesc desc = {
         MTLR_TEX_2D,      1, 1, MTLR_USE_TARGET | MTLR_USE_SAMPLE, 0, MTLPixelFormatBGRA8Unorm, (uint32_t)width,
         (uint32_t)height, 1
@@ -1161,11 +1190,32 @@ static void set_up_layer(int interval) {
     Texture *back_texture = texture_of(backbuffer);
     // larger than the game's frame when MetalFX upscales it
     CGSize want = fx_target(back_texture->desc.width, back_texture->desc.height);
-    if (!CGSizeEqualToSize(layer.drawableSize, want))
-        layer.drawableSize = want;
-    BOOL sync = interval != 0;
-    if (layer.displaySyncEnabled != sync)
-        layer.displaySyncEnabled = sync;
+    int want_width = (int)want.width;
+    int want_height = (int)want.height;
+    int sync = interval != 0 ? 1 : 0;
+    int generation = rt_cocoa_fullscreen_generation();
+    if (want_width == layer_width && want_height == layer_height && sync == layer_sync &&
+        generation == layer_fullscreen_generation)
+        return;
+    int rebind_sync = generation != layer_fullscreen_generation;
+    CAMetalLayer *target = layer;
+    run_on_main_sync(^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!CGSizeEqualToSize(target.drawableSize, want))
+            target.drawableSize = want;
+        // Re-assert displaySyncEnabled after a fullscreen space transition so Core Animation re-binds to the display's
+        // VSync cadence cleanly.
+        if (rebind_sync && sync)
+            target.displaySyncEnabled = NO;
+        if (target.displaySyncEnabled != (sync != 0))
+            target.displaySyncEnabled = sync != 0;
+        [CATransaction commit];
+    });
+    layer_width = want_width;
+    layer_height = want_height;
+    layer_sync = sync;
+    layer_fullscreen_generation = generation;
 }
 
 // The back buffer into the drawable: through the gamma ramp, as a copy when the two have one size, else scaled.
@@ -1232,6 +1282,13 @@ static void present_impl(int interval) {
     ensure_command_buffer();
     end_encoder();
     flush_uploads(command_buffer);
+    // Wait out macOS's fullscreen space animation before presenting so drawables aren't queued into a migrating layer.
+    if (rt_cocoa_fullscreen_transitioning()) {
+        commit_command_buffer();
+        log_frame_counts();
+        usleep(8000);
+        return;
+    }
     set_up_layer(interval);
     double wait_started = now_ms();
     id<CAMetalDrawable> drawable = [layer nextDrawable];

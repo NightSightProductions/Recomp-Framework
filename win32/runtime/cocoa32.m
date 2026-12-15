@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <strings.h>
 #include <unistd.h>
 #include "rt32.h"
@@ -18,6 +19,7 @@
 #include "host/mouse.h"
 #include "host/process.h"
 #include "host/screen.h"
+#include "host/time.h"
 #include "host/window.h"
 
 void rt_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
@@ -770,17 +772,55 @@ static void window_will_move(Window *window) {
         cursor_grab(0);   // the pointer moves with the drag (a click in the view grabs it again)
 }
 
+// Track macOS fullscreen space transitions so the Metal renderer avoids mutating CAMetalLayer or presenting drawables
+// mid-animation (which can detach the swapchain from VSync on macOS 15 and leave a black screen).
+#define FULLSCREEN_TRANSITION_TIMEOUT_NS (3000000000ULL)
+static atomic_int fullscreen_transitioning;
+static atomic_int fullscreen_generation;
+static atomic_uint_least64_t fullscreen_transition_start_ns;
+
+static void fullscreen_transition_begin(void) {
+    atomic_store(&fullscreen_transition_start_ns, host_uptime_ns());
+    atomic_store(&fullscreen_transitioning, 1);
+}
+static void fullscreen_transition_end(int bump_generation) {
+    atomic_store(&fullscreen_transitioning, 0);
+    if (bump_generation)
+        atomic_fetch_add(&fullscreen_generation, 1);
+}
+int rt_cocoa_fullscreen_transitioning(void) {
+    if (!atomic_load(&fullscreen_transitioning))
+        return 0;
+    if (host_uptime_ns() - atomic_load(&fullscreen_transition_start_ns) > FULLSCREEN_TRANSITION_TIMEOUT_NS) {
+        atomic_store(&fullscreen_transitioning, 0);
+        return 0;
+    }
+    return 1;
+}
+int rt_cocoa_fullscreen_generation(void) {
+    return atomic_load(&fullscreen_generation);
+}
+
 // What happens to the game's windows (host_windows_notify), as it happens
+static void on_entering_fullscreen(HostWindow *host) {
+    if (!find_window_of_host(host))
+        return;
+    fullscreen_transition_begin();
+}
 static void on_entered_fullscreen(HostWindow *host) {
     Window *window = find_window_of_host(host);
     if (!window)
         return;
     layer_report(window, "entered fullscreen");
     panel_mode_enter(host_window_display(host));
+    fullscreen_transition_end(1);
+    if (!rt_background() && feat(RT_F_BRING_FORWARD))
+        bring_forward(window);
 }
 static void on_leaving_fullscreen(HostWindow *host) {
     if (!find_window_of_host(host))
         return;
+    fullscreen_transition_begin();
     rt_log("[cocoa] leaving fullscreen; last key event: %s", last_key);
     panel_mode_leave();
 }
@@ -790,6 +830,7 @@ static void on_left_fullscreen(HostWindow *host) {
         return;
     layer_report(window, "left fullscreen");
     rt_log("[cocoa] left fullscreen; last key event: %s", last_key);
+    fullscreen_transition_end(1);
 }
 static void on_changed_display(HostWindow *host) {
     Window *window = find_window_of_host(host);
@@ -823,6 +864,8 @@ static void setup_layer(CAMetalLayer *layer) {
     // were taken as the display's own color space: on a wide-gamut (P3, HDR) display, oversaturated
     if (feat(RT_F_SRGB_LAYER))
         host_layer_tag_srgb((__bridge void *)layer);
+    // Direct-to-Display fullscreen scanout expects an opaque Metal layer.
+    layer.opaque = YES;
     layer.framebufferOnly = NO;
     layer.maximumDrawableCount = 3;
 }
@@ -1005,9 +1048,8 @@ int rt_cocoa_set_fullscreen(uint32_t hwnd, int on) {
         // centred on that display, no larger than it, before macOS fullscreen takes it there
         if (on && (rt_game.features2 & RT_F2_FULLSCREEN_ON_DISPLAY))
             host_window_move_to_display(window->host, fullscreen_display(window));
+        fullscreen_transition_begin();
         host_window_set_fullscreen(window->host, on);
-        if (on && !rt_background() && feat(RT_F_BRING_FORWARD))
-            bring_forward(window);
     });
     return 1;
 }
@@ -1501,6 +1543,7 @@ static const HostWindowNotices window_notices = {
     .changed_display = on_changed_display,
     .will_move = on_will_move,
     .displays_changed = screens_changed,
+    .entering_fullscreen = on_entering_fullscreen,
 };
 // Quit (Cmd-Q) asks the game to close, as its window's close button does (WM_CLOSE), so it shuts down and saves the
 // way it does on Windows; a second Quit while it hasn't exited ends the process.

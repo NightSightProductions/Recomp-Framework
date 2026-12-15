@@ -150,6 +150,7 @@ typedef struct {
     void (*will_move)(HostWindow *window);
     // a display was added, removed or changed mode; queued after the event that caused it
     void (*displays_changed)(void);
+    void (*entering_fullscreen)(HostWindow *window);
 } HostWindowNotices;
 // From now on, for every window host_window_new made. Once.
 void host_windows_notify(const HostWindowNotices *notices);
