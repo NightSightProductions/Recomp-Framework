@@ -70,12 +70,19 @@ static void frame_lr(const Buffer *b, uint64_t f, float *l, float *r) {   // one
             if (b->channels >= 8) { *l += 0.707f * sample(b, f, 6); *r += 0.707f * sample(b, f, 7); }
         } else { *l = sample(b, f, 0); *r = sample(b, f, 1); }
     }
-    if (b->channels > 2 && !(rt_game.features2 & RT_F2_LOUD_FOLD_DOWN)) {
-        // each side adds up to its own channel and half-power shares of the others: scale by that sum, so a full-scale
-        // mix gives a full-scale side instead of clipping
-        float sum = b->channels == 3 ? 1.0f : b->channels == 4 ? 1.707f : b->channels < 8 ? 2.414f : 3.121f;
-        *l /= sum;
-        *r /= sum;
+}
+// A peak limiter on the mix: a frame louder than full scale (a loud surround mix folded to stereo, many buffers at
+// once) is turned down to full scale at once, and the gain comes back over about 100 ms. Anything quieter is untouched.
+static void limit(float *o, UInt32 n) {
+    static float gain = 1;
+    const float release = 1 - expf(-1.f / (0.1f * OUT_RATE));
+    for (UInt32 k = 0; k < n; k++) {
+        float peak = fmaxf(fabsf(o[2 * k]), fabsf(o[2 * k + 1]));
+        gain += (1 - gain) * release;
+        if (peak * gain > 1)
+            gain = 1 / peak;
+        o[2 * k] *= gain;
+        o[2 * k + 1] *= gain;
     }
 }
 static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
@@ -113,6 +120,8 @@ static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTim
         }
     }
     pthread_mutex_unlock(&dmu);
+    if (!(rt_game.features2 & RT_F2_HARD_CLIP))
+        limit(o, n);
     for (UInt32 k = 0; k < n * 2; k++) o[k] = o[k] > 1 ? 1 : o[k] < -1 ? -1 : o[k];
     return noErr;
 }
