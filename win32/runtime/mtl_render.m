@@ -390,7 +390,7 @@ uint32_t mtlr_shader_add(const uint32_t *tokens, uint32_t ntokens) {
         memcpy(&info, info_data.bytes, sizeof info);
         info.function = strdup(name);
         msl = strdup(cached.UTF8String);
-        sm3msl_check_inputs(msl, &info);   // inputs a shader model 1 shader's stored information may lack
+        sm3msl_check_inputs(tokens, ntokens, msl, &info);   // inputs an older scan may have stored wrongly
     } else {
         char error_text[256] = "";
         msl = sm3msl_convert(tokens, ntokens, &info, error_text, sizeof error_text);
