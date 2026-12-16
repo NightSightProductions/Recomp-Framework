@@ -576,13 +576,27 @@ static void *thread_main(void *argument) {
     return NULL;
 }
 static ThreadStart *thread_starts[NHANDLES];
+// The stack Windows gives a new thread for CreateThread's size and flags: the size is only what is committed at first,
+// and the stack is the exe's SizeOfStackReserve, or that size rounded up to 1 MiB if it is bigger; with
+// STACK_SIZE_PARAM_IS_A_RESERVATION the size is the stack (rounded up to 64 KiB)
+static uint32_t thread_stack_size(uint32_t size, uint32_t flags) {
+    if (rt_game.features2 & RT_F2_STACK_AS_ASKED)
+        return size ? size : 0x100000;
+    uint32_t pe = gimage_base + rd32(gimage_base + 0x3C);
+    uint32_t exe_reserve = rd32(pe + 24 + 72);   // the optional header's SizeOfStackReserve
+    if ((flags & 0x10000) && size)
+        return (size + 0xFFFF) & ~0xFFFFu;
+    if (size >= exe_reserve)
+        return (size + 0xFFFFF) & ~0xFFFFFu;
+    return exe_reserve;
+}
 SHIM(kernel32_CreateThread, 6) {
     uint32_t stack = ARG(1);
     uint32_t start = ARG(2);
     uint32_t param = ARG(3);
     uint32_t flags = ARG(4);
     uint32_t thread_id_out = ARG(5);
-    RtThread *thread = rt_thread_new(stack ? stack : 0x100000);
+    RtThread *thread = rt_thread_new(thread_stack_size(stack, flags));
     uint32_t handle = hnew(H_THREAD);
     Handle *object = hget(handle);
     object->thread = thread;

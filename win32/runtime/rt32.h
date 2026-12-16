@@ -216,6 +216,10 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // waiting on it that runs after a ResetEvent finds it reset and sleeps
                                                // on. Without this switch SetEvent releases the threads waiting when it
                                                // is called, as on Windows (BioShock sets and at once resets one)
+#define RT_F2_STACK_AS_ASKED      (1u << 12)   // CreateThread gives the thread the stack size it names (1 MiB for 0),
+                                               // as the runtime did before. Without this switch the size is what
+                                               // Windows reserves: at least the exe's SizeOfStackReserve (BioShock's
+                                               // script interpreter recurses past 1 MiB on its game thread)
 extern RtGame32 rt_game;
 const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents
