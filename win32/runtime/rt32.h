@@ -220,6 +220,10 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // as the runtime did before. Without this switch the size is what
                                                // Windows reserves: at least the exe's SizeOfStackReserve (BioShock's
                                                // script interpreter recurses past 1 MiB on its game thread)
+#define RT_F2_LOUD_FOLD_DOWN      (1u << 13)   // dsound folds 4 to 8 channels down to stereo by adding the others to
+                                               // left and right, as the runtime did before: a loud surround mix clips
+                                               // (BioShock's gunshots lose their bang). Without this switch the fold
+                                               // is scaled so a full-scale mix stays at full scale
 extern RtGame32 rt_game;
 const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents

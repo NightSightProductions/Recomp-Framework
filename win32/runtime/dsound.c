@@ -70,6 +70,13 @@ static void frame_lr(const Buffer *b, uint64_t f, float *l, float *r) {   // one
             if (b->channels >= 8) { *l += 0.707f * sample(b, f, 6); *r += 0.707f * sample(b, f, 7); }
         } else { *l = sample(b, f, 0); *r = sample(b, f, 1); }
     }
+    if (b->channels > 2 && !(rt_game.features2 & RT_F2_LOUD_FOLD_DOWN)) {
+        // each side adds up to its own channel and half-power shares of the others: scale by that sum, so a full-scale
+        // mix gives a full-scale side instead of clipping
+        float sum = b->channels == 3 ? 1.0f : b->channels == 4 ? 1.707f : b->channels < 8 ? 2.414f : 3.121f;
+        *l /= sum;
+        *r /= sum;
+    }
 }
 static OSStatus render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
     float *o = io->mBuffers[0].mData;
