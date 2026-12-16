@@ -55,6 +55,11 @@ typedef struct {
     int type;
     int fd;
     int manual, signaled;   // event
+    // as on Windows (see set_event): an auto-reset event's waiters that SetEvent released and that have not returned yet, a
+    // manual-reset event's count of SetEvent calls (a waiter returns once it changes), and the threads waiting on it
+    int releases;
+    uint32_t generation;
+    int event_waiters;
     int count, max;   // semaphore
     uint32_t owner, recursion;   // mutex (owner tid)
     RtThread *thread;
@@ -119,8 +124,22 @@ static int signaled(Handle *object, uint32_t tid) {
         return 1;
     }
 }
+// SetEvent released this waiter, whatever the event's state is now (`seen`: the manual-reset event's generation when
+// the wait began); never with RT_F2_EVENT_SET_ONLY
+static int released(Handle *object, uint32_t seen) {
+    if ((rt_game.features2 & RT_F2_EVENT_SET_ONLY) || object->type != H_EVENT)
+        return 0;
+    if (object->manual)
+        return object->generation != seen;
+    return object->releases > 0;
+}
+static int ready(Handle *object, uint32_t tid, uint32_t seen) {
+    return signaled(object, tid) || released(object, seen);
+}
 static void acquire(Handle *object, uint32_t tid) {
-    if (object->type == H_EVENT && !object->manual)
+    if (object->type == H_EVENT && !object->manual && object->releases > 0)
+        object->releases--;
+    else if (object->type == H_EVENT && !object->manual)
         object->signaled = 0;
     else if (object->type == H_SEM)
         object->count--;
@@ -145,6 +164,8 @@ static uint32_t wait_many(int count, const uint32_t *handle_values, int all, uin
     struct timespec wake_time;
     if (ms != 0xFFFFFFFFu)
         deadline(&wake_time, ms);
+    uint32_t seen[64];   // each manual-reset event's generation when the wait began (released)
+    int first_pass = 1;
     pthread_mutex_lock(&handles_mutex);
     for (;;) {
         Handle *objects[64];
@@ -155,11 +176,14 @@ static uint32_t wait_many(int count, const uint32_t *handle_values, int all, uin
                 LAST_ERROR = ERROR_INVALID_HANDLE;
                 return WAIT_FAILED;
             }
+            if (first_pass)
+                seen[i] = objects[i]->generation;
         }
+        first_pass = 0;
         if (all) {
             int ok = 1;
             for (int i = 0; i < count; i++)
-                ok &= signaled(objects[i], tid);
+                ok &= ready(objects[i], tid, seen[i]);
             if (ok) {
                 for (int i = 0; i < count; i++)
                     acquire(objects[i], tid);
@@ -168,7 +192,7 @@ static uint32_t wait_many(int count, const uint32_t *handle_values, int all, uin
             }
         } else {
             for (int i = 0; i < count; i++)
-                if (signaled(objects[i], tid)) {
+                if (ready(objects[i], tid, seen[i])) {
                     acquire(objects[i], tid);
                     pthread_mutex_unlock(&handles_mutex);
                     return (uint32_t)i;
@@ -193,8 +217,12 @@ static uint32_t wait_many(int count, const uint32_t *handle_values, int all, uin
             objects[0]->waiters++;
         } else
             multi_waiters++;
+        for (int i = 0; i < count; i++)
+            objects[i]->event_waiters++;
         int result = ms == 0xFFFFFFFFu ? pthread_cond_wait(cv, &handles_mutex)
                                        : pthread_cond_timedwait(cv, &handles_mutex, &wake_time);
+        for (int i = 0; i < count; i++)
+            objects[i]->event_waiters--;
         if (count == 1)
             objects[0]->waiters--;
         else
@@ -274,12 +302,28 @@ SHIM(kernel32_CreateEventA, 4) {
     LAST_ERROR = 0;
     return handle;
 }
+// SetEvent's change (handles_mutex held), as on Windows: an auto-reset event releases one thread waiting on it and
+// stays reset, or is set if no thread waits; a manual-reset event is set and releases every thread waiting on it, even
+// if it is reset again before they run. RT_F2_EVENT_SET_ONLY: the event is only set.
+static void set_event(Handle *object) {
+    if (rt_game.features2 & RT_F2_EVENT_SET_ONLY) {
+        object->signaled = 1;
+        return;
+    }
+    if (object->manual) {
+        object->signaled = 1;
+        object->generation++;
+    } else if (object->event_waiters > object->releases)
+        object->releases++;
+    else
+        object->signaled = 1;
+}
 SHIM(kernel32_SetEvent, 1) {
     SYNC_LOG("[sync] t%u SetEvent 0x%x from 0x%x", rt_thread() ? rt_thread()->tid : 0, ARG(0), rd32(c->esp));
     pthread_mutex_lock(&handles_mutex);
     Handle *object = hget(ARG(0));
     if (object) {
-        object->signaled = 1;
+        set_event(object);
         kick_obj(object);
     }
     pthread_mutex_unlock(&handles_mutex);

@@ -212,6 +212,10 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // chain enters (a rect) or leaves (an empty one) fullscreen, turns the
                                                // window's macOS fullscreen on or off; otherwise a D3D11 game's
                                                // fullscreen stays a window
+#define RT_F2_EVENT_SET_ONLY      (1u << 11)   // SetEvent only sets the event, as the runtime did before: a thread
+                                               // waiting on it that runs after a ResetEvent finds it reset and sleeps
+                                               // on. Without this switch SetEvent releases the threads waiting when it
+                                               // is called, as on Windows (BioShock sets and at once resets one)
 extern RtGame32 rt_game;
 const char *rt_guest_environment(const char *name);   // crt.c: the few variables the guest sees
 int rt_is_folder_above_mapped(const char *windows_path);   // crt.c: C:\Users\Player above C:\Users\Player\Documents
