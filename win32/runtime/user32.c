@@ -539,11 +539,9 @@ SHIM(user32_PostQuitMessage, 1) {
     post_to(pthread_self(), 0, 0x0012, ARG(0), 0);
     return 0;
 }
+static uint32_t first_wnd(void);
 SHIM(user32_GetForegroundWindow, 0) {
-    for (int i = 1; i < 64; i++)
-        if (wnds[i].used)
-            return HWND_OF(i);
-    return 0;
+    return first_wnd();
 }
 SHIM(user32_FindWindowW, 2) {
     return 0;
@@ -859,8 +857,13 @@ SHIM(user32_EnumDisplayDevicesW, 4) {   // DISPLAY_DEVICEW: one adapter, attache
     wr32(p + 324, 0x5);
     return 1;
 }
-// focus, capture, activation: the first window has them all
+// focus, capture, activation: the first window has them all. With RT_F2_HIDDEN_WINDOWS that is the first window on
+// screen: a hidden one is never the active window (Unreal takes keys only while its viewport is)
 static uint32_t first_wnd(void) {
+    if (rt_game.features2 & RT_F2_HIDDEN_WINDOWS)
+        for (int i = 1; i < 64; i++)
+            if (wnds[i].used && wnds[i].visible)
+                return HWND_OF(i);
     for (int i = 1; i < 64; i++)
         if (wnds[i].used)
             return HWND_OF(i);
