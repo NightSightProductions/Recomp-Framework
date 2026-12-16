@@ -194,10 +194,8 @@ class X87Ops:
             mnemonic = mnemonic[:-2] + "ip"   # capstone's spelling of fcomip / fucomip
         if mnemonic in FLAG_COMPARES:
             # like comisd: unordered sets ZF, PF and CF
-            if ops and self.st_ref(ops[-1]) != "ST(0)":
-                other = self.st_ref(ops[-1])
-            else:
-                other = "ST(1)"
+            # capstone always names the register: st(0) compares the top with itself (the test for a NaN)
+            other = self.st_ref(ops[-1]) if ops else "ST(1)"
             self.emit("{ double a = ST(0), b = %s; if (a != a || b != b) { zf = cf = 1; pr = 0; } else { zf = a == b;"
                       " cf = a < b; pr = 1; } of = sf = 0;%s }"
                       % (other, " FPOP(c);" if mnemonic.endswith("p") else ""))
