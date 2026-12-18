@@ -5,6 +5,9 @@
 // constant semaphore releases wake all ~20 workers each time, piling them up on handles_mutex.
 #include "rt.h"
 #include "handles.h"
+#include <stdlib.h>
+#include <sys/sysctl.h>
+#include <pthread/qos.h>
 #include "game.h"
 #include <pthread.h>
 #include <time.h>
@@ -84,9 +87,25 @@ void h_wake(HObj *object) {
     for (WNode *node = object->waiters; node; node = node->next)
         pthread_cond_signal(node->cv);
 }
-static void wake_n(HObj *object, int64_t count) {
-    for (WNode *node = object->waiters; node && count > 0; node = node->next, count--)
-        pthread_cond_signal(node->cv);
+// Signaling under handles_mutex wakes a thread that then blocks on the mutex at once and has to be woken again. So the
+// calls the guest makes most (SetEvent, ReleaseSemaphore) note whom to wake, unlock, and signal afterwards. A
+// condition variable belongs to its thread and is never freed (self_cv), so it can be signaled after the waiter has gone.
+typedef struct {
+    pthread_cond_t *cvs[16];
+    int count;
+} WakeList;
+// handles_mutex held: notes up to count waiters of the object
+static void wake_later(WakeList *list, HObj *object, int64_t count) {
+    for (WNode *node = object->waiters; node && count > 0; node = node->next, count--) {
+        if (list->count < 16)
+            list->cvs[list->count++] = node->cv;
+        else
+            pthread_cond_signal(node->cv);
+    }
+}
+static void wake_noted(const WakeList *list) {
+    for (int i = 0; i < list->count; i++)
+        pthread_cond_signal(list->cvs[i]);
 }
 static pthread_cond_t *self_cv(void) {
     static __thread pthread_cond_t *cv;
@@ -213,7 +232,62 @@ void h_describe_waits(uint32_t tid, char *out, size_t size) {
     if (length < size)
         snprintf(out + length, size - length, ")");
 }
+// RT_THREAD_QOS=1: a thread's Windows priority and affinity choose its macOS quality-of-service class, which is how
+// macOS decides between performance and efficiency cores (it has no thread pinning). A thread whose affinity mask
+// holds efficiency cores only runs as utility (efficiency cores first); otherwise above-normal priority is user
+// interactive, normal is user initiated, and below normal is utility. Unset, every thread keeps the default class and
+// the scheduler treats a game's render thread and its background workers alike. A class can only be set by the
+// thread itself: a change is applied at once when the thread sets its own, or at its next wait.
+static int thread_qos_on(void) {
+    static int on = -1;
+    if (on < 0)
+        on = getenv("RT_THREAD_QOS") != NULL;
+    return on;
+}
+static __thread HObj *qos_self;   // this thread's object, once its priority or affinity has been set
+static void thread_qos_apply(HObj *object) {
+    object->qos_set = 0;
+    qos_class_t cls = object->efficiency_only || object->priority < 0 ? QOS_CLASS_UTILITY
+                      : object->priority > 0 ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+    pthread_set_qos_class_self_np(cls, 0);
+}
+// The object whose priority and affinity a thread handle sets. GetCurrentThread's pseudo-handle must lead to the object
+// the thread was created with: thread_self_handle makes a second one, and a class chosen from that would forget the
+// priority the creating thread had set.
+static HObj *thread_qos_object(uint64_t handle) {
+    if (handle != CURRENT_THREAD_HANDLE)
+        return h_get(handle);
+    return qos_self ? qos_self : h_get(thread_self_handle());
+}
+static void thread_qos_changed(uint64_t handle, HObj *object) {
+    if (!thread_qos_on() || !object || object->type != HT_THREAD)
+        return;
+    object->qos_set = 1;
+    if (handle == CURRENT_THREAD_HANDLE || pthread_equal(object->pt, pthread_self())) {
+        qos_self = object;
+        thread_qos_apply(object);
+    }
+}
+void h_thread_affinity(uint64_t handle, uint64_t mask) {
+    if (!thread_qos_on())
+        return;
+    HObj *object = thread_qos_object(handle);
+    if (!object || object->type != HT_THREAD)
+        return;
+    uint32_t levels = 1, fast = 0;
+    size_t size = sizeof levels;
+    sysctlbyname("hw.nperflevels", &levels, &size, NULL, 0);
+    size = sizeof fast;
+    if (levels < 2 || sysctlbyname("hw.perflevel0.physicalcpu", &fast, &size, NULL, 0) || fast >= 64)
+        return;
+    uint64_t fast_mask = (1ull << fast) - 1;   // the performance cores come first (kernel32.c, lp_entries)
+    mask &= rt_cpu_mask();
+    object->efficiency_only = mask && !(mask & fast_mask);
+    thread_qos_changed(handle, object);
+}
 uint32_t h_wait(int count, const uint64_t *handles, int all, uint32_t ms) {
+    if (qos_self && qos_self->qos_set)
+        thread_qos_apply(qos_self);
     uint32_t tid = rt_thread_id();
     if (count > MAXIMUM_WAIT_OBJECTS)
         count = MAXIMUM_WAIT_OBJECTS;
@@ -383,13 +457,15 @@ void I_kernel32_dll_CreateEventExW(CPU *c) {
     RET(make_event(flags & 1, (flags >> 1) & 1));
 }
 void I_kernel32_dll_SetEvent(CPU *c) {
+    WakeList list = { .count = 0 };
     pthread_mutex_lock(&handles_mutex);
     HObj *object = h_get(A0);
     if (object) {
         object->state = 1;
-        h_wake(object);
+        wake_later(&list, object, INT64_MAX);
     }
     pthread_mutex_unlock(&handles_mutex);
+    wake_noted(&list);
     RET(object != NULL);
 }
 void I_kernel32_dll_ResetEvent(CPU *c) {
@@ -440,6 +516,7 @@ void I_kernel32_dll_CreateSemaphoreExW(CPU *c) {
     RET(make_sem((int32_t)A1, (int32_t)A2));
 }
 void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
+    WakeList list = { .count = 0 };
     pthread_mutex_lock(&handles_mutex);
     HObj *object = h_get(A0);
     if (object) {
@@ -448,9 +525,10 @@ void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
         object->count += (int32_t)A1;
         if (object->max && object->count > object->max)
             object->count = object->max;
-        wake_n(object, (int32_t)A1);
+        wake_later(&list, object, (int32_t)A1);
     }
     pthread_mutex_unlock(&handles_mutex);
+    wake_noted(&list);
     RET(object != NULL);
 }
 
@@ -718,6 +796,7 @@ static void *thread_main(void *arg) {
     rt_thread_signals();
     rt_set_cur(start_info->cpu);
     current_thread_object = start_info->obj;
+    qos_self = start_info->obj;
     h_lock();
     while (start_info->obj->suspended)
         pthread_cond_wait(&handles_cond, &handles_mutex);
@@ -819,12 +898,18 @@ void I_kernel32_dll_GetThreadId(CPU *c) {
     RET(object ? object->tid : 0);
 }
 void I_kernel32_dll_SetThreadPriority(CPU *c) {
+    HObj *object = thread_qos_object(A0);
+    if (object && object->type == HT_THREAD) {
+        object->priority = (int)(int32_t)A1;
+        thread_qos_changed(A0, object);
+    }
     RET(1);
 }
 void I_kernel32_dll_GetThreadPriority(CPU *c) {
     RET(0);
 }
 void I_kernel32_dll_SetThreadAffinityMask(CPU *c) {
+    h_thread_affinity(A0, A1);
     RET(rt_cpu_mask());
 }
 void I_kernel32_dll_SetThreadIdealProcessor(CPU *c) {

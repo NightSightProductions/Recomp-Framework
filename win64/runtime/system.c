@@ -868,6 +868,8 @@ void I_kernel32_dll_AssignProcessToJobObject(CPU *c) {
 // SetThreadGroupAffinity(thread, GROUP_AFFINITY *new, *old): macOS has no thread pinning; report group 0, all CPUs
 void I_kernel32_dll_SetThreadGroupAffinity(CPU *c) {
     uint64_t old = A2;   // GROUP_AFFINITY: Mask +0, Group +8, Reserved[3] +10
+    if (A1)
+        h_thread_affinity(A0, rd64(A1));
     if (old) {
         wr64(old, rt_cpu_mask());
         wr16(old + 8, 0);

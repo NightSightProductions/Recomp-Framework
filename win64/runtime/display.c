@@ -311,6 +311,179 @@ void I_user32_dll_MonitorFromWindow(CPU *c) {
     RET(disp_count() ? mon_handle(0) : 0);
 }
 
+// ---------------- display configuration (CCD: QueryDisplayConfig) ----------------
+// Each monitor is one active path: a source (the desktop's part, mode index 2i) shown on a target (the panel, mode
+// index 2i + 1), all on one adapter. The source's GDI name is the monitor's szDevice (GetMonitorInfo), which is how a
+// game matches the paths to its monitors (one that finds no match can refuse to start).
+#define CCD_ERROR_SUCCESS 0
+#define CCD_ERROR_NOT_SUPPORTED 50
+#define CCD_ERROR_INVALID_PARAMETER 87
+#define CCD_ERROR_INSUFFICIENT_BUFFER 122
+#define CCD_ADAPTER_LUID 0x5245434Full   // the one adapter's LUID ("RECO")
+#define CCD_TARGET_ID_BASE 0x100
+#define CCD_PATH_SIZE 72
+#define CCD_MODE_SIZE 64
+#define CCD_PATH_ACTIVE 1
+#define CCD_PATH_SUPPORT_VIRTUAL_MODE 8
+#define CCD_VIRTUAL_MODE_AWARE 0x10   // QDC_VIRTUAL_MODE_AWARE: 16-bit mode indices
+#define CCD_INDEX_INVALID 0xffffu
+#define CCD_MODE_SOURCE 1
+#define CCD_MODE_TARGET 2
+#define CCD_OUTPUT_INTERNAL 0x80000000u   // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+#define CCD_SCALING_IDENTITY 1
+#define CCD_ROTATION_IDENTITY 1
+#define CCD_SCANLINE_PROGRESSIVE 1
+#define CCD_PIXEL_FORMAT_32BPP 4
+// DisplayConfigGetDeviceInfo request types
+#define CCD_GET_SOURCE_NAME 1
+#define CCD_GET_TARGET_NAME 2
+#define CCD_GET_ADAPTER_NAME 4
+#define CCD_GET_ADVANCED_COLOR_INFO 9
+#define CCD_GET_SDR_WHITE_LEVEL 11
+// DISPLAYCONFIG_DEVICE_INFO_HEADER: type +0, size +4, adapterId +8, id +16; the request's fields follow at +20
+#define CCD_HEADER_SIZE 20
+
+// GetDisplayConfigBufferSizes(flags, *paths, *modes)
+void I_user32_dll_GetDisplayConfigBufferSizes(CPU *c) {
+    if (!A1 || !A2) {
+        RET(CCD_ERROR_INVALID_PARAMETER);
+        return;
+    }
+    int count = disp_count();
+    wr32(A1, (uint32_t)count);
+    wr32(A2, (uint32_t)count * 2);
+    RET(CCD_ERROR_SUCCESS);
+}
+// With QDC_VIRTUAL_MODE_AWARE a mode index is the high 16 bits (sourceModeInfoIdx, targetModeInfoIdx); the low
+// halves (cloneGroupId, desktopModeInfoIdx) are left invalid.
+static uint32_t mode_index(uint32_t index, int virtual_aware) {
+    return virtual_aware ? index << 16 | CCD_INDEX_INVALID : index;
+}
+static void put_path(uint64_t path, int i, const Disp *display, int virtual_aware) {
+    memset(PTR(path), 0, CCD_PATH_SIZE);
+    wr64(path + 0, CCD_ADAPTER_LUID);   // sourceInfo
+    wr32(path + 8, (uint32_t)i);
+    wr32(path + 12, mode_index((uint32_t)(2 * i), virtual_aware));
+    wr64(path + 20, CCD_ADAPTER_LUID);   // targetInfo
+    wr32(path + 28, CCD_TARGET_ID_BASE + (uint32_t)i);
+    wr32(path + 32, mode_index((uint32_t)(2 * i + 1), virtual_aware));
+    wr32(path + 36, CCD_OUTPUT_INTERNAL);
+    wr32(path + 40, CCD_ROTATION_IDENTITY);
+    wr32(path + 44, CCD_SCALING_IDENTITY);
+    wr32(path + 48, display->hz);   // refreshRate: hz / 1
+    wr32(path + 52, 1);
+    wr32(path + 56, CCD_SCANLINE_PROGRESSIVE);
+    wr32(path + 60, 1);   // targetAvailable
+    wr32(path + 68, CCD_PATH_ACTIVE | (virtual_aware ? CCD_PATH_SUPPORT_VIRTUAL_MODE : 0));
+}
+static void put_modes(uint64_t source, uint64_t target, int i, const Disp *display) {
+    memset(PTR(source), 0, 2 * CCD_MODE_SIZE);
+    wr32(source + 0, CCD_MODE_SOURCE);
+    wr32(source + 4, (uint32_t)i);
+    wr64(source + 8, CCD_ADAPTER_LUID);
+    wr32(source + 16, display->w);
+    wr32(source + 20, display->h);
+    wr32(source + 24, CCD_PIXEL_FORMAT_32BPP);
+    wr32(source + 28, (uint32_t)display->x);
+    wr32(source + 32, (uint32_t)display->y);
+    wr32(target + 0, CCD_MODE_TARGET);
+    wr32(target + 4, CCD_TARGET_ID_BASE + (uint32_t)i);
+    wr64(target + 8, CCD_ADAPTER_LUID);
+    wr64(target + 16, (uint64_t)display->w * display->h * display->hz);   // pixelRate
+    wr32(target + 24, display->h * display->hz);   // hSyncFreq: lines per second / 1
+    wr32(target + 28, 1);
+    wr32(target + 32, display->hz);   // vSyncFreq
+    wr32(target + 36, 1);
+    wr32(target + 40, display->w);   // activeSize
+    wr32(target + 44, display->h);
+    wr32(target + 48, display->w);   // totalSize
+    wr32(target + 52, display->h);
+    wr32(target + 60, CCD_SCANLINE_PROGRESSIVE);
+}
+// QueryDisplayConfig(flags, *pathCount, paths, *modeCount, modes, *topology)
+void I_user32_dll_QueryDisplayConfig(CPU *c) {
+    uint64_t path_count = A1;
+    uint64_t paths = A2;
+    uint64_t mode_count = A3;
+    uint64_t modes = AN(4);
+    uint64_t topology = AN(5);
+    if (!path_count || !mode_count || !paths || !modes) {
+        RET(CCD_ERROR_INVALID_PARAMETER);
+        return;
+    }
+    int count = disp_count();
+    if (rd32(path_count) < (uint32_t)count || rd32(mode_count) < (uint32_t)count * 2) {
+        RET(CCD_ERROR_INSUFFICIENT_BUFFER);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        put_path(paths + (uint64_t)i * CCD_PATH_SIZE, i, &displays[i], (A0 & CCD_VIRTUAL_MODE_AWARE) != 0);
+        put_modes(modes + (uint64_t)(2 * i) * CCD_MODE_SIZE, modes + (uint64_t)(2 * i + 1) * CCD_MODE_SIZE, i,
+                  &displays[i]);
+    }
+    wr32(path_count, (uint32_t)count);
+    wr32(mode_count, (uint32_t)count * 2);
+    if (topology)
+        wr32(topology, 1);   // DISPLAYCONFIG_TOPOLOGY_INTERNAL
+    RET(CCD_ERROR_SUCCESS);
+}
+static void put_w16(uint64_t out, size_t capacity, const char *text) {
+    uint16_t *wide = utf8_to_w16(text);
+    size_t length = w16len(wide);
+    if (length >= capacity)
+        length = capacity - 1;
+    memcpy(PTR(out), wide, length * 2);
+    wr16(out + length * 2, 0);
+    free(wide);
+}
+// DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *): the names, and SDR output (no advanced color)
+void I_user32_dll_DisplayConfigGetDeviceInfo(CPU *c) {
+    uint64_t request = A0;
+    uint32_t type = rd32(request + 0);
+    uint32_t id = rd32(request + 16);
+    int count = disp_count();
+    int index = id >= CCD_TARGET_ID_BASE ? (int)(id - CCD_TARGET_ID_BASE) : (int)id;
+    char name[64];
+    switch (type) {
+    case CCD_GET_SOURCE_NAME:   // viewGdiDeviceName[32]
+        if (index < 0 || index >= count)
+            break;
+        snprintf(name, sizeof name, "\\\\.\\DISPLAY%d", index + 1);
+        put_w16(request + CCD_HEADER_SIZE, 32, name);
+        RET(CCD_ERROR_SUCCESS);
+        return;
+    case CCD_GET_TARGET_NAME:   // flags, outputTechnology, edid ids, connector, friendly name[64] +36, path[128] +164
+        if (index < 0 || index >= count)
+            break;
+        memset(PTR(request + CCD_HEADER_SIZE), 0, 420 - CCD_HEADER_SIZE);
+        wr32(request + 24, CCD_OUTPUT_INTERNAL);
+        snprintf(name, sizeof name, index == 0 ? "Built-in Display" : "Display %d", index + 1);
+        put_w16(request + 36, 64, name);
+        snprintf(name, sizeof name, "\\\\?\\DISPLAY#MAC%04d#", index + 1);
+        put_w16(request + 164, 128, name);
+        RET(CCD_ERROR_SUCCESS);
+        return;
+    case CCD_GET_ADAPTER_NAME:   // adapterDevicePath[128]
+        put_w16(request + CCD_HEADER_SIZE, 128, "\\\\?\\PCI#VEN_106B&DEV_0001#");
+        RET(CCD_ERROR_SUCCESS);
+        return;
+    case CCD_GET_ADVANCED_COLOR_INFO:   // value: supported/enabled bits; colorEncoding; bitsPerColorChannel
+        wr32(request + 20, 0);
+        wr32(request + 24, 0);   // RGB
+        wr32(request + 28, 8);
+        RET(CCD_ERROR_SUCCESS);
+        return;
+    case CCD_GET_SDR_WHITE_LEVEL:   // SDRWhiteLevel: 1000 = 80 nits
+        wr32(request + 20, 1000);
+        RET(CCD_ERROR_SUCCESS);
+        return;
+    default:
+        RET(CCD_ERROR_NOT_SUPPORTED);
+        return;
+    }
+    RET(CCD_ERROR_INVALID_PARAMETER);
+}
+
 // ---------------- the monitors, for the rest of the runtime ----------------
 // What the user32 calls above tell the game, for a part of the runtime that has to tell it the same (the
 // Direct3D 11 bridge: a DXGI output is a monitor).
@@ -378,9 +551,8 @@ typedef struct {
 #define DM_DRIVER_EXTRA_AFTER_SIZE 2   // dmDriverExtra is the WORD after dmSize
 static const DevmodeLayout DM_A = { 32, 36, 40, 44, 52, 56, 102, 104, 108, 112, 116, 120, 156, 32 };
 static const DevmodeLayout DM_W = { 64, 68, 72, 76, 84, 88, 166, 168, 172, 176, 180, 184, 220, 64 };
-#define DM_FIELDS                                                                                                      \
-    (0x20u | 0x80u | 0x40000u | 0x80000u | 0x100000u | 0x200000u |                                                     \
-     0x400000u)   // position, orientation, bpp, w, h, flags, freq
+#define DM_FIELDS (0x80u | 0x40000u | 0x80000u | 0x100000u | 0x200000u | 0x400000u)   // orientation, bpp, w, h, flags, freq
+#define DM_POSITION 0x20u   // as on Windows, only the current and registry modes have a desktop position
 
 static int disp_from_name(uint64_t name, int wide) {
     if (!name)
@@ -433,14 +605,17 @@ static void enum_settings(CPU *c, int wide) {
     wr16(devmode + layout->spec, 0x0401);
     wr16(devmode + layout->size, (uint16_t)size);
     wr16(devmode + layout->size + DM_DRIVER_EXTRA_AFTER_SIZE, (uint16_t)extra);
-    wr32(devmode + layout->fields, DM_FIELDS);
+    int positioned = mode_number == 0xFFFFFFFFu || mode_number == 0xFFFFFFFEu;
+    wr32(devmode + layout->fields, DM_FIELDS | (positioned ? DM_POSITION : 0));
 #define PUT32(off, v)                                                                                                  \
     do {                                                                                                               \
         if ((off) + 4 <= size)                                                                                         \
             wr32(devmode + (off), (uint32_t)(v));                                                                      \
     } while (0)
-    PUT32(layout->pos, display->x);
-    PUT32(layout->pos + 4, display->y);
+    if (positioned) {
+        PUT32(layout->pos, display->x);
+        PUT32(layout->pos + 4, display->y);
+    }
     PUT32(layout->bpp, 32);
     PUT32(layout->w, mode.w);
     PUT32(layout->h, mode.h);

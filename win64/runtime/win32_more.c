@@ -554,6 +554,15 @@ void I_kernel32_dll_GetDiskFreeSpaceExW(CPU *c) {
     I_kernel32_dll_GetDiskFreeSpaceExA(c);
     free(directory);
 }
+// GetDiskFreeSpaceW(root, *sectorsPerCluster, *bytesPerSector, *freeClusters, *totalClusters): a game can size its
+// unbuffered reads by the sector size it reports
+void I_kernel32_dll_GetDiskFreeSpaceA(CPU *c);
+void I_kernel32_dll_GetDiskFreeSpaceW(CPU *c) {
+    char *root = A0 ? w16_to_utf8(PTR(A0)) : NULL;
+    c->rcx = G(root);
+    I_kernel32_dll_GetDiskFreeSpaceA(c);
+    free(root);
+}
 // GetLongPathNameW(short, long, n): there are no short names, so the path is its own long form (it has to exist)
 void I_kernel32_dll_GetLongPathNameW(CPU *c) {
     char *path = w16_to_utf8(PTR(A0));
