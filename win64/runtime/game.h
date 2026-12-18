@@ -126,6 +126,9 @@ typedef struct {
     // the game's data goes in the launcher's folder for it (RECOMPLAUNCHER_DATA) unless <env_prefix>_DATA_DIR says
     // otherwise. 0: the launcher's settings are ignored
     int recomp_launcher;
+    // The game's own check that this Mac can run it, before any other (the game files, Steam): 0 stops the app, after
+    // the check has told the player why (host_alert). NULL: none.
+    int (*start_check)(void);
     // CPUID reports AVX, AVX2, FMA, F16C, BMI1, BMI2, MOVBE and LZCNT (with OSXSAVE, for XGETBV), for a game compiled
     // for AVX2 and translated with them (RECOMP_AVX=1: recomp64.py --avx). 0: SSE4.2 is the newest reported
     int cpu_avx2;

@@ -580,6 +580,8 @@ int main(int argc, char **argv) {
     }
     rt_log("[boot] game folder %s\n", dir);
     rt_log("[boot] image %s\n", exe);
+    if (rt_game.start_check && !rt_game.start_check())
+        return 1;
     if (!source_checked(dir) || !image_checked(exe) || !rt_steam_owned())
         return 1;
     rt_check_game_files(exe, dir);
