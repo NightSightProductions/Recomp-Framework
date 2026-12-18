@@ -2,7 +2,7 @@
 
 FuncGen(translator, address).gen() returns the C function F_<address>. It finds the function's instructions
 (function_body.py), writes each one as C on the CPU struct (the instruction families: integer.py, strings.py,
-atomics.py, sse_scalar.py, sse_packed.py, mmx.py, x87.py, and the moves, stack and branch instructions here), then
+atomics.py, sse_scalar.py, sse_packed.py, avx.py, mmx.py, x87.py, and the moves, stack and branch instructions here), then
 runs the passes in postpasses.py over the result.
 
 The flags are locals of the function (cf, zf, sf, of, and pr: the low byte of the last result, for PF). Each
@@ -12,7 +12,7 @@ import capstone as cs
 from capstone import x86 as X
 
 from .registers import REG, UNSIGNED, SIGNED, CONDITIONS, Unsupported, cname
-from .postpasses import plain_stack_accesses, const_loads, cache_registers
+from .postpasses import plain_stack_accesses, const_loads, plain_memory_accesses, cache_registers
 from .function_body import FunctionBody
 from .operands import Operands
 from .control import Control
@@ -21,17 +21,22 @@ from .strings import StringOps
 from .atomics import AtomicOps
 from .sse_scalar import SseScalarOps
 from .sse_packed import SsePackedOps
+from .avx import AvxOps
 from .mmx import MmxOps
 from .x87 import X87Ops
 from .ir_target import IrInstructions
 from .carried_flags import reads_flags_on_entry, LOAD_FLAGS
+from .live_registers import function_flow, mark_unknown_targets
 
 PROBES = {}   # guest instruction address -> [C run before it] (from --probes FILE: "addr C code" lines; debugging)
 PATCHES = {}  # guest instruction address -> C replacing its translation (from --patches FILE: "addr C code" lines)
+PLAIN_MEMORY = set()   # functions whose accesses go without x86's memory order (from --plain-memory FILE)
 
 # capstone does not put these in CS_GRP_JUMP, but their targets need labels too
 COUNTER_JUMPS = ("loop", "loope", "loopne", "jrcxz", "jecxz")
-IGNORED = ("nop", "pause", "lfence", "sfence", "mfence", "cld", "wait", "fwait", "endbr64", "clflush")
+IGNORED = ("nop", "pause", "lfence", "sfence", "mfence", "cld", "wait", "fwait", "endbr64", "clflush",
+           # CET shadow stacks are off (as on most Windows systems): rdssp leaves its register unchanged
+           "rdsspq", "rdsspd")
 TRAPS = ("int3", "ud2", "hlt")
 RETURN_FORMS = ("repz ret", "rep ret", "repz ret ", "bnd ret")
 
@@ -40,8 +45,8 @@ PUSHED_FLAGS = "0x202ull | (cf ? 1 : 0) | (parity8(pr) ? 4 : 0) | (zf ? 0x40 : 0
 AH_FLAGS = "2 | (cf ? 1 : 0) | (parity8(pr) ? 4 : 0) | (zf ? 0x40 : 0) | (sf ? 0x80 : 0)"
 
 
-class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps, SseScalarOps, SsePackedOps, MmxOps,
-              X87Ops, IrInstructions):
+class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps, SseScalarOps, SsePackedOps, AvxOps,
+              MmxOps, X87Ops, IrInstructions):
     """The C translation of one guest function: FuncGen(translator, address).gen()."""
 
     def __init__(self, tr, addr):
@@ -83,7 +88,23 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
         else:
             self.translate_instruction(instruction)
 
-    def gen(self):
+    def gen(self, stores=None):
+        """The finished C. stores: the registers it has to store (live_registers.py), or None for all it writes."""
+        text = "\n".join(self.body() + ["}"])
+        text = plain_stack_accesses(text)
+        text = const_loads(self.tr.pe, text)
+        if self.addr in PLAIN_MEMORY:
+            text = plain_memory_accesses(text)
+        return cache_registers(text, stores)
+
+    def flow(self):
+        """What live_registers.py needs to know of the function."""
+        self.body()
+        return function_flow(self, self.instruction_texts, PATCHES)
+
+    def body(self):
+        """The C lines before the passes, without the closing brace; sets self.instruction_texts."""
+        self.instruction_texts = []
         self.find_labels()
         self.lines.append("void F_%x(CPU *c) {" % self.addr)
         self.lines.append("    uint64_t cf = 0, zf = 0, sf = 0, of = 0, pr = 0;"
@@ -107,21 +128,21 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
             self.current = instruction
             if instruction.address in self.labels:
                 self.lines.append("L_%x:;" % instruction.address)
+            first_line = len(self.lines)
             try:
                 self.translate_with_overrides(instruction)
             except Unsupported as reason:
                 self.emit('bad_insn(c, 0x%xull, "%s %s"); return; /* %s */'
                           % (instruction.address, instruction.mnemonic, instruction.op_str, reason))
                 self.tr.unsupported[instruction.mnemonic] += 1
+            if self.tr.find_live_registers:
+                self.lines[first_line:] = [mark_unknown_targets(instruction, line) for line in self.lines[first_line:]]
+                self.instruction_texts.append("\n".join(self.lines[first_line:]))
             previous = instruction
         if previous is not None and not self.ends_block(previous):
             # the last instruction runs into the next function
             self.emit(self.tail_call(previous.address + previous.size, previous.address))
-        self.lines.append("}")
-        text = "\n".join(self.lines)
-        text = plain_stack_accesses(text)
-        text = const_loads(self.tr.pe, text)
-        return cache_registers(text)
+        return self.lines
 
     # ---------------- instructions ----------------
 
@@ -145,7 +166,7 @@ class FuncGen(FunctionBody, Operands, Control, IntegerOps, StringOps, AtomicOps,
         if mnemonic in TRAPS:
             self.emit('bad_insn(c, 0x%xull, "%s"); return;' % (instruction.address, mnemonic))
             return
-        families = [self.moves, self.stack_and_flags, self.branches, self.alu, self.strop, self.atomic, self.system,
+        families = [self.avx, self.moves, self.stack_and_flags, self.branches, self.alu, self.strop, self.atomic, self.system,
                     self.sse, self.vec, self.x87]
         for family in families:
             if family(instruction, mnemonic, ops):

@@ -97,6 +97,8 @@ game.c + win64/runtime/ ────────────clang──▶ runti
   (`LDAPR`/`STLR`); stack accesses are exempt. Modules that only synchronize through OS objects can be built with
   `-DRT_TSO=0`. `-DRT_RELAX_FP` also exempts float and vector (SSE) accesses, which is safe when the game
   synchronizes through integer flags and locks; their acquire/release still orders the data around them.
+  `PLAIN_MEMORY = file` (win64.mk) exempts every ordinary access of the functions listed in the file, for code that
+  works on memory no other thread touches meanwhile, such as a decompressor's inner loops.
   `-DRT_ORDER_RELAXED` drops all ordering. It's unsafe, and only there to measure what ordering costs.
 - **Profile-guided optimization.** `make app PGO=gen` builds an instrumented app, `make pgo-merge` merges the
   profiles recorded while playing, and `make app PGO=use` builds with them.

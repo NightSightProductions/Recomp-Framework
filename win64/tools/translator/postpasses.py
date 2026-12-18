@@ -1,7 +1,8 @@
 """Passes over a function's generated C: stack accesses, constant loads and register caching.
 
 FuncGen first writes every instruction against the CPU struct (C.rax, C.xmm[3], rd32(address)...). These passes then
-rewrite the finished function's C text, in this order: plain_stack_accesses, const_loads, cache_registers.
+rewrite the finished function's C text, in this order: plain_stack_accesses, const_loads, plain_memory_accesses
+(listed functions only), cache_registers.
 """
 import re
 import sys
@@ -18,6 +19,17 @@ STACK_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint64_t\)\(C\.rsp\b"
 
 def plain_stack_accesses(text):
     return STACK_ACCESS.sub(r"\1s\2((uint64_t)(C.rsp", text)
+
+
+# ---------------- functions without x86's memory order ----------------
+
+# For the functions listed with --plain-memory: every ordinary load and store becomes the plain accessor of its size.
+# Locked instructions and fences have accessors of their own, so they keep their meaning.
+ORDERED_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64|f|d|x)\(")
+
+
+def plain_memory_accesses(text):
+    return ORDERED_ACCESS.sub(r"\1s\2(", text)
 
 
 # ---------------- constant loads ----------------
@@ -85,6 +97,10 @@ VOLATILE_GPRS = {"rax", "rcx", "rdx", "rsp", "r8", "r9", "r10", "r11"}
 VOLATILE_XMMS = set(range(6))
 FULL_RELOAD = ("cpu_cpuid", "cpu_syscall_trap", "rt_setjmp_site")   # after a longjmp every register comes back
 ABI_TRIM = "--no-abi-trim" not in sys.argv   # off for hand-written asm-heavy modules (Bink)
+# after a call_ind that leaves the function for a target that may be anywhere (live_registers.py)
+UNKNOWN_TARGET = " /* any target */"
+# a barrier, and whether the function ends there (a tail jump)
+BARRIER_AND_TAIL = re.compile(BARRIER.pattern + r"((?:%s)?\s*return;)?" % re.escape(UNKNOWN_TARGET))
 
 
 def store_statements(gprs, xmms):
@@ -116,7 +132,40 @@ def local_declarations(gprs, xmms):
     return text
 
 
-def cache_registers(text):
+def in_set(registers, gprs, xmms):
+    """Those of the registers that are in a set of live_registers.py (a bit each, in the CPU struct's order)."""
+    return ([gpr for gpr in gprs if registers >> GPR64.index(gpr) & 1],
+            [xmm for xmm in xmms if registers >> (16 + xmm) & 1])
+
+
+def store_live_registers(text, stores, written_gprs, written_xmms, reload_all, reload_volatile):
+    """The barriers and returns of a function with only the stores something reads (live_registers.py's Stores).
+    Returns the text and what to store where the function falls off its end."""
+    written = sum(1 << GPR64.index(gpr) for gpr in written_gprs) | sum(1 << (16 + xmm) for xmm in written_xmms)
+    barriers = [(match.group(1), UNKNOWN_TARGET in (match.group(2) or "")) for match in BARRIER_AND_TAIL.finditer(text)]
+    changed = stores.changed(written, barriers)
+
+    def around_barrier(match):
+        name, tail = match.group(1), match.group(2)
+        call = match.group(0)[:len(match.group(0)) - len(tail or "")]
+        passed = stores.passed(name, UNKNOWN_TARGET in (tail or ""))
+        leaves = tail and name.startswith(("F_", "call_ind", "missing_func"))
+        if leaves:
+            # the function it jumps to returns for this one, with the registers as it leaves them
+            store = store_statements(*in_set(passed | changed, written_gprs, written_xmms))
+            return "{ %s%s return_here; }" % (store, call)
+        store = store_statements(*in_set(passed, written_gprs, written_xmms))
+        reload = reload_all if name in FULL_RELOAD else reload_volatile
+        return "{ %s%s %s}%s" % (store, call, reload, tail or "")
+
+    text = BARRIER_AND_TAIL.sub(around_barrier, text)
+    store = store_statements(*in_set(stores.before_return(changed), written_gprs, written_xmms))
+    text = RETURN.sub("{ %sreturn; }" % store, text)
+    return text.replace("return_here;", "return;"), store
+
+
+def cache_registers(text, stores=None):
+    """stores: the function's Stores when the game's translation finds the live registers (live_registers.py)."""
     # \b: leave the x87 FPUSH(c, v) / FPOP(c) alone
     text = re.sub(r"\bPUSH\(c, ", "PUSHL(", text)
     text = re.sub(r"\bPOP\(c\)", "POPL()", text)
@@ -151,8 +200,11 @@ def cache_registers(text):
             reload = reload_volatile
         return "{ %s%s %s}" % (store, match.group(0), reload)
 
-    text = BARRIER.sub(around_barrier, text)
-    text = RETURN.sub("{ %sreturn; }" % store, text)
+    if stores:
+        text, store = store_live_registers(text, stores, written_gprs, written_xmms, reload_all, reload_volatile)
+    else:
+        text = BARRIER.sub(around_barrier, text)
+        text = RETURN.sub("{ %sreturn; }" % store, text)
 
     # the declarations go right after "c->fn = ...;" (before any label)
     fn_line = text.index("c->fn = ")

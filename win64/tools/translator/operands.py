@@ -11,6 +11,29 @@ from .registers import REG, UNSIGNED, SIZE_MASK, SIZE_BITS, LOAD, STORE, Unsuppo
 ADDRESS_MASK = 0xFFFFFFFFFFFFFFFF
 
 
+class VirtualXmm:
+    """An XMM value of the generated C (a local, or the upper half of a ymm register: C.ymmh[n]) used in place of an
+    xmm register operand, so that the SSE translators can be reused for the VEX forms (avx.py)."""
+    type = X.X86_OP_REG
+    size = 16
+
+    def __init__(self, ref):
+        self.ref = ref
+        # compared with another operand's reg (the xor zeroing idiom): equal only for the same C value
+        self.reg = ref
+
+
+class HalfMemory:
+    """The 16 bytes at `offset` in a 32-byte memory operand: one 128-bit half of a 256-bit access (avx.py)."""
+    type = X.X86_OP_MEM
+
+    def __init__(self, op, offset, size=16):
+        self.op = op
+        self.offset = offset
+        self.size = size
+        self.mem = op.mem
+
+
 class Operands:
     """Operand access for FuncGen. Uses self.tr (the Translator), self.current (the instruction being translated)
     and self.lines (the function's C so far)."""
@@ -28,6 +51,10 @@ class Operands:
 
     def address(self, op):
         """The address of a memory operand, as a uint64_t expression."""
+        if isinstance(op, HalfMemory):
+            if not op.offset:
+                return self.address(op.op)
+            return "(uint64_t)(%s + %d)" % (self.address(op.op), op.offset)
         mem = op.mem
         if mem.base == X.X86_REG_RIP:
             # rip-relative: a fixed address, from the end of this instruction
@@ -104,12 +131,16 @@ class Operands:
 
     def xmm_ref(self, op):
         """An xmm register operand: C.xmm[n]."""
+        if isinstance(op, VirtualXmm):
+            return op.ref
         name = self.reg_name(op.reg)
         if not name.startswith("xmm"):
             raise Unsupported("not xmm " + name)
         return "C.xmm[%d]" % int(name[3:])
 
     def is_xmm(self, op):
+        if isinstance(op, VirtualXmm):
+            return True
         return op.type == X.X86_OP_REG and (self.reg_name(op.reg) or "").startswith("xmm")
 
     def emit(self, statement):

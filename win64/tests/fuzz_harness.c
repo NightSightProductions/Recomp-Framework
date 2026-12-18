@@ -1,6 +1,7 @@
 // Instruction fuzzer harness (see tests/insn_fuzz.py). Built twice: -arch x86_64 -DX86 runs the original
 // instruction bytes under Rosetta; -arch arm64 runs their translation. Both read build/fuzz/inputs.bin and
-// write one record per trial: registers, XMM registers, and up to 64 changed bytes of the data buffer.
+// write one record per trial: registers, XMM registers, and up to 64 changed bytes of the data buffer. With -DAVX
+// (insn_fuzz.py --avx) the upper halves of the ymm registers are set and recorded too.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,10 +14,16 @@
 typedef struct {
     uint64_t gprs[16];
     uint8_t xmms[256];
+#ifdef AVX
+    uint8_t ymm_highs[256];
+#endif
 } State;
 typedef struct {
     uint64_t gprs[16];
     uint8_t xmms[256];
+#ifdef AVX
+    uint8_t ymm_highs[256];
+#endif
     uint64_t pad;
     uint32_t change_count;   // 0xFFFFFFFF: the trial faulted
     struct {
@@ -151,6 +158,9 @@ int main(int argc, char **argv) {
             uint32_t seed;
             fread(s.gprs, 8, 16, in);
             fread(s.xmms, 1, 256, in);
+#ifdef AVX
+            fread(s.ymm_highs, 1, 256, in);
+#endif
             fread(&seed, 4, 1, in);
             fill(seed);
             current_test = t;
@@ -170,6 +180,9 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 16; i++)
                 *gpr_fields[i] = s.gprs[i];
             memcpy(c.xmm, s.xmms, 256);
+#ifdef AVX
+            memcpy(c.ymmh, s.ymm_highs, 256);
+#endif
             c.mxcsr = 0x1F80;
             c.rsp = (uint64_t)(stack + sizeof stack - 64);
             c.rsp -= 8;
@@ -178,11 +191,17 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 16; i++)
                 s.gprs[i] = *gpr_fields[i];
             memcpy(s.xmms, c.xmm, 256);
+#ifdef AVX
+            memcpy(s.ymm_highs, c.ymmh, 256);
+#endif
 #endif
             memset(&r, 0, sizeof r);
             memcpy(r.gprs, s.gprs, sizeof s.gprs);
             r.gprs[4] = 0;
             memcpy(r.xmms, s.xmms, 256);
+#ifdef AVX
+            memcpy(r.ymm_highs, s.ymm_highs, 256);
+#endif
             find_changes(&r);
             fwrite(&r, sizeof r, 1, stdout);
         }

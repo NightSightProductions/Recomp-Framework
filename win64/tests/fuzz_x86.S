@@ -1,5 +1,6 @@
 // x86-64 trampoline for the instruction fuzzer: run_snippet(State *s, void *code)
-// State: 16 GPRs (rax rcx rdx rbx rsp rbp rsi rdi r8-r15; rsp ignored) at 0, xmm0-15 at 128.
+// State: 16 GPRs (rax rcx rdx rbx rsp rbp rsi rdi r8-r15; rsp ignored) at 0, xmm0-15 at 128, and with -DAVX the
+// upper halves of ymm0-15 at 384.
     .text
     .globl _run_snippet
 _run_snippet:
@@ -27,6 +28,24 @@ _run_snippet:
     movdqu 336(%rdi), %xmm13
     movdqu 352(%rdi), %xmm14
     movdqu 368(%rdi), %xmm15
+#ifdef AVX
+    vinsertf128 $1, 384(%rdi), %ymm0, %ymm0
+    vinsertf128 $1, 400(%rdi), %ymm1, %ymm1
+    vinsertf128 $1, 416(%rdi), %ymm2, %ymm2
+    vinsertf128 $1, 432(%rdi), %ymm3, %ymm3
+    vinsertf128 $1, 448(%rdi), %ymm4, %ymm4
+    vinsertf128 $1, 464(%rdi), %ymm5, %ymm5
+    vinsertf128 $1, 480(%rdi), %ymm6, %ymm6
+    vinsertf128 $1, 496(%rdi), %ymm7, %ymm7
+    vinsertf128 $1, 512(%rdi), %ymm8, %ymm8
+    vinsertf128 $1, 528(%rdi), %ymm9, %ymm9
+    vinsertf128 $1, 544(%rdi), %ymm10, %ymm10
+    vinsertf128 $1, 560(%rdi), %ymm11, %ymm11
+    vinsertf128 $1, 576(%rdi), %ymm12, %ymm12
+    vinsertf128 $1, 592(%rdi), %ymm13, %ymm13
+    vinsertf128 $1, 608(%rdi), %ymm14, %ymm14
+    vinsertf128 $1, 624(%rdi), %ymm15, %ymm15
+#endif
     pushq $0x206                 // flags as the translated code starts them: all clear, PF set
     popfq
     mov 0(%rdi), %rax
@@ -79,6 +98,24 @@ _run_snippet:
     movdqu %xmm13, 336(%rdi)
     movdqu %xmm14, 352(%rdi)
     movdqu %xmm15, 368(%rdi)
+#ifdef AVX
+    vextractf128 $1, %ymm0, 384(%rdi)
+    vextractf128 $1, %ymm1, 400(%rdi)
+    vextractf128 $1, %ymm2, 416(%rdi)
+    vextractf128 $1, %ymm3, 432(%rdi)
+    vextractf128 $1, %ymm4, 448(%rdi)
+    vextractf128 $1, %ymm5, 464(%rdi)
+    vextractf128 $1, %ymm6, 480(%rdi)
+    vextractf128 $1, %ymm7, 496(%rdi)
+    vextractf128 $1, %ymm8, 512(%rdi)
+    vextractf128 $1, %ymm9, 528(%rdi)
+    vextractf128 $1, %ymm10, 544(%rdi)
+    vextractf128 $1, %ymm11, 560(%rdi)
+    vextractf128 $1, %ymm12, 576(%rdi)
+    vextractf128 $1, %ymm13, 592(%rdi)
+    vextractf128 $1, %ymm14, 608(%rdi)
+    vextractf128 $1, %ymm15, 624(%rdi)
+#endif
     pop %r15
     pop %r14
     pop %r13

@@ -40,6 +40,21 @@ typedef union {
     v16b vb;
     v16c vc;
 } XMM;
+// pshufb: byte k of the result is 0 if the index byte's top bit is set, else table[index & 15]. On arm64 one table
+// lookup (an index of 16 or more gives 0 there, so the index keeps its top bit and its low four); the loop compiles
+// to over a hundred instructions.
+#if defined(__aarch64__)
+#include <arm_neon.h>
+static inline v16b rt_pshufb(v16b table, v16b index) {
+    return (v16b)vqtbl1q_u8((uint8x16_t)table, vandq_u8((uint8x16_t)index, vdupq_n_u8(0x8f)));
+}
+#else
+static inline v16b rt_pshufb(v16b table, v16b index) {
+    v16b r;
+    for (int k = 0; k < 16; k++) r[k] = (index[k] & 0x80) ? 0 : table[index[k] & 15];
+    return r;
+}
+#endif
 // lane select: where the (all-ones / all-zeros per lane) mask m is set take a, else b; works for any lane type
 #define VSEL(m, a, b)                                                                                                  \
     ({                                                                                                                 \
@@ -93,7 +108,22 @@ typedef struct CPU {
     uint64_t carried_sf;
     uint64_t carried_of;
     uint64_t carried_pr;
+    // the upper 128 bits of the ymm registers (the low 128 are xmm[n]): AVX code only (recomp64.py --avx). Kept last,
+    // so the fields before it are where they always were.
+    XMM ymmh[16];
 } CPU;
+// F16C (vcvtph2ps, vcvtps2ph): IEEE half precision, rounded to nearest even
+static inline float rt_half_to_float(uint16_t bits) {
+    _Float16 value;
+    memcpy(&value, &bits, 2);
+    return (float)value;
+}
+static inline uint16_t rt_float_to_half(float value) {
+    _Float16 half = (_Float16)value;
+    uint16_t bits;
+    memcpy(&bits, &half, 2);
+    return bits;
+}
 // one MMX register's lanes
 typedef union {
     uint64_t q[1];

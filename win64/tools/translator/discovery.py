@@ -88,6 +88,7 @@ class Translator:
         self.builtin_starts = []
         self.builtin_entries = set()   # where code outside a builtin branches into its middle
         self.carry_flags = False   # --carry-flags (carried_flags.py)
+        self.find_live_registers = False   # --live-registers (live_registers.py)
         self.flag_reading_entries = {}   # function start -> whether it reads flags a jump carries (carried_flags.py)
         if v8_builtins:
             self.use_v8_builtins(v8_builtins)

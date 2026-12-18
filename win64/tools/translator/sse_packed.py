@@ -27,7 +27,7 @@ LANES = {
     "pcmpeqb": ("b", 16, "a == b ? 0xFF : 0"), "pcmpeqw": ("w", 8, "a == b ? 0xFFFF : 0"),
     "pcmpeqd": ("u", 4, "a == b ? 0xFFFFFFFFu : 0"), "pcmpeqq": ("q", 2, "a == b ? ~0ull : 0"),
     "pcmpgtb": ("c", 16, "a > b ? -1 : 0"), "pcmpgtw": ("h", 8, "a > b ? -1 : 0"),
-    "pcmpgtd": ("i", 4, "a > b ? -1 : 0"),
+    "pcmpgtd": ("i", 4, "a > b ? -1 : 0"), "pcmpgtq": ("l", 2, "a > b ? -1 : 0"),
     "pmaxsw": ("h", 8, "a > b ? a : b"), "pminsw": ("h", 8, "a < b ? a : b"), "pmaxub": ("b", 16, "a > b ? a : b"),
     "pminub": ("b", 16, "a < b ? a : b"), "pmaxsd": ("i", 4, "a > b ? a : b"), "pminsd": ("i", 4, "a < b ? a : b"),
     "pmaxud": ("u", 4, "a > b ? a : b"), "pminud": ("u", 4, "a < b ? a : b"),
@@ -55,6 +55,7 @@ VECTOR_LANES = {
     "pcmpeqb": ("vb", "(v16b)(a == b)"), "pcmpeqw": ("vw", "(v8w)(a == b)"), "pcmpeqd": ("vu", "(v4u)(a == b)"),
     "pcmpeqq": ("vq", "(v2q)(a == b)"),
     "pcmpgtb": ("vc", "(v16c)(a > b)"), "pcmpgtw": ("vh", "(v8h)(a > b)"), "pcmpgtd": ("vi", "(v4i)(a > b)"),
+    "pcmpgtq": ("vl", "(v2l)(a > b)"),
     "pmaxsw": ("vh", "VSEL(a > b, a, b)"), "pminsw": ("vh", "VSEL(a < b, a, b)"), "pmaxub": ("vb", "VSEL(a > b, a, b)"),
     "pminub": ("vb", "VSEL(a < b, a, b)"), "pmaxsd": ("vi", "VSEL(a > b, a, b)"), "pminsd": ("vi", "VSEL(a < b, a, b)"),
     "pmaxud": ("vu", "VSEL(a > b, a, b)"), "pminud": ("vu", "VSEL(a < b, a, b)"),
@@ -99,8 +100,7 @@ FIXED = {
     "psadbw": "{ XMM s_ = %(src)s, d_ = %(dst)s, r_ = {0}; for (int h = 0; h < 2; h++) { uint32_t t = 0;"
               " for (int k = 0; k < 8; k++) { int v = d_.b[h*8+k] - s_.b[h*8+k]; t += v < 0 ? -v : v; }"
               " r_.q[h] = t; } %(dst)s = r_; }",
-    "pshufb": "{ XMM s_ = %(src)s, d_ = %(dst)s, r_; for (int k = 0; k < 16; k++)"
-              " r_.b[k] = (s_.b[k] & 0x80) ? 0 : d_.b[s_.b[k] & 15]; %(dst)s = r_; }",
+    "pshufb": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.vb = rt_pshufb(d_.vb, s_.vb); %(dst)s = d_; }",
     "movshdup": "{ XMM s_ = %(src)s; s_.vu = __builtin_shufflevector(s_.vu, s_.vu, 1, 1, 3, 3); %(dst)s = s_; }",
     "movsldup": "{ XMM s_ = %(src)s; s_.vu = __builtin_shufflevector(s_.vu, s_.vu, 0, 0, 2, 2); %(dst)s = s_; }",
     "movddup": "{ XMM s_ = %(src)s; s_.vq = __builtin_shufflevector(s_.vq, s_.vq, 0, 0); %(dst)s = s_; }",
@@ -389,6 +389,15 @@ class SsePackedOps:
                       " if (%d >> (4 + k) & 1) t += d_.f[k] * s_.f[k];"
                       " for (int k = 0; k < 4; k++) if (%d >> k & 1) r_.f[k] = t; %s = r_; }"
                       % (self.packed_source(ops[1], mnemonic), destination, immediate, immediate, destination))
+            return True
+        if mnemonic == "dppd" and immediate is not None:
+            # the products of the doubles in bits 4-5, each rounded, then added (not fused into a multiply-add);
+            # the sum goes in the lanes in bits 0-1
+            products = " ".join("double p%d_ = %s;" % (k, "d_.d[%d] * s_.d[%d]" % (k, k) if immediate >> (4 + k) & 1
+                                                       else "0") for k in range(2))
+            stores = " ".join("r_.d[%d] = t_;" % k for k in range(2) if immediate >> k & 1)
+            self.emit("{ XMM s_ = %s, d_ = %s, r_ = {0}; %s double t_ = p0_ + p1_; %s %s = r_; }"
+                      % (self.packed_source(ops[1], mnemonic), destination, products, stores, destination))
             return True
         if mnemonic in CONVERSIONS and names["src"]:
             self.emit("{ XMM s_ = %s, r_; %s %s = r_; }" % (names["src"], CONVERSIONS[mnemonic], destination))

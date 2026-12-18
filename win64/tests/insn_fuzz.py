@@ -9,8 +9,10 @@ registers and memory:
 and every general register, XMM register, the flags (CF PF ZF SF OF) and the changed memory are compared.
 Any difference is a translation bug (or, for floating point, a NaN/denormal convention to look at).
 
-usage: win64/tests/insn_fuzz.py GAME_EXE [--trials N] [--only mnemonic,...] [--max-forms N] [--ir]
-  --ir  translate through the shared IR (recomp64.py --ir)
+usage: win64/tests/insn_fuzz.py GAME_EXE [--trials N] [--only mnemonic,...] [--max-forms N] [--ir] [--avx]
+  --ir   translate through the shared IR (recomp64.py --ir)
+  --avx  the VEX (AVX, AVX2, FMA, F16C) and BMI forms instead, translated with recomp64.py --avx; the upper halves of
+         the ymm registers are set and compared too (Rosetta runs AVX2 from macOS 15). Gathers and AVX-512 are left out
 """
 import collections
 import os
@@ -28,6 +30,7 @@ from capstone import x86 as X
 import recomp64
 from pe import PE
 from translator.discovery import Translator
+from translator.avx import BMI, GATHER, is_evex
 
 OUT = os.path.join(FW, "build", "fuzz")
 CODE_BASE = 0x150000000          # where the translated snippets pretend to live
@@ -47,6 +50,7 @@ SYSTEM_INSTRUCTIONS = ("lds", "les", "lfs", "lgs", "lss", "arpl", "lar", "lsl", 
                        "lldt", "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd", "iretd", "iretq",
                        "sgdt", "sidt", "lgdt", "lidt", "smsw", "lmsw", "clts", "invlpg", "wbinvd", "invd", "rdmsr",
                        "wrmsr", "rdpmc", "swapgs", "sysret", "sysenter", "sysexit")
+AVX = "--avx" in sys.argv
 STACK_AND_SEGMENT_REGISTERS = {"rsp", "esp", "sp", "rip", "fs", "gs", "cs", "ds", "es", "ss"}
 
 
@@ -87,6 +91,8 @@ def operand_key(insn, op):
         return "m%d%s%s" % (op.size, "b" if op.mem.base else "", "i" if op.mem.index else "")
     if op.type == X.X86_OP_REG:
         register = insn.reg_name(op.reg)
+        if register.startswith("ymm") and AVX:
+            return "y32"
         if register.startswith("ymm") or register.startswith("st") or register.startswith("mm"):
             return None
         if register.startswith("xmm"):
@@ -114,7 +120,11 @@ def collect(pe, md, max_per=2):
                 # string instructions (rep movs/stos/lods/cmps/scas): rsi/rdi point into the buffer, rcx is the count
                 add_sample(forms, (mnemonic, "str"), insn, max_per)
                 continue
-            if mnemonic in SKIP or mnemonic.startswith(("v", "f", "rep", "loop")):
+            if AVX:
+                vex = mnemonic.startswith("v") and mnemonic not in ("verr", "verw")
+                if not (vex or mnemonic in BMI) or is_evex(insn) or GATHER.match(mnemonic):
+                    continue
+            elif mnemonic in SKIP or mnemonic.startswith(("v", "f", "rep", "loop")):
                 continue
             regs_read, regs_write = insn.regs_access()
             touched = {insn.reg_name(register) for register in list(regs_read) + list(regs_write)}
@@ -168,6 +178,7 @@ class FakeTR:
         self.builtin_starts = []
         self.builtin_entries = set()
         self.carry_flags = False
+        self.find_live_registers = False
         self.flag_reading_entries = {}
 
     builtin_containing = Translator.builtin_containing
@@ -235,6 +246,7 @@ def write_arm_code(code, md, addrs):
     """The snippets translated by the translator's own code generator, for the arm64 harness."""
     translator = FakeTR(FakePE(code), md, addrs)
     translator.use_ir = "--ir" in sys.argv
+    translator.use_avx = AVX
     recomp64.TR = translator
     bodies = []
     for address in addrs:
@@ -356,7 +368,7 @@ def write_inputs(tests, trials):
                     if key[0] in ("div", "idiv"):
                         division_trial(inputs, text, gprs)
                 gprs[GPRS.index("rsp")] = 0
-                xmms = b"".join(inputs.xmm() for _ in range(16))
+                xmms = b"".join(inputs.xmm() for _ in range(32 if AVX else 16))
                 f.write(struct.pack("<16Q", *gprs) + xmms + struct.pack("<I", inputs.rnd.getrandbits(32)))
 
 
@@ -371,9 +383,10 @@ def run(cmd):
 def build_and_run_harnesses():
     harness = os.path.join(ROOT, "tests", "fuzz_harness.c")
     runtime = os.path.join(ROOT, "runtime")
-    run(["clang", "-O1", "-arch", "x86_64", "-DX86", harness, os.path.join(ROOT, "tests", "fuzz_x86.S"),
+    avx_flags = ["-DAVX"] if AVX else []
+    run(["clang", "-O1", "-arch", "x86_64", "-DX86"] + avx_flags + [harness, os.path.join(ROOT, "tests", "fuzz_x86.S"),
          "-o", os.path.join(OUT, "x86h")])
-    run(["clang", "-O1", "-arch", "arm64", "-I" + runtime, "-w", "-mmacosx-version-min=26.0", harness,
+    run(["clang", "-O1", "-arch", "arm64", "-I" + runtime, "-w", "-mmacosx-version-min=26.0"] + avx_flags + [harness,
          os.path.join(OUT, "arm_code.c"), "-o", os.path.join(OUT, "armh")])
     for side in ("x86h", "armh"):
         if side == "x86h":
@@ -453,12 +466,13 @@ def undef_mask(text):
     return 0
 
 
-# a trial's result, Rec in fuzz_harness.c: registers, XMM registers, padding, the count of changed buffer bytes and the
-# changed bytes (offset and value)
-RECORD_SIZE = 16 * 8 + 16 * 16 + 8 + 4 + 64 * 5
+# a trial's result, Rec in fuzz_harness.c: registers, XMM registers (with --avx: then the upper halves of the ymm
+# registers), padding, the count of changed buffer bytes and the changed bytes (offset and value)
+VECTOR_BYTES = 512 if AVX else 256
+RECORD_SIZE = 16 * 8 + VECTOR_BYTES + 8 + 4 + 64 * 5
 XMM_OFFSET = 128
-CHANGES_OFFSET = 384
-FAULT_OFFSET = 392   # the count: 0xFFFFFFFF when the trial faulted
+CHANGES_OFFSET = XMM_OFFSET + VECTOR_BYTES
+FAULT_OFFSET = CHANGES_OFFSET + 8   # the count: 0xFFFFFFFF when the trial faulted
 
 
 def record_differences(x86_record, arm_record, spare, text):
@@ -482,11 +496,12 @@ def record_differences(x86_record, arm_record, spare, text):
             differences.append("%s x86=%x arm=%x" % (name, x86_value, arm_value))
     x86_xmms = x86_record[XMM_OFFSET:CHANGES_OFFSET]
     arm_xmms = arm_record[XMM_OFFSET:CHANGES_OFFSET]
-    for register in range(16):
+    for register in range(VECTOR_BYTES // 16):
         x86_xmm = x86_xmms[16 * register:16 * register + 16]
         arm_xmm = arm_xmms[16 * register:16 * register + 16]
         if x86_xmm != arm_xmm:
-            differences.append("xmm%d x86=%s arm=%s" % (register, x86_xmm.hex(), arm_xmm.hex()))
+            name = "xmm%d" % register if register < 16 else "ymm%d.high" % (register - 16)
+            differences.append("%s x86=%s arm=%s" % (name, x86_xmm.hex(), arm_xmm.hex()))
     if x86_record[CHANGES_OFFSET:] != arm_record[CHANGES_OFFSET:]:
         differences.append("memory differs")
     return differences

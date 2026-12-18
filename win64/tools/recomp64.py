@@ -8,6 +8,7 @@ instruction; clang removes the ones that are never read.
 usage: recomp64.py IMAGE OUTDIR [options]
   --native FILE    guest functions replaced by native C: "address name" lines
   --patches FILE   guest instructions replaced by C: "address code" lines
+  --plain-memory FILE  guest functions whose loads and stores go without x86's memory order: one address a line
   --probes FILE    C run before guest instructions, for debugging: "address code" lines
   --module NAME    IMAGE is a DLL: its tables register it as module NAME at startup
   --rebase HEX     load IMAGE at this base instead of its preferred one (DLLs: see MODULE_RULES in win64.mk)
@@ -16,6 +17,9 @@ usage: recomp64.py IMAGE OUTDIR [options]
                    is one function, entered wherever a branch goes into it
   --only ADDR,...  translate only these functions (hex), for debugging
   --ir             translate the instructions the shared IR covers (tools/ir) through it
+  --avx            translate AVX, AVX2, FMA, F16C, BMI1/2 and MOVBE (translator/avx.py), for a game compiled for AVX2;
+                   the runtime reports them in CPUID when the game sets rt_game.cpu_avx2
+  --live-registers  store only the registers something reads at calls and returns (translator/live_registers.py)
   --carry-flags    a jump into a function that reads flags first carries them there (translator/carried_flags.py)
 
 The translator itself is in translator/; this file reads the options, translates the functions in parallel and
@@ -29,17 +33,47 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))   # the shared IR
 from translator.registers import REG, cname   # REG: also used by tests/insn_fuzz.py
-from translator.codegen import FuncGen, PROBES, PATCHES
+from translator.codegen import FuncGen, PROBES, PATCHES, PLAIN_MEMORY
 from translator.discovery import Translator
+from translator.live_registers import LiveRegisters, NO_FLOW
 
 FUNCTIONS_PER_FILE = 300
 
 # The whole-image translator. A module global, so that the worker processes (forked from this one) inherit it.
 TR = None
 NATIVE = {}   # guest function address -> native C replacement (from --native FILE: "addr name" lines)
+LIVE = None   # the LiveRegisters of the image (--live-registers)
 
 
 # ---------------- translating functions (in the worker processes) ----------------
+
+def generate(address):
+    function = FuncGen(TR, address)
+    if LIVE is None:
+        return function.gen()
+    return function.gen(LIVE.stores(function, address in NATIVE))
+
+
+def chunk_flows(addresses):
+    """Runs in a worker process: each function's Flow, for LiveRegisters."""
+    TR.unsupported = collections.Counter()
+    flows = {}
+    for address in addresses:
+        try:
+            flows[address] = FuncGen(TR, address).flow()
+        except Exception:
+            flows[address] = NO_FLOW
+    return flows
+
+
+def find_live_registers(addresses):
+    chunks = [addresses[k:k + FUNCTIONS_PER_FILE] for k in range(0, len(addresses), FUNCTIONS_PER_FILE)]
+    flows = {}
+    with mp.get_context("fork").Pool(os.cpu_count()) as pool:
+        for part in pool.imap(chunk_flows, chunks):
+            flows.update(part)
+    return LiveRegisters(flows, NATIVE)
+
 
 def native_wrapper(address):
     """A function replaced by a native implementation (runtime/native.c): the native code takes Win64 args from c
@@ -47,7 +81,7 @@ def native_wrapper(address):
     RT_NATIVE_OFF lists the address (or "all"), for A/B testing a replacement."""
     native_name = NATIVE[address]
     try:
-        original = FuncGen(TR, address).gen()
+        original = generate(address)
         original = original.replace("void F_%x(CPU *c) {" % address, "static void F_%x__orig(CPU *c) {" % address, 1)
     except Exception:
         original = "static void F_%x__orig(CPU *c) { bad_insn(c, 0x%xull, \"no translation\"); }" % (address, address)
@@ -60,7 +94,7 @@ def native_wrapper(address):
 
 def translate_function(address):
     try:
-        return FuncGen(TR, address).gen()
+        return generate(address)
     except Exception as error:
         TR.unsupported["<error>"] += 1
         message = str(error).replace('"', "'")[:80]
@@ -255,8 +289,15 @@ def read_natives(path):
             NATIVE[int(fields[0], 16)] = fields[1]
 
 
+def read_plain_memory(path):
+    for line in open(path):
+        fields = line.split("#")[0].split()
+        if fields:
+            PLAIN_MEMORY.add(int(fields[0], 16))
+
+
 def main():
-    global TR
+    global TR, LIVE
     image, outdir = sys.argv[1], sys.argv[2]
     module = option("--module")
     only = option("--only")
@@ -268,17 +309,28 @@ def main():
         read_probes(option("--probes"))
     if option("--native"):
         read_natives(option("--native"))
+    if option("--plain-memory"):
+        read_plain_memory(option("--plain-memory"))
 
     TR = Translator(image, int(rebase, 16) if rebase else None, v8_builtins=option("--v8-builtins"))
     TR.use_ir = "--ir" in sys.argv
     TR.carry_flags = "--carry-flags" in sys.argv
+    TR.use_avx = "--avx" in sys.argv
+    TR.find_live_registers = "--live-registers" in sys.argv
     TR.funcs_set = set(TR.funcs)
     TR.funcs = TR.funcs_set   # membership tests in FuncGen
+    unknown = sorted(PLAIN_MEMORY - TR.funcs_set)
+    if unknown:
+        sys.exit("--plain-memory: not the start of a function: " + ", ".join("%x" % address for address in unknown))
     if only:
         addresses = [int(address, 16) for address in only.split(",")]
     else:
         addresses = sorted(TR.funcs_set)
 
+    if TR.find_live_registers:
+        if only or TR.builtins or "--no-abi-trim" in sys.argv:
+            sys.exit("--live-registers needs the whole image, and code that keeps to the Win64 calling convention")
+        LIVE = find_live_registers(addresses)
     os.makedirs(outdir, exist_ok=True)
     unsupported = collections.Counter()
     imports_used = set()

@@ -222,13 +222,23 @@ void rt_backtrace(CPU *c) {
 
 // ---------------- CPU helpers ----------------
 // CPUID leaf 1 feature bits. SSE4.2 is reported (string compares and crc32 are translated): id Tech 7 refuses to
-// start without it. Not reported: PCLMUL, AVX, OSXSAVE, FMA.
+// start without it. Not reported: PCLMUL; AVX, OSXSAVE, FMA and the rest only with rt_game.cpu_avx2.
 #define CPUID_ECX_SSE3 (1u << 0)
 #define CPUID_ECX_SSSE3 (1u << 9)
 #define CPUID_ECX_CX16 (1u << 13)
 #define CPUID_ECX_SSE41 (1u << 19)
 #define CPUID_ECX_SSE42 (1u << 20)
 #define CPUID_ECX_POPCNT (1u << 23)
+// rt_game.cpu_avx2 only (translated by recomp64.py --avx)
+#define CPUID_ECX_FMA (1u << 12)
+#define CPUID_ECX_MOVBE (1u << 22)
+#define CPUID_ECX_OSXSAVE (1u << 27)
+#define CPUID_ECX_AVX (1u << 28)
+#define CPUID_ECX_F16C (1u << 29)
+#define CPUID_7_EBX_BMI1 (1u << 3)
+#define CPUID_7_EBX_AVX2 (1u << 5)
+#define CPUID_7_EBX_BMI2 (1u << 8)
+#define CPUID_EXT_ECX_LZCNT (1u << 5)
 #define CPUID_EDX_FPU (1u << 0)
 #define CPUID_EDX_TSC (1u << 4)
 #define CPUID_EDX_CX8 (1u << 8)
@@ -246,7 +256,6 @@ void rt_backtrace(CPU *c) {
 void cpu_cpuid(CPU *c) {
     uint32_t leaf = (uint32_t)c->rax;
     uint32_t subleaf = (uint32_t)c->rcx;
-    (void)subleaf;
     uint32_t eax = 0;
     uint32_t ebx = 0;
     uint32_t ecx = 0;
@@ -263,12 +272,14 @@ void cpu_cpuid(CPU *c) {
         ebx = ((rt_ncpu() & 0xFF) << 16) | (8u << 8);   // logical CPU count, clflush 64
         ecx = CPUID_ECX_SSE3 | CPUID_ECX_SSSE3 | CPUID_ECX_CX16 | CPUID_ECX_SSE41 | CPUID_ECX_SSE42 |
               CPUID_ECX_POPCNT;
+        if (rt_game.cpu_avx2)
+            ecx |= CPUID_ECX_FMA | CPUID_ECX_MOVBE | CPUID_ECX_OSXSAVE | CPUID_ECX_AVX | CPUID_ECX_F16C;
         edx = CPUID_EDX_FPU | CPUID_EDX_TSC | CPUID_EDX_CX8 | CPUID_EDX_CMOV | CPUID_EDX_CLFSH | CPUID_EDX_MMX |
               CPUID_EDX_FXSR | CPUID_EDX_SSE | CPUID_EDX_SSE2 | CPUID_EDX_HTT;
         break;
-    case 7:   // no AVX2/BMI
+    case 7:   // AVX2 and BMI only with rt_game.cpu_avx2 (subleaf 0); never AVX-512
         eax = 0;
-        ebx = 0;
+        ebx = rt_game.cpu_avx2 && subleaf == 0 ? CPUID_7_EBX_BMI1 | CPUID_7_EBX_AVX2 | CPUID_7_EBX_BMI2 : 0;
         ecx = 0;
         edx = 0;
         break;
@@ -277,6 +288,8 @@ void cpu_cpuid(CPU *c) {
         break;
     case 0x80000001:
         ecx = CPUID_EXT_ECX_LAHF;
+        if (rt_game.cpu_avx2)
+            ecx |= CPUID_EXT_ECX_LZCNT;
         edx = CPUID_EXT_EDX_LM | CPUID_EXT_EDX_NX;
         break;
     case 0x80000002:

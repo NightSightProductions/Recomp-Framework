@@ -82,8 +82,19 @@ IR_OPTS = $(if $(filter 1,$(RECOMP_IR)),--ir)
 # (tools/translator/carried_flags.py), for MSVC's cold blocks that jump back into hot code; off by default
 RECOMP_CARRY_FLAGS ?= 0
 CARRY_FLAGS_OPTS = $(if $(filter 1,$(RECOMP_CARRY_FLAGS)),--carry-flags)
+# RECOMP_AVX=1: translate AVX/AVX2/FMA/F16C/BMI (tools/translator/avx.py), for a game compiled for AVX2; off by default
+RECOMP_AVX ?= 0
+AVX_OPTS = $(if $(filter 1,$(RECOMP_AVX)),--avx)
+# RECOMP_LIVE_REGS=1: at calls and returns, store only the registers something reads (tools/translator/live_registers.py);
+# for the game's executable, not its DLLs; off by default
+RECOMP_LIVE_REGS ?= 0
+LIVE_REGS_OPTS = $(if $(filter 1,$(RECOMP_LIVE_REGS)),--live-registers)
+# PLAIN_MEMORY=file: functions whose loads and stores go without x86's memory order, one address a line. Only for code
+# that works on memory no other thread touches meanwhile, such as a decompressor's inner loops; none by default
+PLAIN_MEMORY ?=
+PLAIN_MEMORY_OPTS = $(if $(PLAIN_MEMORY),--plain-memory $(PLAIN_MEMORY))
 TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(IR_OPTS) \
-                 $(CARRY_FLAGS_OPTS)
+                 $(CARRY_FLAGS_OPTS) $(AVX_OPTS) $(LIVE_REGS_OPTS) $(PLAIN_MEMORY_OPTS)
 
 # ---- translation of the game executable ----
 gen:
@@ -252,7 +263,7 @@ clean:
 #   EXTRA_LIBS_FORCE += $(BUILD)/libbink2w64.a
 define MODULE_RULES
 gen-$(1):
-	$$(TRANSLATE) $(2) $(3) --module $(1) $(4) $$(IR_OPTS) $$(CARRY_FLAGS_OPTS)
+	$$(TRANSLATE) $(2) $(3) --module $(1) $(4) $$(IR_OPTS) $$(CARRY_FLAGS_OPTS) $$(AVX_OPTS)
 $(1)_SRC = $$(sort $$(wildcard $(3)/code_*.c)) $(3)/tables.c
 $(1)_OBJ = $$(patsubst %.c,$$(BUILD)/%.o,$$($(1)_SRC))
 $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
@@ -264,11 +275,13 @@ $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
 endef
 
 # ---- the game's DLLs (MODULES) ----
-# Each module is translated from orig_<name>.dll, a link to the DLL next to the game's executable (GAME_EXE is a
-# link to that), into gen_<name>/. `make gen` translates them with the game.
+# Each module is translated from orig_<name>.dll, a link to the DLL next to the game's executable (MODULE_EXE, by
+# default GAME_EXE, is a link to that), into gen_<name>/. `make gen` translates them with the game. A project that
+# translates a copy of the executable (an unwrapped one, say) sets MODULE_EXE to the link to the original.
+MODULE_EXE ?= $(GAME_EXE)
 define MODULE_FROM_GAME
 orig_$(1).dll:
-	ln -sf "$$$$(dirname "$$$$(readlink $$(GAME_EXE) || echo $$(GAME_EXE))")/$$($(1)_FILE)" $$@
+	ln -sf "$$$$(dirname "$$$$(readlink $$(MODULE_EXE) || echo $$(MODULE_EXE))")/$$($(1)_FILE)" $$@
 gen-$(1): orig_$(1).dll
 endef
 $(foreach module,$(MODULES),$(eval $(call MODULE_FROM_GAME,$(module))))
