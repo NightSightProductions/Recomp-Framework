@@ -100,18 +100,22 @@ void scan_tokens(const std::vector<uint32_t> &tokens, Info &info) {
 // ("Vertex attribute v0_position0(0) is missing from the vertex descriptor"). For shader model 1 the list is taken
 // from here; for later models anything the scan missed is added.
 void inputs_from_msl(const std::string &msl, Info &info) {
-    static const char *const usage_names[14] = {   // D3DDECLUSAGE_* order
-        "position", "blendweight", "blendindices", "normal", "psize", "texcoord", "tangent",
-        "binormal", "tessfactor",  "positiont",    "color",  "fog",   "depth",    "sample",
+    static const char *const usage_names[14] = {   // D3DDECLUSAGE_* order (dxbc-spirv sm3_types.cpp names)
+        "position", "weight", "blend", "normal", "psize", "texcoord", "tangent",
+        "binormal", "tessfactor", "position_t", "color", "fog", "depth", "sample",
     };
-    std::regex field(R"(\n\s*\w+ v(\d+)_([a-z]+)(\d*) \[\[attribute\((\d+)\)\]\];)");
+    static const char *const usage_aliases[14] = {
+        "position", "blendweight", "blendindices", "normal", "psize", "texcoord", "tangent",
+        "binormal", "tessfactor", "positiont", "color", "fog", "depth", "sample",
+    };
+    std::regex field(R"(\n\s*\w+ v(\d+)_([a-z_]+?)(\d*) \[\[attribute\((\d+)\)\]\];)");
     std::vector<Decl> found;
     for (std::sregex_iterator it(msl.begin(), msl.end(), field), end; it != end; ++it) {
         std::string semantic = (*it)[2].str();
         std::string index = (*it)[3].str();
         int usage = -1;
         for (int u = 0; u < 14; u++)
-            if (semantic == usage_names[u])
+            if (semantic == usage_names[u] || semantic == usage_aliases[u])
                 usage = u;
         if (usage < 0)
             continue;
