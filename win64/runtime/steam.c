@@ -868,6 +868,10 @@ static void f_InviteDialog(CPU *c, int iface, int slot) {
     free(names);
     free(details);
 }
+// ISteamUtils010 34 IsSteamRunningOnSteamDeck (the slot from the SDK's flat API, steam_api64.dll): a Mac is not one
+static void ut_IsSteamRunningOnSteamDeck(CPU *c, int iface, int slot) {
+    RET(0);
+}
 // ISteamUtils007 17 IsOverlayEnabled: the game only offers "Invite friend" when the overlay is on; the invite dialog
 // above stands in for it
 static void ut_IsOverlayEnabled(CPU *c, int iface, int slot) {
@@ -1253,6 +1257,7 @@ __attribute__((constructor)) static void steam_slots(void) {
     slot_handlers[IF_UTILS][5] = ut_ImageSize;
     slot_handlers[IF_UTILS][6] = ut_ImageRGBA;
     slot_handlers[IF_UTILS][17] = ut_IsOverlayEnabled;
+    slot_handlers[IF_UTILS][34] = ut_IsSteamRunningOnSteamDeck;
     slot_handlers[IF_USERSTATS][0] = us_Request;
     slot_handlers[IF_USERSTATS][1] = us_GetStat;
     slot_handlers[IF_USERSTATS][2] = us_GetStat;
@@ -1572,12 +1577,11 @@ int rt_steam_offline(void) {
         return 1;
     return steam_init_done && !S.online;
 }
-void I_steam_api64_dll_SteamAPI_Init(CPU *c) {
+static int steam_api_init(void) {
     if (!app_id) {
         rt_log("[steam] SteamAPI_Init -> false (no Steam app ID in game.c: the game runs as if Steam were not "
                "installed)\n");
-        RET(0);
-        return;
+        return 0;
     }
     S.online = !rt_game_env("STEAM_OFFLINE") && steam_connect();
     steam_init_done = 1;
@@ -1590,6 +1594,23 @@ void I_steam_api64_dll_SteamAPI_Init(CPU *c) {
                (unsigned long long)S.GetSteamID(S.user), S.BLoggedOn(S.user));
     else
         rt_log("[steam] SteamAPI_Init (offline)\n");
+    return 1;
+}
+void I_steam_api64_dll_SteamAPI_Init(CPU *c) {
+    RET(steam_api_init());
+}
+// the newer SDKs' SteamAPI_InitEx / SteamAPI_InitFlat: SteamInternal_SteamAPI_Init(interface versions, SteamErrMsg
+// *out) -> ESteamAPIInitResult (0 OK, 1 failed; out gets a message of up to 1024 bytes). Same start as SteamAPI_Init.
+void I_steam_api64_dll_SteamInternal_SteamAPI_Init(CPU *c) {
+    if (steam_api_init()) {
+        RET(0);
+        return;
+    }
+    if (A1) {
+        static const char message[] = "no Steam app ID";
+        for (size_t k = 0; k < sizeof message; k++)
+            wr8(A1 + k, (uint8_t)message[k]);
+    }
     RET(1);
 }
 void I_steam_api64_dll_SteamAPI_Shutdown(CPU *c) {
@@ -1727,8 +1748,13 @@ static int mac_size_of(int id, int win_size) {
 }
 static void twin_fire(Twin *twin, void *param, bool io_failure) {
     CPU *cpu = callback_cpu;
-    if (!cpu || twin->fired)
+    if (!cpu || twin->fired) {
+        static int dropped;
+        if (!cpu && dropped++ < 10)
+            rt_log("[steam] %s %d dropped: no guest thread in RunCallbacks\n", twin->handle ? "call result" : "callback",
+                   twin->id);
         return;
+    }
     static uint8_t windows_data[4096];
     to_windows(twin->id, param, twin->mac_size, windows_data, sizeof windows_data);
     if (twin->handle) {   // call results fire once; Steam has already dropped the registration
@@ -1881,6 +1907,37 @@ void steam_register_pending(void) {   // callbacks the game registered before St
         twin_register(twin);
     pthread_mutex_unlock(&steam_mutex);
 }
+// call results the client finished but did not dispatch to their twin: asked for here (IsAPICallCompleted /
+// GetAPICallResult) and delivered like a dispatched one. Only inside SteamAPI_RunCallbacks (callback_cpu).
+static void poll_call_results(void) {
+    if (!S.IsAPICallCompleted || !S.GetAPICallResult)
+        return;
+    Twin *ready[16];
+    int count = 0;
+    pthread_mutex_lock(&steam_mutex);
+    for (Twin *twin = twins; twin && count < 16; twin = twin->next) {
+        bool failed = 0;
+        if (twin->handle && twin->registered && !twin->fired && S.IsAPICallCompleted(S.utils, twin->handle, &failed))
+            ready[count++] = twin;
+    }
+    pthread_mutex_unlock(&steam_mutex);
+    for (int i = 0; i < count; i++) {
+        Twin *twin = ready[i];
+        static uint8_t data[4096];
+        bool failed = 0;
+        if (twin->mac_size <= 0 || twin->mac_size > (int)sizeof data)
+            continue;
+        S.UnregisterCallResult(twin, twin->handle);
+        twin->registered = 0;
+        if (!S.GetAPICallResult(S.utils, twin->handle, data, twin->mac_size, twin->id, &failed)) {
+            memset(data, 0, sizeof data);
+            failed = 1;
+        }
+        rt_log("[steam] call result %d for %llx: completed, not dispatched; delivered by polling\n", twin->id,
+               (unsigned long long)twin->handle);
+        twin_fire(twin, data, failed);
+    }
+}
 void I_steam_api64_dll_SteamAPI_RunCallbacks(CPU *c) {
     if (S.online) {
         // handlers may register/unregister (smu is not held while Steam dispatches)
@@ -1889,6 +1946,7 @@ void I_steam_api64_dll_SteamAPI_RunCallbacks(CPU *c) {
         S.RunCallbacks();
         if (stats_received_pending)
             post_stats_received();
+        poll_call_results();
         callback_cpu = outer_cpu;
         if (!outer_cpu) {
             pthread_mutex_lock(&steam_mutex);
