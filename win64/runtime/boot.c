@@ -11,6 +11,8 @@
 #include "rt.h"
 #include "cocoa.h"
 #include "game.h"
+#include "host/clipboard.h"
+#include "host/dialog.h"
 #include "host/hash.h"
 #include "host/process.h"
 #ifdef HOST_IOS
@@ -240,6 +242,226 @@ static int image_checked(const char *path) {
     return 0;
 }
 
+// ---- rt_game.source_sha256: the game folder's exe is the one the bundled image was made from ----
+
+static int file_sha256(const char *path, char hex[65]) {
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return 0;
+    HostSha256 hash;
+    host_sha256_start(&hash);
+    static unsigned char buffer[1 << 20];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof buffer, file)) > 0)
+        host_sha256_add(&hash, buffer, count);
+    fclose(file);
+    host_sha256_finish(&hash, hex);
+    return 1;
+}
+
+// A Steam .acf (KeyValues text): its quoted strings and braces, in order. Each token is a malloc'd string; a brace is
+// "{" or "}" and quoted text never is (it keeps its quotes off but is marked by quoted[i]).
+typedef struct {
+    char **text;
+    char *quoted;
+    int count;
+} AcfTokens;
+
+static AcfTokens acf_read(const char *path) {
+    AcfTokens tokens = { 0 };
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return tokens;
+    int capacity = 0;
+    int ch;
+    while ((ch = fgetc(file)) != EOF) {
+        char word[512];
+        int quoted = 0;
+        if (ch == '{' || ch == '}') {
+            word[0] = (char)ch;
+            word[1] = 0;
+        } else if (ch == '"') {
+            int n = 0;
+            while ((ch = fgetc(file)) != EOF && ch != '"') {
+                if (ch == '\\' && (ch = fgetc(file)) == EOF)
+                    break;
+                if (n < (int)sizeof word - 1)
+                    word[n++] = (char)ch;
+            }
+            word[n] = 0;
+            quoted = 1;
+        } else {
+            continue;
+        }
+        if (tokens.count == capacity) {
+            capacity = capacity ? capacity * 2 : 64;
+            tokens.text = realloc(tokens.text, (size_t)capacity * sizeof *tokens.text);
+            tokens.quoted = realloc(tokens.quoted, (size_t)capacity);
+        }
+        tokens.text[tokens.count] = strdup(word);
+        tokens.quoted[tokens.count++] = (char)quoted;
+    }
+    fclose(file);
+    return tokens;
+}
+
+// The installed build and each installed depot's manifest, from <library>/steamapps/appmanifest_<app ID>.acf next
+// to the game folder (<library>/steamapps/common/<folder>). 0 when there is none.
+typedef struct {
+    char build[32];
+    int depot_count;
+    uint32_t depot[64];
+    char manifest[64][32];
+} SteamInstall;
+
+static int steam_install_read(const char *game_dir, SteamInstall *install) {
+    memset(install, 0, sizeof *install);
+    if (!rt_game.steam_app_id)
+        return 0;
+    char real[PATH_MAX];
+    if (!realpath(game_dir, real))
+        snprintf(real, sizeof real, "%s", game_dir);
+    char *common = strstr(real, "/steamapps/common/");
+    if (!common)
+        return 0;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%.*s/steamapps/appmanifest_%u.acf", (int)(common - real), real, rt_game.steam_app_id);
+    AcfTokens tokens = acf_read(path);
+    if (!tokens.count)
+        return 0;
+    for (int i = 0; i + 1 < tokens.count; i++) {
+        if (!tokens.quoted[i])
+            continue;
+        if (!strcmp(tokens.text[i], "buildid") && tokens.quoted[i + 1])
+            snprintf(install->build, sizeof install->build, "%s", tokens.text[i + 1]);
+        if (strcmp(tokens.text[i], "InstalledDepots") || i + 1 >= tokens.count || strcmp(tokens.text[i + 1], "{"))
+            continue;
+        // "InstalledDepots" { "<depot>" { "manifest" "<id>" "size" "<n>" ... } ... }
+        int at = i + 2;
+        while (at + 1 < tokens.count && tokens.quoted[at] && !strcmp(tokens.text[at + 1], "{")) {
+            uint32_t depot = (uint32_t)strtoul(tokens.text[at], NULL, 10);
+            const char *manifest = "";
+            int depth = 0;
+            for (at++; at < tokens.count; at++) {
+                if (!tokens.quoted[at] && tokens.text[at][0] == '{')
+                    depth++;
+                else if (!tokens.quoted[at] && tokens.text[at][0] == '}') {
+                    if (--depth == 0) {
+                        at++;
+                        break;
+                    }
+                } else if (depth == 1 && !strcmp(tokens.text[at], "manifest") && at + 1 < tokens.count)
+                    manifest = tokens.text[at + 1];
+            }
+            if (install->depot_count < 64) {
+                install->depot[install->depot_count] = depot;
+                snprintf(install->manifest[install->depot_count++], sizeof install->manifest[0], "%s", manifest);
+            }
+        }
+    }
+    for (int i = 0; i < tokens.count; i++)
+        free(tokens.text[i]);
+    free(tokens.text);
+    free(tokens.quoted);
+    return install->build[0] != 0;
+}
+
+static int source_checked(const char *game_dir) {
+    if (!rt_game.source_sha256 || rt_game_env("SKIP_FILE_CHECK"))
+        return 1;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", game_dir, rt_game.exe);
+    char hex[65] = "unreadable";
+    file_sha256(path, hex);
+    SteamInstall install;
+    int steam = steam_install_read(game_dir, &install);
+    if (!strcasecmp(hex, rt_game.source_sha256)) {
+        rt_log("[boot] %s is the supported release%s%s\n", rt_game.exe, steam ? ": Steam build " : "",
+               steam ? install.build : "");
+        return 1;
+    }
+    rt_log("[boot] %s is not the release this app was made from: SHA-256 %s, expected %s; Steam build %s, supported %s\n",
+           path, hex, rt_game.source_sha256, steam ? install.build : "unknown",
+           rt_game.steam_build ? rt_game.steam_build : "unknown");
+
+    // the commands that download the supported build's depots that differ from the installed ones
+    char commands[4096] = "";
+    size_t used = 0;
+    int changed = 0;
+    uint64_t bytes = 0;
+    int updated = steam && rt_game.steam_build && rt_game.steam_depots && strcmp(install.build, rt_game.steam_build);
+    if (updated) {
+        for (const RtSteamDepot *depot = rt_game.steam_depots; depot->depot; depot++) {
+            int installed = -1;
+            for (int i = 0; i < install.depot_count; i++)
+                if (install.depot[i] == depot->depot)
+                    installed = i;
+            if (installed < 0 || !strcmp(install.manifest[installed], depot->manifest))
+                continue;   // not installed (another language's), or unchanged
+            used += (size_t)snprintf(commands + used, used < sizeof commands ? sizeof commands - used : 0,
+                                     "download_depot %u %u %s\n", rt_game.steam_app_id, depot->depot, depot->manifest);
+            changed++;
+            bytes += depot->size;
+        }
+        for (int i = 0; i < install.depot_count; i++) {   // installed depots this app has no manifest for
+            int known = 0;
+            for (const RtSteamDepot *depot = rt_game.steam_depots; depot->depot; depot++)
+                known |= depot->depot == install.depot[i];
+            if (!known)
+                rt_log("[boot] installed depot %u is not in this app's list for build %s\n", install.depot[i],
+                       rt_game.steam_build);
+        }
+        if (used >= sizeof commands)
+            used = sizeof commands - 1;
+        rt_log("[boot] to download Steam build %s (%d depots, %.1f GB):\n%s", rt_game.steam_build, changed,
+               bytes / 1e9, commands);
+    }
+
+    char title[256];
+    char text[4096];
+    const char *buttons[2];
+    int button_count;
+    if (updated && changed) {
+        snprintf(title, sizeof title, "%s was updated by Steam", rt_game.name);
+        snprintf(text, sizeof text,
+                 "Steam installed build %s of the game. This version of the Mac app works with build %s only, so it "
+                 "can't start.\n\n"
+                 "To play now, download build %s through Steam:\n"
+                 "1. Click \"Copy Commands and Open Steam Console\".\n"
+                 "2. Paste the commands into the Steam console and press Return (%d download%s, %.1f GB).\n"
+                 "3. When the console says each download is complete, it shows the folder it saved the files in. "
+                 "Copy the files from that folder into the game folder, replacing the ones there:\n%s\n\n"
+                 "Or wait for a version of the Mac app for build %s.%s%s\n\nDetails are in the log file.",
+                 install.build, rt_game.steam_build, rt_game.steam_build, changed, changed == 1 ? "" : "s",
+                 bytes / 1e9, game_dir, install.build, rt_game.steam_update_help ? "\n\n" : "",
+                 rt_game.steam_update_help ? rt_game.steam_update_help : "");
+        buttons[0] = "Copy Commands and Open Steam Console";
+        buttons[1] = "Quit";
+        button_count = 2;
+    } else {
+        snprintf(title, sizeof title, "%s's files have changed", rt_game.name);
+        snprintf(text, sizeof text,
+                 "%s is not the file this app was made from%s%s%s.\n\nIf Steam updated the game, a version of the Mac "
+                 "app for the new build is needed. Otherwise, repair the game: Steam > right-click the game > "
+                 "Properties > Installed Files > Verify integrity of game files.\n\n%s",
+                 rt_game.exe, rt_game.steam_build ? " (Steam build " : "",
+                 rt_game.steam_build ? rt_game.steam_build : "", rt_game.steam_build ? ")" : "", path);
+        buttons[0] = "Quit";
+        button_count = 1;
+    }
+    HostAlert alert = { .style = HOST_ALERT_CRITICAL,
+                        .title = title,
+                        .text = text,
+                        .buttons = buttons,
+                        .button_count = button_count,
+                        .bring_to_front = 1 };
+    if (host_alert(&alert) == 0 && button_count == 2) {
+        host_clipboard_set_text(commands);
+        host_run_shell("open steam://open/console");
+    }
+    return 0;
+}
+
 // rt_game.image bundled in the app: <app>/Contents/MacOS/<binary> -> <app>/Contents/Resources/<image>
 static int bundled_image(const char *argv0, char *out, size_t size) {
     char self[PATH_MAX];
@@ -358,7 +580,7 @@ int main(int argc, char **argv) {
     }
     rt_log("[boot] game folder %s\n", dir);
     rt_log("[boot] image %s\n", exe);
-    if (!image_checked(exe) || !rt_steam_owned())
+    if (!source_checked(dir) || !image_checked(exe) || !rt_steam_owned())
         return 1;
     rt_check_game_files(exe, dir);
     rt_auto_cloud_start(dir);

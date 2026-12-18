@@ -4,6 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// A Steam depot of the build a port supports, and its manifest (steamapps/appmanifest_<app ID>.acf, InstalledDepots)
+typedef struct {
+    uint32_t depot;         // 0 ends a list
+    const char *manifest;   // the manifest ID, as Steam writes it
+    uint64_t size;          // bytes, as the .acf gives them
+} RtSteamDepot;
+
 typedef struct {
     const char *name;   // display name, e.g. "My Game"
     const char *exe;   // the Windows executable, e.g. "MyGame.exe"
@@ -76,6 +83,19 @@ typedef struct {
     // refused with a message before the game starts. NULL: no check. Translated code only fits the build it was
     // translated from.
     const char *exe_sha256;
+    // When the image is a converted copy of the game's exe (rt_game.image, bundled in the app), the game folder's exe is
+    // not what is loaded, so exe_sha256 can't tell that the game was updated. source_sha256: lowercase hex SHA-256 of
+    // the game folder's rt_game.exe the image was made from; any other file there stops the game with a message
+    // before it loads anything (a Steam update replaced it, most likely). NULL: no check.
+    const char *source_sha256;
+    // For that message: the Steam build the port supports (the .acf's "buildid") and the manifest of each of its
+    // depots. The message names the installed build, and its button copies the Steam console commands that download
+    // the supported build (download_depot) for the depots that differ, then opens the Steam console. NULL: the
+    // message only says the file changed.
+    const char *steam_build;
+    const RtSteamDepot *steam_depots;
+    // a paragraph the game adds to that message (how to keep Steam from updating it again, say); NULL: none
+    const char *steam_update_help;
     // the game only starts when the Steam client is running and its account has a licence for steam_app_id
     // (ISteamApps::BIsSubscribedApp); else a message. 0: the game also runs without Steam, offline
     int steam_require_ownership;
