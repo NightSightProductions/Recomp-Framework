@@ -68,6 +68,25 @@ struct Info {
     uint32_t cbv_mask = 0;
 };
 
+// How many tokens follow the instruction at tokens[i]. Shader model 2 and 3 store that count in the opcode token
+// (bits 24-27); shader model 1 leaves those bits zero. There, every parameter token has bit 31 set, so an instruction
+// runs until the next token without it. def is the exception: its four constants are raw floats, which can have bit
+// 31 clear. Reading shader model 1 the model 2 way goes wrong at the first def: the float 1.0 (0x3F800000) reads as
+// a length of 15 and the scan jumps over the input declarations that follow it.
+size_t instruction_length(const std::vector<uint32_t> &tokens, size_t i, uint32_t major) {
+    uint32_t opcode = tokens[i] & 0xFFFF;
+    if (opcode == 0xFFFE)   // comment: its length in the upper half
+        return tokens[i] >> 16;
+    if (major >= 2)
+        return (tokens[i] >> 24) & 0xF;
+    if (opcode == 0x51)   // def c#, x, y, z, w
+        return 5;
+    size_t end = i + 1;
+    while (end < tokens.size() && (tokens[end] & 0x80000000u))
+        end++;
+    return end - i - 1;
+}
+
 // the parts of the token stream the renderer needs: input/output declarations and sampler types
 void scan_tokens(const std::vector<uint32_t> &tokens, Info &info) {
     info.stage = (tokens[0] >> 16) == 0xFFFE ? SM3_STAGE_VERTEX : SM3_STAGE_PIXEL;
@@ -75,7 +94,7 @@ void scan_tokens(const std::vector<uint32_t> &tokens, Info &info) {
     info.minor = tokens[0] & 0xFF;
     for (size_t i = 1; i < tokens.size() && tokens[i] != 0x0000FFFFu;) {
         uint32_t opcode = tokens[i] & 0xFFFF;
-        size_t length = opcode == 0xFFFE ? (tokens[i] >> 16) : ((tokens[i] >> 24) & 0xF);
+        size_t length = instruction_length(tokens, i, info.major);
         if (opcode == 0x1F && i + 2 < tokens.size()) {   // dcl
             uint32_t usage_token = tokens[i + 1];
             uint32_t register_token = tokens[i + 2];
@@ -94,11 +113,10 @@ void scan_tokens(const std::vector<uint32_t> &tokens, Info &info) {
     }
 }
 
-// The vertex inputs as the converted shader declares them ("float4 v0_position0 [[attribute(0)]];"). Shader model 1
-// instructions carry no length in their opcode token, so scan_tokens can lose its place in such a shader and miss its
-// declarations; the renderer then leaves the attribute out of the vertex descriptor and the pipeline is refused
-// ("Vertex attribute v0_position0(0) is missing from the vertex descriptor"). For shader model 1 the list is taken
-// from here; for later models anything the scan missed is added.
+// The vertex inputs as the converted shader declares them ("float4 v0_position0 [[attribute(0)]];"): any input the
+// token scan missed is added, since the renderer leaves an unlisted input out of the vertex descriptor and the
+// pipeline is refused ("Vertex attribute v0_position0(0) is missing from the vertex descriptor"). The scan's list comes
+// first: the converter's names for some usages ("weight", "blend", "specular0" for color1) aren't matched here.
 void inputs_from_msl(const std::string &msl, Info &info) {
     static const char *const usage_names[14] = {   // D3DDECLUSAGE_* order
         "position", "blendweight", "blendindices", "normal", "psize", "texcoord", "tangent",
@@ -117,12 +135,6 @@ void inputs_from_msl(const std::string &msl, Info &info) {
             continue;
         found.push_back({ (uint32_t)std::stoul((*it)[4].str()), (uint32_t)usage,
                           index.empty() ? 0u : (uint32_t)std::stoul(index) });
-    }
-    if (found.empty())
-        return;
-    if (info.major < 2) {
-        info.inputs = found;
-        return;
     }
     for (const Decl &decl : found) {
         bool have = false;
@@ -307,15 +319,14 @@ extern "C" char *sm3msl_convert(const uint32_t *tokens, uint32_t ntokens, Sm3Sha
     return strdup(msl.c_str());
 }
 
-// A shader's information read back from the renderer's on-disk cache: its vertex inputs are checked against the
-// converted source again, so information stored before inputs_from_msl existed is put right without a new conversion.
-extern "C" void sm3msl_check_inputs(const char *msl, Sm3ShaderInfo *io) {
-    if (!msl || !io || io->stage != SM3_STAGE_VERTEX)
+// A shader's information read back from the renderer's on-disk cache: its vertex inputs are found again from its
+// bytecode and converted source, so information stored by an older scan (shader model 1 inputs lost, or taken from the
+// source alone) is put right without a new conversion.
+extern "C" void sm3msl_check_inputs(const uint32_t *tokens, uint32_t ntokens, const char *msl, Sm3ShaderInfo *io) {
+    if (!tokens || ntokens == 0 || !msl || !io || io->stage != SM3_STAGE_VERTEX)
         return;
     Info info;
-    info.major = io->major;
-    for (int k = 0; k < io->ninputs; k++)
-        info.inputs.push_back({ io->inputs[k].reg, io->inputs[k].usage, io->inputs[k].index });
+    scan_tokens(std::vector<uint32_t>(tokens, tokens + ntokens), info);
     inputs_from_msl(msl, info);
     io->ninputs = (uint8_t)std::min<size_t>(info.inputs.size(), SM3_MAX_IO);
     for (int k = 0; k < io->ninputs; k++)
