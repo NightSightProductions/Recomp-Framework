@@ -482,6 +482,7 @@ static void observe(NSNotificationName name, void (*notice)(HostWindow *window))
 }
 
 void host_windows_notify(const HostWindowNotices *notices) {
+    observe(NSWindowWillEnterFullScreenNotification, notices->entering_fullscreen);
     observe(NSWindowDidEnterFullScreenNotification, notices->entered_fullscreen);
     observe(NSWindowWillExitFullScreenNotification, notices->leaving_fullscreen);
     observe(NSWindowDidExitFullScreenNotification, notices->left_fullscreen);
