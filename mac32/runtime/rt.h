@@ -379,7 +379,24 @@ double fpu_round(CPU *c, double v);   // honours fcw rounding control
 #define ARGD(slot) rdd(c->esp + 4 + 4 * (slot))
 #define ARGF(slot) rdf(c->esp + 4 + 4 * (slot))
 
-void call_ind(CPU *c, uint32_t target);   // call (return address already pushed)
+// indirect call (return address already pushed): the common case, a translated function on the 16-byte grid of the
+// game's code, is one table load inline at the call site, as on win32 and win64; everything else (functions off the
+// grid, import stubs, native functions) goes to call_ind_slow in rt.c
+extern gfn *rt_fast_tab;
+extern uint32_t rt_fast_lo;
+extern uint32_t rt_fast_n;
+void call_ind_slow(CPU *c, uint32_t target);
+static inline __attribute__((always_inline)) void call_ind(CPU *c, uint32_t target) {
+    uint32_t offset = target - rt_fast_lo;
+    if (__builtin_expect(!(offset & 15) && (offset >> 4) < rt_fast_n, 1)) {
+        gfn function = rt_fast_tab[offset >> 4];
+        if (__builtin_expect(function != 0, 1)) {
+            function(c);
+            return;
+        }
+    }
+    call_ind_slow(c, target);
+}
 void missing_func(CPU *c, uint32_t addr, uint32_t from);
 void bad_jump(CPU *c, uint32_t target, uint32_t from);
 void bad_insn(CPU *c, uint32_t addr);

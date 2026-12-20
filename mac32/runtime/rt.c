@@ -266,7 +266,53 @@ static void dr_init(void) {
     if (*end == ':')
         dr_until = (uint32_t)strtoul(end + 1, NULL, 16);
 }
-void call_ind(CPU *c, uint32_t target) {
+// ---------------- dispatch ----------------
+gfn *rt_fast_tab;
+uint32_t rt_fast_lo;
+uint32_t rt_fast_n;
+
+// The table call_ind looks in first: one entry per 16 bytes of the translated code, from the first function to the
+// last, holding the translated function that starts there. Compilers start most functions on 16 bytes; the others
+// stay out and call_ind_slow finds them. RT32_DIAG_RET1's function also stays out, so the check for it still runs.
+// RT32_NO_FAST_CALLS=1 leaves the table empty (every indirect call searches gfuncs, as before).
+//
+// Not every game's compiler aligns functions: in BioShock Infinite 86,334 of 101,840 start off the grid. For those,
+// call_ind_slow uses rt_block_first: for each 16-byte block, 1 + the index in gfuncs of the first function starting in
+// it (0: none). The few functions that can start in one block sit next to each other in gfuncs, so a lookup checks
+// those instead of binary-searching all of gfuncs.
+static uint32_t *rt_block_first;
+static void fast_calls_init(void) {
+    if (ngfuncs <= 0 || getenv("RT32_NO_FAST_CALLS"))
+        return;
+    uint32_t lo = gfuncs[0].addr & ~15u;
+    uint32_t n = ((gfuncs[ngfuncs - 1].addr - lo) >> 4) + 1;
+    gfn *table = calloc(n, sizeof *table);
+    uint32_t *first = calloc(n, sizeof *first);
+    if (!table || !first) {
+        free(table);
+        free(first);
+        return;
+    }
+    int off_grid = 0;
+    for (int i = 0; i < ngfuncs; i++) {
+        uint32_t offset = gfuncs[i].addr - lo;
+        if (!first[offset >> 4])
+            first[offset >> 4] = (uint32_t)i + 1;
+        if ((offset & 15) || (dr_fn && gfuncs[i].addr == dr_fn))
+            off_grid++;
+        else
+            table[offset >> 4] = gfuncs[i].fn;
+    }
+    rt_block_first = first;
+    rt_fast_tab = table;
+    rt_fast_lo = lo;
+    rt_fast_n = n;
+    fprintf(stderr, "[rt] indirect calls: %d of %d functions in the fast table, %d off the 16-byte grid in the block "
+            "index (%.1f MB)\n", ngfuncs - off_grid, ngfuncs, off_grid,
+            (double)n * (sizeof *table + sizeof *first) / 1048576.0);
+}
+
+void call_ind_slow(CPU *c, uint32_t target) {
     if (__builtin_expect(target == dr_fn && dr_fn && !dr_off, 0)) {
         static int forced_calls;
         if (!forced_calls++)
@@ -283,6 +329,14 @@ void call_ind(CPU *c, uint32_t target) {
             hostfns_ctx[i](c, hostctx[i]);
         C.esp += 4;
         return;
+    }
+    uint32_t block = (target - rt_fast_lo) >> 4;
+    if (rt_block_first && block < rt_fast_n && rt_block_first[block]) {
+        for (int i = (int)rt_block_first[block] - 1; i < ngfuncs && (gfuncs[i].addr - rt_fast_lo) >> 4 == block; i++)
+            if (gfuncs[i].addr == target) {
+                gfuncs[i].fn(c);
+                return;
+            }
     }
     int lo = 0;
     int hi = ngfuncs - 1;
@@ -1268,6 +1322,7 @@ CPU *rt_init(const char *binpath) {
     sigaction(SIGFPE, &action, NULL);
     rt_shims_init();
     watch_init();
+    fast_calls_init();   // after watch_init, which reads RT32_DIAG_RET1
     {
         extern CPU *rt_main_cpu;
         extern void rt_prof_start(void);
