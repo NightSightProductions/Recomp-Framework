@@ -487,6 +487,7 @@ static void a_BIsDlcInstalled(CPU *c, int iface, int slot) {
     FLAT(bool, IndicateAchievementProgress, const char *, uint32_t, uint32_t) \
     FLAT(uint32_t, GetNumAchievements) \
     FLAT(const char *, GetAchievementName, uint32_t) \
+    FLAT(uint64_t, RequestUserStats, uint64_t) \
     FLAT(bool, FileWrite, const char *, const void *, int32_t) \
     FLAT(int32_t, FileRead, const char *, void *, int32_t) \
     FLAT(bool, FileDelete, const char *) \
@@ -990,6 +991,32 @@ static void us_NumAch(CPU *c, int iface, int slot) {
 static void us_AchName(CPU *c, int iface, int slot) {
     static const char empty[1];
     RET(S.online && f_GetAchievementName ? G(f_GetAchievementName(S.stats, (uint32_t)A1)) : G(empty));
+}
+// RequestUserStats(steam_id) -> SteamAPICall_t; result UserStatsReceived_t (id 1101)
+static void us_RequestUserStats(CPU *c, int iface, int slot) {
+    NEED(RequestUserStats)
+    RET(f_RequestUserStats(S.stats, A1));
+}
+// STEAMUSERSTATS_INTERFACE_VERSION013 (SDK 1.61) has no RequestCurrentStats, so every method after it is one slot
+// earlier than in the versions before. With the old slots a game's SetAchievement(name) ran GetAchievement, which
+// wrote its result through whatever the unused third argument register held.
+static void user_stats_v013_slots(void) {
+    slot_handlers[IF_USERSTATS][0] = us_GetStat;
+    slot_handlers[IF_USERSTATS][1] = us_GetStat;
+    slot_handlers[IF_USERSTATS][2] = us_SetStat;
+    slot_handlers[IF_USERSTATS][3] = us_SetStat;
+    slot_handlers[IF_USERSTATS][4] = NULL;   // UpdateAvgRateStat
+    slot_handlers[IF_USERSTATS][5] = us_GetAch;
+    slot_handlers[IF_USERSTATS][6] = us_SetAch;
+    slot_handlers[IF_USERSTATS][7] = us_ClearAch;
+    slot_handlers[IF_USERSTATS][8] = us_GetAchTime;
+    slot_handlers[IF_USERSTATS][9] = us_Store;
+    slot_handlers[IF_USERSTATS][10] = NULL;   // GetAchievementIcon
+    slot_handlers[IF_USERSTATS][11] = us_DispAttr;
+    slot_handlers[IF_USERSTATS][12] = us_Progress;
+    slot_handlers[IF_USERSTATS][13] = us_NumAch;
+    slot_handlers[IF_USERSTATS][14] = us_AchName;
+    slot_handlers[IF_USERSTATS][15] = us_RequestUserStats;
 }
 // SteamUtils007: 5 GetImageSize(image, *w, *h), 6 GetImageRGBA(image, dest, size)
 static void ut_ImageSize(CPU *c, int iface, int slot) {
@@ -2051,6 +2078,8 @@ static uint64_t iface_for(const char *version) {
     static int logged[NIF];
     if (iface == IF_GENERIC || !logged[iface]++)
         rt_log("[steam] interface %s -> %s\n", version, if_names[iface]);
+    if (!strcmp(version, "STEAMUSERSTATS_INTERFACE_VERSION013"))
+        user_stats_v013_slots();
     return make_iface(iface);
 }
 
