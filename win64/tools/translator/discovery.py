@@ -49,6 +49,18 @@ def lea_target(address, size, op_str):
     return address + size + displacement
 
 
+def table_after(address, mnemonic, op_str, base, end):
+    """The switch table an instruction of a function's dispatch code loads from, when it lies between the instruction
+    and end, else None. MSVC puts a function's tables after its code."""
+    if mnemonic not in ("mov", "movsxd", "movzx"):
+        return None
+    load = ANY_TABLE_LOAD.search(op_str)
+    if not load:
+        return None
+    table = base + int(load.group(1), 16)
+    return table if address < table < end else None
+
+
 def direct_target(mnemonic, op_str):
     """The target of a call or jump to a constant address, else None."""
     if op_str.startswith("0x") and (mnemonic == "call" or mnemonic[0] == "j"):
@@ -209,12 +221,7 @@ class Translator:
             for address, size, mnemonic, op_str in sweep.disasm_lite(body, start):
                 if address >= code_end:
                     break
-                if mnemonic in ("mov", "movsxd", "movzx"):
-                    table_load = ANY_TABLE_LOAD.search(op_str)
-                    if table_load:
-                        table = pe.base + int(table_load.group(1), 16)
-                        if address < table < code_end:
-                            code_end = table
+                code_end = table_after(address, mnemonic, op_str, pe.base, code_end) or code_end
                 if mnemonic == "lea":
                     target = lea_target(address, size, op_str)
                     if target is not None and not (start <= target < end):
@@ -342,7 +349,14 @@ class Translator:
         padding = end   # where the int3 padding after the function starts
         jumps = []
         body = code[start - pe.text_lo:end - pe.text_lo]
+        # Like the .pdata functions' sweep (pdata_targets), this one stops at the function's own switch table: swept as
+        # code, a table whose entries end in 0x70..0x7f reads as conditional jumps, and a "start" made up from one can
+        # run across the next function's real start, which drop_mid_instruction_starts then drops.
+        code_end = end
         for address, size, mnemonic, op_str in sweep.disasm_lite(body, start):
+            if address >= code_end:
+                break
+            code_end = table_after(address, mnemonic, op_str, pe.base, code_end) or code_end
             if mnemonic == "lea":
                 target = lea_target(address, size, op_str)
                 if target is None:
