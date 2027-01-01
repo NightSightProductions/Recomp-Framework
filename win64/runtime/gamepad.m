@@ -42,6 +42,12 @@ static pthread_once_t start_once = PTHREAD_ONCE_INIT;
 // XInput when they get it: send it to the game's window on every connect and disconnect.
 #define WM_DEVICECHANGE 0x0219
 #define DBT_DEVNODES_CHANGED 0x0007
+#ifdef RT_DXMT_GAMEPAD_RESCAN
+void win_gamepad_change(void);
+static void device_change(void) {
+    win_gamepad_change();
+}
+#else
 extern uint64_t rt_last_surface_hwnd;
 void win_from_cocoa(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp);
 static atomic_int change_pending;   // a change seen before the game window existed
@@ -52,6 +58,8 @@ static void device_change(void) {
     } else
         change_pending = 1;
 }
+#endif
+
 static void controller_connected(GCController *controller) {
     pthread_mutex_lock(&pads_mutex);
     int slot = -1;
@@ -118,8 +126,10 @@ void gamepad_start(void) {   // cocoa.c, at app start (main thread)
 
 int gamepad_state(int user, uint8_t out[16], int guide) {
     pthread_once(&start_once, start_watching);
+#ifndef RT_DXMT_GAMEPAD_RESCAN
     if (change_pending && rt_last_surface_hwnd)
         device_change();
+#endif
     if (user < 0 || user >= MAX_PADS)
         return 0;
     pthread_mutex_lock(&pads_mutex);
@@ -181,8 +191,10 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
 
 int gamepad_connected(int user) {
     pthread_once(&start_once, start_watching);
+#ifndef RT_DXMT_GAMEPAD_RESCAN
     if (change_pending && rt_last_surface_hwnd)
         device_change();
+#endif
     if (user < 0 || user >= MAX_PADS)
         return 0;
     pthread_mutex_lock(&pads_mutex);

@@ -314,6 +314,11 @@ typedef struct Win {
     int nprops;
 } Win;
 static Win *wins[MAX_WINDOWS];
+#ifdef RT_DXMT_GAMEPAD_RESCAN
+// DXMT never creates a Vulkan surface. Remember its window separately, under windows_mutex.
+static uint64_t gamepad_hwnd;
+static int gamepad_pending;
+#endif
 static uint64_t g_active;
 static uint64_t g_focus;
 static uint64_t g_capture;
@@ -1001,6 +1006,10 @@ static void destroy_window(CPU *c, uint64_t hwnd) {
     send_msg(c, hwnd, WM_DESTROY, 0, 0);
     send_msg(c, hwnd, WM_NCDESTROY, 0, 0);
     pthread_mutex_lock(&windows_mutex);
+#ifdef RT_DXMT_GAMEPAD_RESCAN
+    if (gamepad_hwnd == hwnd)
+        gamepad_hwnd = 0;
+#endif
     wins[(hwnd - HWND_BASE) / 16] = NULL;
     pthread_mutex_unlock(&windows_mutex);
     pthread_mutex_lock(&queues_mutex);
@@ -1041,12 +1050,42 @@ void win_relayout(void) {
     }
 }
 
+#ifdef RT_DXMT_GAMEPAD_RESCAN
+// A change before the first drawable needs one rescan even if the game stopped polling XInput.
+// Copy the destination while locked, then post without holding the window lock.
+static void gamepad_rescan(uint64_t drawable) {
+    pthread_mutex_lock(&windows_mutex);
+    if (drawable)
+        gamepad_hwnd = drawable;
+    else
+        gamepad_pending = 1;
+    Win *win = win_get(gamepad_hwnd);
+    int notify = win && gamepad_pending;
+    uint32_t tid = notify ? win->tid : 0;
+    uint64_t hwnd = gamepad_hwnd;
+    if (notify)
+        gamepad_pending = 0;
+    pthread_mutex_unlock(&windows_mutex);
+    if (notify)
+        post(tid, hwnd, 0x0219, 0x0007, 0);   // WM_DEVICECHANGE, DBT_DEVNODES_CHANGED
+}
+
+void win_gamepad_change(void) {
+    gamepad_rescan(0);
+}
+#endif
+
 // metal layer for vkCreateWin32SurfaceKHR (overrides the weak default in vulkan.c)
 void *rt_window_metal_layer(uint64_t hwnd) {
     Win *win = win_get(hwnd);
     while (win && !toplevel(win))
         win = win_get(win->parent);
-    return win && win->ns ? cocoa_window_layer(win->ns) : NULL;
+    void *layer = win && win->ns ? cocoa_window_layer(win->ns) : NULL;
+#ifdef RT_DXMT_GAMEPAD_RESCAN
+    if (layer)
+        gamepad_rescan(win->hwnd);
+#endif
+    return layer;
 }
 
 // client size in pixels of the top-level window that contains hwnd (for the GL drawable, opengl.m)
