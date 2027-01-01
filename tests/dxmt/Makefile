@@ -39,3 +39,11 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all native bridge clean
+
+.PHONY: gamepad
+gamepad:
+	@mkdir -p $(BUILD)
+	clang -O1 -fobjc-arc -DRT_DXMT_GAMEPAD_RESCAN -I$(FW) -I$(FW)/win64/runtime \
+	    gamepad_test.c gamepad_callbacks.m -framework Foundation -framework GameController -framework CoreHaptics \
+	    -Wl,-dead_strip -o $(BUILD)/gamepad_test
+	RT_INPUT_SCRIPT= $(BUILD)/gamepad_test

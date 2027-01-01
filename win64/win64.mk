@@ -141,6 +141,10 @@ D3D11_BACKEND ?=
 ifeq ($(D3D11_BACKEND),dxmt)
 # and D3DReflect, through which engines read their compiled shaders' layout (runtime/optional/d3dcompiler_reflect.c)
 FW_OPTIONAL += d3d11_dxmt d3dcompiler_reflect
+# DXMT_GAMEPAD_RESCAN=1: send controller changes to the swap chain's top-level window.
+ifeq ($(DXMT_GAMEPAD_RESCAN),1)
+$(BUILD)/fw/window.o $(BUILD)/fw/gamepad.o: CFLAGS += -DRT_DXMT_GAMEPAD_RESCAN
+endif
 endif
 RT_OBJ += $(patsubst %,$(BUILD)/fw/optional/%.o,$(FW_OPTIONAL))
 HOST_EXTRA = tls.c window.m
